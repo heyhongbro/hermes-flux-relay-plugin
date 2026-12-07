@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -138,6 +138,7 @@ pub async fn start_sidecar(config: SidecarConfig) -> Result<SidecarHandle, Box<d
     ));
 
     let throttled_state = Arc::new(Mutex::new((false, None::<u32>, None::<u32>)));
+    let low_pace_bps = Arc::new(AtomicU64::new(0));
 
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
@@ -180,6 +181,16 @@ pub async fn start_sidecar(config: SidecarConfig) -> Result<SidecarHandle, Box<d
                         Some(Body::QuotaState(qs)) => {
                             let rec_chunk = Some(qs.recommended_chunk_bytes).filter(|&v| v > 0);
                             let rec_win = Some(qs.recommended_window_bytes).filter(|&v| v > 0);
+                            let pace_bps = if qs.throttled {
+                                if qs.monthly_remaining_bytes == 0 && qs.throttled_bps > 0 {
+                                    qs.throttled_bps
+                                } else {
+                                    qs.sustained_bps
+                                }
+                            } else {
+                                0
+                            };
+                            low_pace_bps.store(pace_bps, Ordering::Relaxed);
                             *throttled_state.lock().expect("ts") = (qs.throttled, rec_chunk, rec_win);
                             let map = sessions.read().await;
                             for st in map.values() {
@@ -322,14 +333,15 @@ pub async fn start_sidecar(config: SidecarConfig) -> Result<SidecarHandle, Box<d
                                         transport_epoch: 0,
                                         body: Some(Body::NoiseData(NoiseData { ciphertext: msg2 })),
                                     });
+                                    let (th, rc, rw) = *throttled_state.lock().expect("ts");
                                     let (inbound_tx, mux) = spawn_client_session(
                                         cid.clone(),
                                         transport,
                                         out_tx.clone(),
                                         config.gateway_addr,
                                         Arc::clone(&cookie_jars),
+                                        Arc::clone(&low_pace_bps),
                                     );
-                                    let (th, rc, rw) = *throttled_state.lock().expect("ts");
                                     mux.set_throttled(th, rc, rw);
                                     map.insert(
                                         cid.clone(),
@@ -382,6 +394,7 @@ fn spawn_client_session(
     out_tx: mpsc::Sender<TunnelFrame>,
     gateway_addr: SocketAddr,
     cookie_jars: Arc<CookieJarMap>,
+    low_pace_bps: Arc<AtomicU64>,
 ) -> (mpsc::Sender<Vec<u8>>, PrioritizedMuxSender) {
     let (inbound_tx, mut inbound_rx) = mpsc::channel::<Vec<u8>>(128);
     let (high_tx, mut high_rx) = mpsc::channel::<YamuxFrame>(128);
@@ -395,41 +408,18 @@ fn spawn_client_session(
     let out_tx_credit = out_tx.clone();
     let cid_in = client_id.clone();
 
-    let (send_state_tx, mut send_state_rx) = mpsc::channel::<YamuxFrame>(256);
-
-    // Prioritized Mux -> send_state_tx bridge
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                h = high_rx.recv() => {
-                    match h {
-                        Some(yf) => {
-                            if send_state_tx.send(yf).await.is_err() { break; }
-                        }
-                        None => break,
-                    }
-                }
-                l = low_rx.recv() => {
-                    match l {
-                        Some(yf) => {
-                            if send_state_tx.send(yf).await.is_err() { break; }
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-    });
-
-    // Inbound decrypt + Yamux dispatch + SESSION_CREDIT replenishment
+    // Inbound decrypt + Yamux dispatch + prioritized outbound encrypt (WS_TUNNEL > HTTP_REQ)
     let mut recv_cipher = transport.recv;
     let mut send_cipher = transport.send;
     tokio::spawn(async move {
         let mut parser = YamuxParser::new();
         let mut consumed_since_credit: u64 = 0;
+        let mut low_next_send_at = tokio::time::Instant::now();
 
         loop {
+            let pace_bps = low_pace_bps.load(Ordering::Relaxed);
+            let now_inst = tokio::time::Instant::now();
+            let low_ready = pace_bps == 0 || now_inst >= low_next_send_at;
             tokio::select! {
                 biased;
                 ct_opt = inbound_rx.recv() => {
@@ -508,32 +498,64 @@ fn spawn_client_session(
                         }
                     }
                 }
-                yf_opt = send_state_rx.recv() => {
-                    let Some(yf) = yf_opt else { break; };
-                    let encoded = yf.encode();
-                    let chunk_limit = mux_in.max_chunk_bytes().min(hermes_relay_protocol::MAX_NOISE_PLAINTEXT_LEN);
-                    let mut off = 0usize;
-                    while off < encoded.len() {
-                        let end = (off + chunk_limit).min(encoded.len());
-                        let Ok(ct) = send_cipher.encrypt_with_ad(b"", &encoded[off..end]) else {
-                            return;
-                        };
-                        if out_tx_credit.send(TunnelFrame {
-                            version: 1,
-                            client_id: cid_in.clone(),
-                            transport_epoch: 0,
-                            body: Some(Body::NoiseData(NoiseData { ciphertext: ct })),
-                        }).await.is_err() {
-                            return;
-                        }
-                        off = end;
+                h_opt = high_rx.recv() => {
+                    let Some(yf) = h_opt else { break; };
+                    if send_yamux_encrypted(&mut send_cipher, &out_tx_credit, &cid_in, &mux_in, &yf).await == 0 {
+                        return;
                     }
                 }
+                l_opt = low_rx.recv(), if low_ready => {
+                    let Some(yf) = l_opt else { break; };
+                    let sent_bytes = send_yamux_encrypted(&mut send_cipher, &out_tx_credit, &cid_in, &mux_in, &yf).await;
+                    if sent_bytes == 0 {
+                        return;
+                    }
+                    if pace_bps > 0 {
+                        let wait_ms = ((sent_bytes as u64) * 8 * 1000) / pace_bps.max(8_000);
+                        low_next_send_at = tokio::time::Instant::now()
+                            + std::time::Duration::from_millis(wait_ms.min(1_500));
+                    }
+                }
+                _ = tokio::time::sleep_until(low_next_send_at), if !low_ready => {}
             }
         }
     });
 
     (inbound_tx, mux)
+}
+
+async fn send_yamux_encrypted(
+    send_cipher: &mut hermes_relay_protocol::noise::CipherState,
+    out_tx_credit: &mpsc::Sender<TunnelFrame>,
+    cid_in: &str,
+    mux_in: &PrioritizedMuxSender,
+    yf: &YamuxFrame,
+) -> usize {
+    let encoded = yf.encode();
+    let chunk_limit = mux_in.max_chunk_bytes().min(hermes_relay_protocol::MAX_NOISE_PLAINTEXT_LEN);
+    let mut off = 0usize;
+    let mut total_sent = 0usize;
+    while off < encoded.len() {
+        let end = (off + chunk_limit).min(encoded.len());
+        let Ok(ct) = send_cipher.encrypt_with_ad(b"", &encoded[off..end]) else {
+            return 0;
+        };
+        total_sent += ct.len();
+        if out_tx_credit
+            .send(TunnelFrame {
+                version: 1,
+                client_id: cid_in.to_string(),
+                transport_epoch: 0,
+                body: Some(Body::NoiseData(NoiseData { ciphertext: ct })),
+            })
+            .await
+            .is_err()
+        {
+            return 0;
+        }
+        off = end;
+    }
+    total_sent
 }
 
 fn now_ms() -> u64 {

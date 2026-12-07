@@ -290,19 +290,22 @@ async fn handle_http_req(
     }
 
     // Stream response body in bounded chunks (supports Range 206 & large files without buffering)
+    let max_slice = mux.max_chunk_bytes().saturating_sub(64).max(1024);
     while let Some(frame_res) = res.body_mut().frame().await {
         match frame_res {
             Ok(frame) => {
                 if let Some(data) = frame.data_ref() {
-                    if !data.is_empty() {
-                        let chunk_frame = SubstreamFrame {
-                            payload: Some(Payload::HttpBodyChunk(HttpBodyChunk {
-                                data: data.to_vec(),
-                                eof: false,
-                            })),
-                        };
-                        if mux.send_substream_frame(stream_id, false, &chunk_frame, false).await.is_err() {
-                            return;
+                    for piece in data.chunks(max_slice) {
+                        if !piece.is_empty() {
+                            let chunk_frame = SubstreamFrame {
+                                payload: Some(Payload::HttpBodyChunk(HttpBodyChunk {
+                                    data: piece.to_vec(),
+                                    eof: false,
+                                })),
+                            };
+                            if mux.send_substream_frame(stream_id, false, &chunk_frame, false).await.is_err() {
+                                return;
+                            }
                         }
                     }
                 }

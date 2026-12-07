@@ -24,7 +24,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .map_err(|_| "expected 32-byte root pubkey")?;
     let root_verifying_key = VerifyingKey::from_bytes(&root_vk_arr)?;
 
-    let identity = Arc::new(SidecarIdentity::generate());
+    let identity = match (
+        std::env::var("HERMES_RELAY_ED25519_SEED_HEX").ok(),
+        std::env::var("HERMES_RELAY_X25519_SEED_HEX").ok(),
+    ) {
+        (Some(ed_hex), Some(x_hex)) => {
+            let ed_seed: [u8; 32] = hex::decode(ed_hex)?
+                .try_into()
+                .map_err(|_| "expected 32-byte Ed25519 seed")?;
+            let x_seed: [u8; 32] = hex::decode(x_hex)?
+                .try_into()
+                .map_err(|_| "expected 32-byte X25519 seed")?;
+            Arc::new(SidecarIdentity::from_seeds(ed_seed, x_seed))
+        }
+        _ => Arc::new(SidecarIdentity::generate()),
+    };
     let state_store = Arc::new(SidecarStateStore::new(state_dir)?);
 
     let _handle = start_sidecar(SidecarConfig {
