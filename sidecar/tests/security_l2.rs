@@ -1,0 +1,176 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use ed25519_dalek::SigningKey;
+use hermes_flux_relay_sidecar::guard::{
+    probe_hermes_gateway_status, validate_http_request_path, validate_loopback_target,
+    validate_ws_path, CookieJarMap,
+};
+use hermes_flux_relay_sidecar::identity::AntiRollbackState;
+use hermes_flux_relay_sidecar::tuf::TufVerifier;
+use hermes_relay_protocol::envelope::sign_envelope;
+use hermes_relay_protocol::wire::{
+    control_command::Command, CmdMigratePop, ControlCommand, DelegatedSigningKey, PopEndpoint,
+    PopManifest,
+};
+use hermes_relay_protocol::{DOMAIN_CONTROL_CMD, DOMAIN_POP_MANIFEST};
+use prost::Message;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+#[test]
+fn l2_loopback_ssrf_and_path_allowlist_guards() {
+    assert!(validate_loopback_target(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18789)).is_ok());
+    assert!(validate_loopback_target(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 18789)).is_ok());
+
+    for bad_ip in [
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+    ] {
+        assert!(validate_loopback_target(SocketAddr::new(bad_ip, 80)).is_err());
+    }
+
+    // Exact allowlist passes
+    assert!(validate_http_request_path("POST", "/auth/password-login").is_ok());
+    assert!(validate_http_request_path("GET", "/api/status").is_ok());
+    assert!(validate_http_request_path("POST", "/api/auth/ws-ticket").is_ok());
+    assert!(validate_http_request_path("GET", "/api/fs/download").is_ok());
+    assert!(validate_ws_path("/api/ws").is_ok());
+
+    // Traversal, smuggling, wrong methods, and /auth/* wildcard blocked
+    for (method, path) in [
+        ("GET", "/auth/password-login"),
+        ("POST", "/auth/other"),
+        ("GET", "/auth/oauth/callback"),
+        ("GET", "/api/ws"), // must use WS_TUNNEL, not HTTP_REQ
+        ("GET", "/api/../etc/passwd"),
+        ("GET", "/api/%2e%2e/secret"),
+        ("GET", "/api/%2E%2E/secret"),
+        ("GET", "/api/%2fetc/passwd"),
+        ("GET", "/api/%5csecret"),
+        ("GET", "/api/foo\\bar"),
+        ("GET", "//evil.com/api/status"),
+        ("GET", "/etc/passwd"),
+        ("GET", "/api/status?x=1"),
+    ] {
+        assert!(
+            validate_http_request_path(method, path).is_err(),
+            "expected {method} {path} to be rejected"
+        );
+    }
+
+    assert!(validate_ws_path("/api/other").is_err());
+    assert!(validate_ws_path("/api/../ws").is_err());
+}
+
+#[tokio::test]
+async fn l2_probe_rejects_non_gateway_html_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 512];
+        let _ = sock.read(&mut buf).await;
+        let _ = sock
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 13\r\n\r\n<html></html>")
+            .await;
+    });
+    assert!(probe_hermes_gateway_status(addr).await.is_err());
+}
+
+#[test]
+fn l2_cookie_jar_isolated_by_noise_remote_static() {
+    let jars = CookieJarMap::default();
+    let client_a = [0xAAu8; 32];
+    let client_b = [0xBBu8; 32];
+
+    jars.update_from_set_cookie(&client_a, "hermes_sid=secret_a; HttpOnly; Path=/");
+    assert_eq!(jars.cookie_header_for(&client_a).as_deref(), Some("hermes_sid=secret_a"));
+    assert_eq!(jars.cookie_header_for(&client_b), None);
+
+    jars.evict(&client_a);
+    assert_eq!(jars.cookie_header_for(&client_a), None);
+}
+
+#[test]
+fn l2_tuf_rejects_forged_replayed_and_untrusted_pop_commands() {
+    let root_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+    let cmd_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+    let rogue_sk = SigningKey::from_bytes(&[0x33u8; 32]);
+    let gw_pub = [0x44u8; 32];
+    let now = 1_700_000_000_000u64;
+
+    let mut tuf = TufVerifier::new(
+        root_sk.verifying_key(),
+        "inst_1".into(),
+        gw_pub,
+        AntiRollbackState::default(),
+    );
+
+    let manifest = PopManifest {
+        manifest_version: 2,
+        issued_at_ms: now - 1000,
+        expires_at_ms: now + 60_000,
+        pops: vec![PopEndpoint {
+            pop_id: "pop-hk-1".into(),
+            region_id: "cn-hk".into(),
+            wss_host: "hk1.relay.example".into(),
+            port: 443,
+            spki_pin_sha256: String::new(),
+        }],
+        cmd_signing_keys: vec![DelegatedSigningKey {
+            key_id: "kms-1".into(),
+            ed25519_pub_key: cmd_sk.verifying_key().to_bytes().to_vec(),
+            not_before_ms: now - 1000,
+            expires_at_ms: now + 60_000,
+        }],
+    };
+
+    // Forged manifest with rogue key fails
+    let forged_manifest = sign_envelope(&rogue_sk, "root", DOMAIN_POP_MANIFEST, manifest.encode_to_vec());
+    assert!(tuf.apply_manifest(&forged_manifest, now).is_err());
+
+    // Valid manifest succeeds
+    let valid_manifest = sign_envelope(&root_sk, "root", DOMAIN_POP_MANIFEST, manifest.encode_to_vec());
+    tuf.apply_manifest(&valid_manifest, now).unwrap();
+
+    // Rollback manifest version 2 -> 2 rejected
+    assert!(tuf.apply_manifest(&valid_manifest, now).is_err());
+
+    // Untrusted POP outside PopManifest rejected
+    let bad_pop_cmd = ControlCommand {
+        instance_id: "inst_1".into(),
+        gw_pub_key: gw_pub.to_vec(),
+        cmd_epoch: 1,
+        issued_at_ms: now,
+        expires_at_ms: now + 30_000,
+        command: Some(Command::MigratePop(CmdMigratePop {
+            target_pop_id: "evil-pop-99".into(),
+            deadline_sec: 30,
+            jitter_max_ms: 0,
+            reason: "hijack".into(),
+        })),
+    };
+    let bad_env = sign_envelope(&cmd_sk, "kms-1", DOMAIN_CONTROL_CMD, bad_pop_cmd.encode_to_vec());
+    assert!(tuf.verify_command(&bad_env, now).is_err());
+
+    // Valid migrate command succeeds
+    let good_cmd = ControlCommand {
+        instance_id: "inst_1".into(),
+        gw_pub_key: gw_pub.to_vec(),
+        cmd_epoch: 5,
+        issued_at_ms: now,
+        expires_at_ms: now + 30_000,
+        command: Some(Command::MigratePop(CmdMigratePop {
+            target_pop_id: "pop-hk-1".into(),
+            deadline_sec: 30,
+            jitter_max_ms: 0,
+            reason: "drain".into(),
+        })),
+    };
+    let good_env = sign_envelope(&cmd_sk, "kms-1", DOMAIN_CONTROL_CMD, good_cmd.encode_to_vec());
+    assert!(tuf.verify_command(&good_env, now).is_ok());
+
+    // Replay same cmd_epoch=5 fails
+    assert!(tuf.verify_command(&good_env, now).is_err());
+}

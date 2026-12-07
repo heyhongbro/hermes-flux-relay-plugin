@@ -1,0 +1,135 @@
+use std::collections::{HashMap, HashSet};
+
+use ed25519_dalek::VerifyingKey;
+use hermes_relay_protocol::envelope::verify_and_decode;
+use hermes_relay_protocol::wire::{
+    control_command::Command, ControlCommand, DelegatedSigningKey, PopManifest, SignedEnvelope,
+};
+use hermes_relay_protocol::{DOMAIN_CONTROL_CMD, DOMAIN_POP_MANIFEST};
+use thiserror::Error;
+
+use crate::identity::AntiRollbackState;
+
+#[derive(Debug, Error)]
+pub enum TufError {
+    #[error("signature verification failed")]
+    InvalidSignature,
+    #[error("manifest expired")]
+    ManifestExpired,
+    #[error("manifest version rollback detected")]
+    ManifestRollback,
+    #[error("unknown signing key_id: {0}")]
+    UnknownKeyId(String),
+    #[error("signing key expired or not yet valid")]
+    SigningKeyExpired,
+    #[error("command target instance_id or gw_pub_key mismatch")]
+    TargetMismatch,
+    #[error("command expired")]
+    CommandExpired,
+    #[error("command epoch replay/rollback detected")]
+    CommandEpochReplay,
+    #[error("migrate target pop_id not present in verified PopManifest: {0}")]
+    UntrustedTargetPop(String),
+}
+
+pub struct TufVerifier {
+    root_pub_key: VerifyingKey,
+    expected_instance_id: String,
+    expected_gw_pub_key: [u8; 32],
+    state: AntiRollbackState,
+    known_pops: HashSet<String>,
+    delegated_keys: HashMap<String, (VerifyingKey, u64, u64)>,
+}
+
+impl TufVerifier {
+    pub fn new(
+        root_pub_key: VerifyingKey,
+        expected_instance_id: String,
+        expected_gw_pub_key: [u8; 32],
+        initial_state: AntiRollbackState,
+    ) -> Self {
+        Self {
+            root_pub_key,
+            expected_instance_id,
+            expected_gw_pub_key,
+            state: initial_state,
+            known_pops: HashSet::new(),
+            delegated_keys: HashMap::new(),
+        }
+    }
+
+    pub fn anti_rollback_state(&self) -> &AntiRollbackState {
+        &self.state
+    }
+
+    pub fn apply_manifest(
+        &mut self,
+        envelope: &SignedEnvelope,
+        now_ms: u64,
+    ) -> Result<PopManifest, TufError> {
+        let manifest: PopManifest =
+            verify_and_decode(&self.root_pub_key, DOMAIN_POP_MANIFEST, envelope)
+                .map_err(|_| TufError::InvalidSignature)?;
+        if now_ms > manifest.expires_at_ms {
+            return Err(TufError::ManifestExpired);
+        }
+        if manifest.manifest_version <= self.state.manifest_version {
+            return Err(TufError::ManifestRollback);
+        }
+
+        let mut next_keys = HashMap::new();
+        for DelegatedSigningKey {
+            key_id,
+            ed25519_pub_key,
+            not_before_ms,
+            expires_at_ms,
+        } in &manifest.cmd_signing_keys
+        {
+            if let Ok(arr) = <[u8; 32]>::try_from(ed25519_pub_key.as_slice()) {
+                if let Ok(vk) = VerifyingKey::from_bytes(&arr) {
+                    next_keys.insert(key_id.clone(), (vk, *not_before_ms, *expires_at_ms));
+                }
+            }
+        }
+
+        self.known_pops = manifest.pops.iter().map(|p| p.pop_id.clone()).collect();
+        self.delegated_keys = next_keys;
+        self.state.manifest_version = manifest.manifest_version;
+        Ok(manifest)
+    }
+
+    pub fn verify_command(
+        &mut self,
+        envelope: &SignedEnvelope,
+        now_ms: u64,
+    ) -> Result<ControlCommand, TufError> {
+        let (vk, not_before, expires) = self
+            .delegated_keys
+            .get(&envelope.key_id)
+            .ok_or_else(|| TufError::UnknownKeyId(envelope.key_id.clone()))?;
+        if now_ms < *not_before || now_ms > *expires {
+            return Err(TufError::SigningKeyExpired);
+        }
+
+        let cmd: ControlCommand = verify_and_decode(vk, DOMAIN_CONTROL_CMD, envelope)
+            .map_err(|_| TufError::InvalidSignature)?;
+        if cmd.instance_id != self.expected_instance_id
+            || cmd.gw_pub_key.as_slice() != self.expected_gw_pub_key
+        {
+            return Err(TufError::TargetMismatch);
+        }
+        if now_ms > cmd.expires_at_ms {
+            return Err(TufError::CommandExpired);
+        }
+        if cmd.cmd_epoch <= self.state.last_applied_cmd_epoch {
+            return Err(TufError::CommandEpochReplay);
+        }
+        if let Some(Command::MigratePop(m)) = &cmd.command {
+            if !self.known_pops.contains(&m.target_pop_id) {
+                return Err(TufError::UntrustedTargetPop(m.target_pop_id.clone()));
+            }
+        }
+        self.state.last_applied_cmd_epoch = cmd.cmd_epoch;
+        Ok(cmd)
+    }
+}
