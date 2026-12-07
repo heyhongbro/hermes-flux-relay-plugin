@@ -1,0 +1,133 @@
+syntax = "proto3";
+
+package hermes.relay.v1;
+
+import "control_commands.proto";
+
+// Outer unencrypted routing and control envelope over WSS (TLS 1.3 over TCP/443).
+message TunnelFrame {
+  uint32 version = 1;
+  string client_id = 2;
+  uint64 transport_epoch = 3; // Reserved for V2 seamless carrier migration (0 in V1)
+
+  oneof body {
+    AuthHello auth_hello = 10;
+    AuthAck auth_ack = 11;
+    ConnectReq connect_req = 12;
+    ConnectAck connect_ack = 13;
+    NoiseData noise_data = 14;
+    SessionCredit session_credit = 15;
+    QuotaState quota_state = 16;
+    SignedEnvelope cmd_envelope = 17;
+    PingPong ping_pong = 18;
+  }
+}
+
+message AuthHello {
+  bytes pop_ticket = 1; // Opaque signed ticket issued by Control Plane
+}
+
+message AuthAck {
+  bool ok = 1;
+  string pop_id = 2;
+  string error_code = 3;
+}
+
+message ConnectReq {
+  string instance_id = 1;
+  bytes client_pub_key = 2; // 32-byte X25519 static public key
+  string tunnel_kind = 3;   // "client_admin" in V1 ("peer_roomlink" reserved)
+}
+
+message ConnectAck {
+  bool ok = 1;
+  string error_code = 2;
+}
+
+message NoiseData {
+  bytes ciphertext = 1; // <= 65,535 bytes (includes 16-byte AEAD tag)
+}
+
+message SessionCredit {
+  uint64 credit_bytes = 1;
+}
+
+message QuotaState {
+  bool throttled = 1;
+  uint64 sustained_bps = 2;
+  uint64 throttled_bps = 3;
+  uint32 recommended_chunk_bytes = 4;  // e.g. <= 4096 when throttled, 16384 normal
+  uint32 recommended_window_bytes = 5; // e.g. 8192..16384 when throttled
+  uint64 monthly_remaining_bytes = 6;
+  uint64 attachment_warn_bytes = 7;
+}
+
+message PingPong {
+  bool is_pong = 1;
+  uint64 nonce = 2;
+  uint64 timestamp_ms = 3;
+}
+
+// Inner typed Yamux substream frame (length-prefixed: u32_be(len) || SubstreamFrame).
+message SubstreamFrame {
+  oneof payload {
+    HttpReqHead http_req_head = 1;
+    HttpResHead http_res_head = 2;
+    HttpBodyChunk http_body_chunk = 3;
+    WsOpen ws_open = 4;
+    WsOpenAck ws_open_ack = 5;
+    WsFrame ws_frame = 6;
+    WsClose ws_close = 7;
+    StreamError stream_error = 8;
+  }
+}
+
+message HttpHeader {
+  string name = 1;
+  string value = 2;
+}
+
+message HttpReqHead {
+  string method = 1;
+  string path = 2;
+  string query = 3;
+  repeated HttpHeader headers = 4;
+  bool has_body = 5;
+}
+
+message HttpResHead {
+  uint32 status = 1;
+  repeated HttpHeader headers = 2;
+  bool has_body = 3;
+}
+
+message HttpBodyChunk {
+  bytes data = 1;
+  bool eof = 2;
+}
+
+message WsOpen {
+  string path = 1;
+  string query = 2;
+}
+
+message WsOpenAck {
+  bool ok = 1;
+  uint32 status = 2;
+  string error_message = 3;
+}
+
+message WsFrame {
+  bool is_binary = 1;
+  bytes data = 2;
+}
+
+message WsClose {
+  uint32 code = 1;
+  string reason = 2;
+}
+
+message StreamError {
+  string code = 1;
+  string message = 2;
+}

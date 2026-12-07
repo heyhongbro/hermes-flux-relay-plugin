@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package hermes.relay.v1;
+
+message PairingAuthorizeParams {
+  string client_id = 1;
+  string redirect_uri = 2;
+  string code_challenge = 3; // base64url_nopad(SHA256("hermes-flux-pkce-v1\0" || ... || gw_pub_key))
+  string state = 4;
+  string instance_id = 5;
+  bytes gw_pub_key = 6;    // 32-byte X25519 static public key
+  string hostname = 7;
+}
+
+message PairingTokenRequest {
+  string code = 1;
+  string code_verifier = 2;
+  string redirect_uri = 3;
+  string instance_id = 4;
+  bytes gw_pub_key = 5;          // 32-byte X25519 static public key
+  bytes gw_identity_pub_key = 6; // 32-byte Ed25519 identity public key
+  bytes pop_signature = 7;       // Ed25519 over PkcePop message
+}
+
+message PreAuthBindRequest {
+  string instance_id = 1;
+  bytes gw_pub_key = 2;
+  bytes gw_identity_pub_key = 3;
+  string hostname = 4;
+}

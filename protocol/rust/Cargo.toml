@@ -1,0 +1,23 @@
+[package]
+name = "hermes-relay-protocol"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Public wire, Noise_IK_25519_AESGCM_SHA256, TUF SignedEnvelope, and PKCE PoP crate for Hermes Flux Relay"
+
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+bytes = "1"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hkdf = "0.12"
+prost = "0.13"
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+thiserror = "2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+[dev-dependencies]
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

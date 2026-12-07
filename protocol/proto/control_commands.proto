@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package hermes.relay.v1;
+
+// Verify Ed25519 signature over (domain_sep || payload_bytes) BEFORE decoding payload_bytes.
+message SignedEnvelope {
+  string key_id = 1;
+  bytes payload_bytes = 2;
+  bytes signature = 3; // 64-byte Ed25519 signature
+}
+
+message ControlCommand {
+  string instance_id = 1;
+  bytes gw_pub_key = 2; // 32-byte X25519 gateway static public key
+  uint64 cmd_epoch = 3; // Strictly monotonic per instance
+  uint64 issued_at_ms = 4;
+  uint64 expires_at_ms = 5;
+
+  oneof command {
+    CmdMigratePop migrate_pop = 10;
+    CmdForceReconnect force_reconnect = 11;
+    CmdUpdateStandby update_standby = 12;
+    CmdDisconnectRevoked disconnect_revoked = 13;
+  }
+}
+
+message CmdMigratePop {
+  string target_pop_id = 1;
+  uint32 deadline_sec = 2;
+  uint32 jitter_max_ms = 3;
+  string reason = 4;
+}
+
+message CmdForceReconnect {
+  uint32 jitter_max_ms = 1;
+  string reason = 2;
+}
+
+message CmdUpdateStandby {
+  string standby_pop_id = 1;
+}
+
+message CmdDisconnectRevoked {
+  bytes client_pub_key = 1; // 32-byte X25519 client static public key
+  uint64 revocation_epoch = 2;
+  string reason = 3;
+}

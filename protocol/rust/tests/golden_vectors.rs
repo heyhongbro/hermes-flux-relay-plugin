@@ -1,0 +1,307 @@
+use std::fs;
+use std::path::PathBuf;
+
+use ed25519_dalek::VerifyingKey;
+use hermes_relay_protocol::{
+    envelope::{sign_envelope, verify_and_decode, verify_envelope_raw},
+    noise::{derive_v2_epoch_subkey, rekey_aesgcm_256, InitiatorHandshake, ResponderHandshake},
+    pkce::{compute_code_challenge, verify_pkce_pop},
+    prologue::{encode_prologue, PrologueFields},
+    wire::{
+        decode_length_prefixed, encode_length_prefixed, substream_frame, tunnel_frame,
+        ControlCommand, HttpReqHead, PopManifest, SignedEnvelope, SubstreamFrame, TunnelFrame,
+    },
+    DOMAIN_CONTROL_CMD, DOMAIN_POP_MANIFEST, MAX_NOISE_PLAINTEXT_LEN,
+};
+use prost::Message;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Vectors {
+    prologue_canonical: PrologueVec,
+    noise_ik_full: NoiseIkVec,
+    v2_subkey_hkdf: V2SubkeyVec,
+    signed_envelope_ed25519: SignedEnvVec,
+    pkce_and_pop: PkceVec,
+}
+
+#[derive(Deserialize)]
+struct PrologueVec {
+    version: String,
+    instance_id: String,
+    client_pub_key_hex: String,
+    gw_pub_key_hex: String,
+    tunnel_kind: String,
+    encoded_hex: String,
+}
+
+#[derive(Deserialize)]
+struct TransportCase {
+    nonce: u64,
+    plaintext_hex: String,
+    ciphertext_hex: String,
+}
+
+#[derive(Deserialize)]
+struct RekeyCase {
+    k_rekeyed_hex: String,
+    nonce_after_rekey: u64,
+    plaintext_hex: String,
+    ciphertext_hex: String,
+}
+
+#[derive(Deserialize)]
+struct NoiseIkVec {
+    s_i_priv_hex: String,
+    s_i_pub_hex: String,
+    e_i_priv_hex: String,
+    s_r_priv_hex: String,
+    s_r_pub_hex: String,
+    e_r_priv_hex: String,
+    msg1_hex: String,
+    msg2_hex: String,
+    handshake_hash_hex: String,
+    cs_i2r_key_hex: String,
+    cs_r2i_key_hex: String,
+    transport_i2r: Vec<TransportCase>,
+    rekey_i2r: RekeyCase,
+    transport_r2i_0: TransportCase,
+}
+
+#[derive(Deserialize)]
+struct V2Case {
+    transport_epoch: u64,
+    subkey_hex: String,
+}
+
+#[derive(Deserialize)]
+struct V2SubkeyVec {
+    session_key_hex: String,
+    cases: Vec<V2Case>,
+}
+
+#[derive(Deserialize)]
+struct SignedEntry {
+    payload_hex: String,
+    signature_hex: String,
+}
+
+#[derive(Deserialize)]
+struct SignedEnvVec {
+    ed25519_pub_hex: String,
+    pop_manifest: SignedEntry,
+    control_command: SignedEntry,
+}
+
+#[derive(Deserialize)]
+struct PkceVec {
+    verifier: String,
+    gw_pub_key_hex: String,
+    instance_id: String,
+    code_challenge: String,
+    gw_identity_pub_hex: String,
+    pop_signature_hex: String,
+}
+
+fn hex32(s: &str) -> [u8; 32] {
+    hex::decode(s).unwrap().try_into().unwrap()
+}
+
+fn load_vectors() -> Vectors {
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.push("..");
+    path.push("test-vectors");
+    path.push("vectors-v0.1.0.json");
+    let raw = fs::read_to_string(path).unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[test]
+fn l1_golden_vectors_and_negative_guards() {
+    let v = load_vectors();
+
+    // 1. Canonical prologue
+    let p = &v.prologue_canonical;
+    let encoded_p = encode_prologue(&PrologueFields {
+        version: &p.version,
+        instance_id: &p.instance_id,
+        client_pub_key: hex32(&p.client_pub_key_hex),
+        gw_pub_key: hex32(&p.gw_pub_key_hex),
+        tunnel_kind: &p.tunnel_kind,
+    })
+    .unwrap();
+    assert_eq!(hex::encode(&encoded_p), p.encoded_hex);
+
+    // Negative: invalid tunnel_kind
+    assert!(encode_prologue(&PrologueFields {
+        version: &p.version,
+        instance_id: &p.instance_id,
+        client_pub_key: hex32(&p.client_pub_key_hex),
+        gw_pub_key: hex32(&p.gw_pub_key_hex),
+        tunnel_kind: "evil_kind",
+    })
+    .is_err());
+
+    // 2. Noise_IK 1-RTT Handshake (Initiator + Responder)
+    let nk = &v.noise_ik_full;
+    let mut init = InitiatorHandshake::new(
+        hex32(&nk.s_i_priv_hex),
+        hex32(&nk.s_r_pub_hex),
+        &encoded_p,
+        Some(hex32(&nk.e_i_priv_hex)),
+    );
+    // Negative: non-empty Msg 1 forbidden in V1
+    assert!(init.write_msg1(b"0rtt-rpc").is_err());
+
+    let msg1 = init.write_msg1(b"").unwrap();
+    assert_eq!(hex::encode(&msg1), nk.msg1_hex);
+
+    let mut resp = ResponderHandshake::new(
+        hex32(&nk.s_r_priv_hex),
+        &encoded_p,
+        Some(hex32(&nk.e_r_priv_hex)),
+    );
+    let remote_static = resp.read_msg1(&msg1).unwrap();
+    assert_eq!(hex::encode(remote_static), nk.s_i_pub_hex);
+
+    let (msg2, mut resp_tx) = resp.write_msg2(b"").unwrap();
+    assert_eq!(hex::encode(&msg2), nk.msg2_hex);
+
+    let mut init_tx = init.read_msg2(&msg2).unwrap();
+    assert_eq!(hex::encode(init_tx.handshake_hash), nk.handshake_hash_hex);
+    assert_eq!(hex::encode(resp_tx.handshake_hash), nk.handshake_hash_hex);
+    assert_eq!(hex::encode(init_tx.send.key()), nk.cs_i2r_key_hex);
+    assert_eq!(hex::encode(init_tx.recv.key()), nk.cs_r2i_key_hex);
+
+    // Tampered prologue fails Msg 1
+    let mut bad_p = encoded_p.clone();
+    bad_p[0] ^= 0xff;
+    let mut bad_resp = ResponderHandshake::new(hex32(&nk.s_r_priv_hex), &bad_p, None);
+    assert!(bad_resp.read_msg1(&msg1).is_err());
+
+    // 3. Transport encryption at n=0, 1, 2^32-1, 2^32
+    for case in &nk.transport_i2r {
+        init_tx.send.set_nonce_for_test(case.nonce);
+        resp_tx.recv.set_nonce_for_test(case.nonce);
+        let pt = hex::decode(&case.plaintext_hex).unwrap();
+        let ct = init_tx.send.encrypt_with_ad(b"", &pt).unwrap();
+        assert_eq!(hex::encode(&ct), case.ciphertext_hex);
+        let dec = resp_tx.recv.decrypt_with_ad(b"", &ct).unwrap();
+        assert_eq!(dec, pt);
+    }
+
+    // Negative: > 65,519B plaintext rejected
+    let oversized = vec![0u8; MAX_NOISE_PLAINTEXT_LEN + 1];
+    assert!(init_tx.send.encrypt_with_ad(b"", &oversized).is_err());
+
+    // 4. Deterministic Rekey without resetting nonce
+    let rk = &nk.rekey_i2r;
+    assert_eq!(
+        hex::encode(rekey_aesgcm_256(&hex32(&nk.cs_i2r_key_hex)).unwrap()),
+        rk.k_rekeyed_hex
+    );
+    init_tx.send.set_nonce_for_test(rk.nonce_after_rekey);
+    init_tx.send.rekey().unwrap();
+    assert_eq!(init_tx.send.nonce(), rk.nonce_after_rekey);
+    let ct_rk = init_tx
+        .send
+        .encrypt_with_ad(b"", &hex::decode(&rk.plaintext_hex).unwrap())
+        .unwrap();
+    assert_eq!(hex::encode(&ct_rk), rk.ciphertext_hex);
+
+    // 5. Responder -> Initiator transport
+    let r2i = &nk.transport_r2i_0;
+    let ct_r2i = resp_tx
+        .send
+        .encrypt_with_ad(b"", &hex::decode(&r2i.plaintext_hex).unwrap())
+        .unwrap();
+    assert_eq!(hex::encode(&ct_r2i), r2i.ciphertext_hex);
+    let dec_r2i = init_tx.recv.decrypt_with_ad(b"", &ct_r2i).unwrap();
+    assert_eq!(hex::encode(dec_r2i), r2i.plaintext_hex);
+
+    // 6. V2 Subkey HKDF
+    let sk = hex32(&v.v2_subkey_hkdf.session_key_hex);
+    for c in &v.v2_subkey_hkdf.cases {
+        assert_eq!(
+            hex::encode(derive_v2_epoch_subkey(&sk, c.transport_epoch)),
+            c.subkey_hex
+        );
+    }
+
+    // 7. SignedEnvelope Ed25519 verify-before-decode + tamper fail
+    let se = &v.signed_envelope_ed25519;
+    let vk = VerifyingKey::from_bytes(&hex32(&se.ed25519_pub_hex)).unwrap();
+    for (entry, dom) in [
+        (&se.pop_manifest, DOMAIN_POP_MANIFEST),
+        (&se.control_command, DOMAIN_CONTROL_CMD),
+    ] {
+        let env = SignedEnvelope {
+            key_id: "k1".into(),
+            payload_bytes: hex::decode(&entry.payload_hex).unwrap(),
+            signature: hex::decode(&entry.signature_hex).unwrap(),
+        };
+        verify_envelope_raw(&vk, dom, &env).unwrap();
+        let mut tampered = env.clone();
+        tampered.payload_bytes[0] ^= 0x01;
+        assert!(verify_envelope_raw(&vk, dom, &tampered).is_err());
+    }
+
+    // Also test full Protobuf SignedEnvelope sign -> verify_and_decode
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
+    let manifest = PopManifest {
+        manifest_version: 1,
+        issued_at_ms: 1_700_000_000_000,
+        expires_at_ms: 1_800_000_000_000,
+        pops: vec![],
+        cmd_signing_keys: vec![],
+    };
+    let env = sign_envelope(&signing_key, "root-1", DOMAIN_POP_MANIFEST, manifest.encode_to_vec());
+    let decoded: PopManifest =
+        verify_and_decode(&signing_key.verifying_key(), DOMAIN_POP_MANIFEST, &env).unwrap();
+    assert_eq!(decoded, manifest);
+    assert!(verify_and_decode::<ControlCommand>(
+        &signing_key.verifying_key(),
+        DOMAIN_CONTROL_CMD,
+        &env
+    )
+    .is_err());
+
+    // 8. PKCE & PoP
+    let pk = &v.pkce_and_pop;
+    let ch = compute_code_challenge(&pk.verifier, &hex32(&pk.gw_pub_key_hex)).unwrap();
+    assert_eq!(ch, pk.code_challenge);
+    let gw_vk = VerifyingKey::from_bytes(&hex32(&pk.gw_identity_pub_hex)).unwrap();
+    verify_pkce_pop(
+        &gw_vk,
+        &pk.instance_id,
+        &hex32(&pk.gw_pub_key_hex),
+        &pk.code_challenge,
+        &hex::decode(&pk.pop_signature_hex).unwrap(),
+    )
+    .unwrap();
+
+    // 9. Wire proto roundtrip
+    let tf = TunnelFrame {
+        version: 1,
+        client_id: "cli_1".into(),
+        transport_epoch: 0,
+        body: Some(tunnel_frame::Body::PingPong(hermes_relay_protocol::wire::PingPong {
+            is_pong: false,
+            nonce: 99,
+            timestamp_ms: 123456,
+        })),
+    };
+    assert_eq!(TunnelFrame::decode(tf.encode_to_vec().as_slice()).unwrap(), tf);
+
+    let sf = SubstreamFrame {
+        payload: Some(substream_frame::Payload::HttpReqHead(HttpReqHead {
+            method: "GET".into(),
+            path: "/api/status".into(),
+            query: "".into(),
+            headers: vec![],
+            has_body: false,
+        })),
+    };
+    let framed = encode_length_prefixed(&sf).unwrap();
+    assert_eq!(decode_length_prefixed::<SubstreamFrame>(&framed).unwrap(), sf);
+}

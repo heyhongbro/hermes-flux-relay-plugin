@@ -1,0 +1,49 @@
+syntax = "proto3";
+
+package hermes.relay.v1;
+
+// Signed by Offline Root Ed25519 key (domain_sep = "hermes-flux-pop-manifest-v1\0").
+message PopManifest {
+  uint64 manifest_version = 1;
+  uint64 issued_at_ms = 2;
+  uint64 expires_at_ms = 3;
+  repeated PopEndpoint pops = 4;
+  repeated DelegatedSigningKey cmd_signing_keys = 5;
+}
+
+message PopEndpoint {
+  string pop_id = 1;
+  string region_id = 2;
+  string wss_host = 3;
+  uint32 port = 4;
+  string spki_pin_sha256 = 5; // Optional TLS SPKI pin (base64)
+}
+
+message DelegatedSigningKey {
+  string key_id = 1;
+  bytes ed25519_pub_key = 2; // 32 bytes
+  uint64 not_before_ms = 3;
+  uint64 expires_at_ms = 4;
+}
+
+// Signed by delegated online cmd_signing_key (domain_sep = "hermes-flux-pop-live-v1\0").
+message PopLiveCatalog {
+  uint64 catalog_version = 1;
+  uint64 issued_at_ms = 2;
+  uint64 expires_at_ms = 3;
+  repeated PopLiveState states = 4;
+}
+
+enum PopStatus {
+  POP_STATUS_UNSPECIFIED = 0;
+  POP_STATUS_CANARY = 1;
+  POP_STATUS_ACTIVE = 2;
+  POP_STATUS_DRAINING = 3;
+  POP_STATUS_OFFLINE = 4;
+}
+
+message PopLiveState {
+  string pop_id = 1;
+  PopStatus status = 2;
+  uint32 load_pct = 3;
+}
