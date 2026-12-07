@@ -4,8 +4,8 @@
 
 ## 状态总览
 
-- **已完成**：仓库初始化与工程安全红线 `AGENTS.md` 落地；公共协议与 `sidecar` 架构方案对齐；**Phase 0（L1 协议规范、4 份 `.proto`、Rust `hermes-relay-protocol` crate 及 Python/TS/Rust 三端黄金向量字节级一致通过）已完成**；**Phase 1（Batch 1A Rust `sidecar` + 4/4 L2 安全负向测试、Batch 1B `sidecar` HTTP/WS 分片与限流速率调度及 TS 客户端跨语言 L3 联调）全部通过**。
-- **当前阶段**：**Phase 2（推进 `plugin-py` 自动选包、Ed25519 验签与 PKCE/CLI）**
+- **已完成**：仓库初始化与工程安全红线 `AGENTS.md` 落地；公共协议与 `sidecar` 架构方案对齐；**Phase 0（L1 协议规范、4 份 `.proto`、Rust `hermes-relay-protocol` crate 及 Python/TS/Rust 三端黄金向量字节级一致通过）已完成**；**Phase 1（Batch 1A/1B Rust `sidecar` + 4/4 L2 安全负向测试 + TS 跨语言 L3 联调）全部通过**；**Phase 2（`plugin-py` 平台自动选包、Ed25519 `SHA256SUMS.sig` 验签、PKCE/PoP、`hermes-relay` CLI 与 5/5 单测）已完成**；**Phase 3（`sidecar` TUF 多 POP 校验、Make-Before-Break `CMD_MIGRATE_POP` 迁流、心跳黑洞检测与自动切备，通过 L4 多 POP 混沌演练）已完成**。
+- **当前阶段**：**L1–L4 全部验收通过，就绪进入 Phase 4（L5 公网双节点与真机 24 小时稳定性灰度）**
 
 ## Phase 0 完成清单
 

@@ -38,8 +38,10 @@ pub enum SidecarEvent {
     ClientConnected { client_id: String, client_pub_key: [u8; 32] },
     ClientRevoked { client_pub_key: [u8; 32] },
     MigrateRequested { target_pop_id: String, deadline_sec: u32 },
+    Disconnected { reason: String },
 }
 
+#[derive(Clone)]
 pub struct SidecarConfig {
     pub instance_id: String,
     pub pop_ws_url: String,
@@ -86,6 +88,14 @@ impl SidecarHandle {
 }
 
 pub async fn start_sidecar(config: SidecarConfig) -> Result<SidecarHandle, Box<dyn std::error::Error + Send + Sync>> {
+    start_sidecar_with_heartbeat(config, 0, 0).await
+}
+
+pub async fn start_sidecar_with_heartbeat(
+    config: SidecarConfig,
+    heartbeat_interval_ms: u64,
+    blackhole_timeout_ms: u64,
+) -> Result<SidecarHandle, Box<dyn std::error::Error + Send + Sync>> {
     validate_loopback_target(config.gateway_addr)?;
     let probe = probe_hermes_gateway_status(config.gateway_addr).await?;
     info!(?probe, "verified local Hermes Gateway via /api/status");
@@ -98,7 +108,7 @@ pub async fn start_sidecar(config: SidecarConfig) -> Result<SidecarHandle, Box<d
         anti_rollback,
     );
     if let Some(env) = &config.initial_manifest {
-        tuf.apply_manifest(env, now_ms())?;
+        tuf.load_bootstrap_manifest(env, now_ms())?;
         config.state_store.save_anti_rollback(tuf.anti_rollback_state())?;
     }
 
@@ -149,19 +159,63 @@ pub async fn start_sidecar(config: SidecarConfig) -> Result<SidecarHandle, Box<d
     });
 
     tokio::spawn(async move {
+        let mut last_inbound_at = tokio::time::Instant::now();
+        let mut ping_nonce: u64 = 1;
+        let mut hb_interval = if heartbeat_interval_ms > 0 {
+            let mut iv = tokio::time::interval(std::time::Duration::from_millis(heartbeat_interval_ms));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            Some(iv)
+        } else {
+            None
+        };
+        let mut disconnect_reason: Option<String> = None;
+
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
                     break;
                 }
+                _ = async {
+                    if let Some(iv) = hb_interval.as_mut() {
+                        iv.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if blackhole_timeout_ms > 0
+                        && last_inbound_at.elapsed() >= std::time::Duration::from_millis(blackhole_timeout_ms)
+                    {
+                        warn!("sidecar heartbeat blackhole timeout elapsed");
+                        disconnect_reason = Some("blackhole_timeout".into());
+                        break;
+                    }
+                    ping_nonce = ping_nonce.wrapping_add(1);
+                    let _ = out_tx.try_send(TunnelFrame {
+                        version: 1,
+                        client_id: String::new(),
+                        transport_epoch: 0,
+                        body: Some(Body::PingPong(hermes_relay_protocol::wire::PingPong {
+                            is_pong: false,
+                            nonce: ping_nonce,
+                            timestamp_ms: now_ms(),
+                        })),
+                    });
+                }
                 msg_opt = ws_rx.next() => {
                     let msg = match msg_opt {
                         Some(Ok(m)) => m,
-                        _ => break,
+                        _ => {
+                            disconnect_reason = Some("ws_closed".into());
+                            break;
+                        }
                     };
+                    last_inbound_at = tokio::time::Instant::now();
                     let raw = match msg {
                         WsMessage::Binary(b) => b,
-                        WsMessage::Close(_) => break,
+                        WsMessage::Close(_) => {
+                            disconnect_reason = Some("ws_closed".into());
+                            break;
+                        }
                         _ => continue,
                     };
                     let frame = match TunnelFrame::decode(raw.as_slice()) {
@@ -379,6 +433,9 @@ pub async fn start_sidecar(config: SidecarConfig) -> Result<SidecarHandle, Box<d
             }
         }
         writer_task.abort();
+        if let Some(reason) = disconnect_reason {
+            let _ = events_tx.send(SidecarEvent::Disconnected { reason });
+        }
     });
 
     Ok(SidecarHandle {
@@ -563,4 +620,294 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[derive(Clone)]
+pub struct SidecarSupervisorConfig {
+    pub instance_id: String,
+    pub control_plane_url: String,
+    pub gateway_addr: SocketAddr,
+    pub identity: Arc<SidecarIdentity>,
+    pub state_store: Arc<SidecarStateStore>,
+    pub root_verifying_key: VerifyingKey,
+    pub initial_manifest: SignedEnvelope,
+    pub heartbeat_interval_ms: u64,
+    pub blackhole_timeout_ms: u64,
+}
+
+pub struct SidecarSupervisorHandle {
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl SidecarSupervisorHandle {
+    pub fn shutdown(&self) {
+        if let Some(tx) = self.shutdown_tx.lock().expect("sup shutdown").take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+pub async fn start_sidecar_supervisor(
+    cfg: SidecarSupervisorConfig,
+) -> Result<SidecarSupervisorHandle, Box<dyn std::error::Error + Send + Sync>> {
+    let anti_rollback = cfg.state_store.load_anti_rollback()?;
+    let mut tuf = TufVerifier::new(
+        cfg.root_verifying_key,
+        cfg.instance_id.clone(),
+        cfg.identity.noise_static_pub_bytes(),
+        anti_rollback,
+    );
+    tuf.load_bootstrap_manifest(&cfg.initial_manifest, now_ms())?;
+    cfg.state_store.save_anti_rollback(tuf.anti_rollback_state())?;
+
+    let (mut current_pop_id, current_ticket) =
+        request_pop_assignment(&cfg.control_plane_url, &cfg.instance_id, None, &[]).await?;
+    let first_ws_url = tuf
+        .resolve_pop_ws_url(&current_pop_id)
+        .ok_or_else(|| format!("untrusted initial POP from scheduler: {current_pop_id}"))?;
+
+    let mut current_handle = start_sidecar_with_heartbeat(
+        SidecarConfig {
+            instance_id: cfg.instance_id.clone(),
+            pop_ws_url: first_ws_url,
+            pop_ticket: current_ticket.clone(),
+            gateway_addr: cfg.gateway_addr,
+            identity: Arc::clone(&cfg.identity),
+            state_store: Arc::clone(&cfg.state_store),
+            root_verifying_key: cfg.root_verifying_key,
+            initial_manifest: Some(cfg.initial_manifest.clone()),
+        },
+        cfg.heartbeat_interval_ms,
+        cfg.blackhole_timeout_ms,
+    )
+    .await?;
+    let mut current_events = current_handle.take_events_rx().expect("events rx");
+
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => {
+                    current_handle.shutdown();
+                    break;
+                }
+                ev_opt = current_events.recv() => {
+                    let Some(ev) = ev_opt else {
+                        // Channel closed unexpectedly -> failover excluding current POP
+                        if let Ok((next_pop_id, next_ticket)) = request_pop_assignment(
+                            &cfg.control_plane_url,
+                            &cfg.instance_id,
+                            None,
+                            &[current_pop_id.clone()],
+                        ).await {
+                            if let Some(next_ws_url) = tuf.resolve_pop_ws_url(&next_pop_id) {
+                                if let Ok(new_handle) = start_sidecar_with_heartbeat(
+                                    SidecarConfig {
+                                        instance_id: cfg.instance_id.clone(),
+                                        pop_ws_url: next_ws_url,
+                                        pop_ticket: next_ticket,
+                                        gateway_addr: cfg.gateway_addr,
+                                        identity: Arc::clone(&cfg.identity),
+                                        state_store: Arc::clone(&cfg.state_store),
+                                        root_verifying_key: cfg.root_verifying_key,
+                                        initial_manifest: None,
+                                    },
+                                    cfg.heartbeat_interval_ms,
+                                    cfg.blackhole_timeout_ms,
+                                ).await {
+                                    current_pop_id = next_pop_id;
+                                    current_handle = new_handle;
+                                    current_events = current_handle.take_events_rx().expect("events rx");
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
+                    };
+                    match ev {
+                        SidecarEvent::MigrateRequested { target_pop_id, .. } => {
+                            let Some(target_ws_url) = tuf.resolve_pop_ws_url(&target_pop_id) else {
+                                warn!(pop = %target_pop_id, "ignoring migrate to untrusted POP");
+                                continue;
+                            };
+                            info!(from = %current_pop_id, to = %target_pop_id, "starting Make-Before-Break POP migration");
+                            let Ok((assigned_pop, next_ticket)) = request_pop_assignment(
+                                &cfg.control_plane_url,
+                                &cfg.instance_id,
+                                Some(&target_pop_id),
+                                &[],
+                            ).await else {
+                                continue;
+                            };
+                            let Some(assigned_ws) = tuf.resolve_pop_ws_url(&assigned_pop) else {
+                                continue;
+                            };
+                            let _ = target_ws_url;
+                            let Ok(new_handle) = start_sidecar_with_heartbeat(
+                                SidecarConfig {
+                                    instance_id: cfg.instance_id.clone(),
+                                    pop_ws_url: assigned_ws,
+                                    pop_ticket: next_ticket,
+                                    gateway_addr: cfg.gateway_addr,
+                                    identity: Arc::clone(&cfg.identity),
+                                    state_store: Arc::clone(&cfg.state_store),
+                                    root_verifying_key: cfg.root_verifying_key,
+                                    initial_manifest: None,
+                                },
+                                cfg.heartbeat_interval_ms,
+                                cfg.blackhole_timeout_ms,
+                            ).await else {
+                                continue;
+                            };
+                            let mut new_events = new_handle.take_events_rx().expect("new events rx");
+                            let mut authed = false;
+                            let wait_res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                                while let Some(nev) = new_events.recv().await {
+                                    if matches!(nev, SidecarEvent::Authenticated { .. }) {
+                                        authed = true;
+                                        break;
+                                    }
+                                }
+                            }).await;
+                            if wait_res.is_ok() && authed {
+                                info!(old = %current_pop_id, new = %assigned_pop, "Make-Before-Break authenticated on new POP; draining old POP");
+                                current_handle.shutdown();
+                                current_pop_id = assigned_pop;
+                                current_handle = new_handle;
+                                current_events = new_events;
+                            } else {
+                                new_handle.shutdown();
+                            }
+                        }
+                        SidecarEvent::Disconnected { reason } => {
+                            warn!(pop = %current_pop_id, %reason, "POP disconnected; failing over to standby POP");
+                            current_handle.shutdown();
+                            if let Ok((next_pop_id, next_ticket)) = request_pop_assignment(
+                                &cfg.control_plane_url,
+                                &cfg.instance_id,
+                                None,
+                                &[current_pop_id.clone()],
+                            ).await {
+                                if let Some(next_ws_url) = tuf.resolve_pop_ws_url(&next_pop_id) {
+                                    if let Ok(new_handle) = start_sidecar_with_heartbeat(
+                                        SidecarConfig {
+                                            instance_id: cfg.instance_id.clone(),
+                                            pop_ws_url: next_ws_url,
+                                            pop_ticket: next_ticket,
+                                            gateway_addr: cfg.gateway_addr,
+                                            identity: Arc::clone(&cfg.identity),
+                                            state_store: Arc::clone(&cfg.state_store),
+                                            root_verifying_key: cfg.root_verifying_key,
+                                            initial_manifest: None,
+                                        },
+                                        cfg.heartbeat_interval_ms,
+                                        cfg.blackhole_timeout_ms,
+                                    ).await {
+                                        current_pop_id = next_pop_id;
+                                        current_handle = new_handle;
+                                        current_events = current_handle.take_events_rx().expect("events rx");
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(SidecarSupervisorHandle {
+        shutdown_tx: Mutex::new(Some(shutdown_tx)),
+    })
+}
+
+async fn request_pop_assignment(
+    control_plane_url: &str,
+    instance_id: &str,
+    preferred_pop_id: Option<&str>,
+    exclude_pop_ids: &[String],
+) -> Result<(String, Vec<u8>), Box<dyn std::error::Error + Send + Sync>> {
+    use http_body_util::{BodyExt, Full};
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+
+    let trimmed = control_plane_url.trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or("control_plane_url must start with http://")?;
+    let (host_port, base_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let path = format!("{base_path}/v1/scheduler/assign");
+    let body_json = serde_json::json!({
+        "instance_id": instance_id,
+        "role": "gateway",
+        "device_id": "gw-dev",
+        "preferred_pop_id": preferred_pop_id,
+        "exclude_pop_ids": exclude_pop_ids,
+    });
+    let body_bytes = serde_json::to_vec(&body_json)?;
+
+    let stream = tokio::net::TcpStream::connect(host_port).await?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = Request::builder()
+        .method("POST")
+        .uri(&path)
+        .header("host", host_port)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body_bytes)))?;
+    let res = sender.send_request(req).await?;
+    let raw = res.into_body().collect().await?.to_bytes();
+    let val: serde_json::Value = serde_json::from_slice(&raw)?;
+    let pop_id = val["primaryPop"]["popId"]
+        .as_str()
+        .ok_or("missing primaryPop.popId")?
+        .to_string();
+    let ticket_b64 = val["popTicketB64"]
+        .as_str()
+        .ok_or("missing popTicketB64")?;
+    let ticket = decode_base64(ticket_b64).ok_or("invalid popTicketB64")?;
+    Ok((pop_id, ticket))
+}
+
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            vals[i] = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
+                b'=' if i >= 2 => {
+                    pad += 1;
+                    0
+                }
+                _ => return None,
+            };
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad == 0 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Some(out)
 }

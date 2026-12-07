@@ -133,6 +133,11 @@ fn l2_tuf_rejects_forged_replayed_and_untrusted_pop_commands() {
     // Valid manifest succeeds
     let valid_manifest = sign_envelope(&root_sk, "root", DOMAIN_POP_MANIFEST, manifest.encode_to_vec());
     tuf.apply_manifest(&valid_manifest, now).unwrap();
+    assert_eq!(
+        tuf.resolve_pop_ws_url("pop-hk-1").as_deref(),
+        Some("wss://hk1.relay.example:443")
+    );
+    assert_eq!(tuf.resolve_pop_ws_url("evil-pop-99"), None);
 
     // Rollback manifest version 2 -> 2 rejected
     assert!(tuf.apply_manifest(&valid_manifest, now).is_err());

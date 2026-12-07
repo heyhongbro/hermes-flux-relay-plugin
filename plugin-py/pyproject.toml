@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-flux-relay"
+version = "0.1.0"
+description = "Open-source zero-trust E2EE relay plugin and standalone CLI for Hermes Gateway"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+  "cryptography>=42.0.0",
+]
+
+[project.scripts]
+hermes-relay = "hermes_flux_relay.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["hermes_flux_relay*"]

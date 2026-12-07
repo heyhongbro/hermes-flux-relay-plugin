@@ -38,6 +38,7 @@ pub struct TufVerifier {
     expected_gw_pub_key: [u8; 32],
     state: AntiRollbackState,
     known_pops: HashSet<String>,
+    pop_endpoints: HashMap<String, (String, u32)>,
     delegated_keys: HashMap<String, (VerifyingKey, u64, u64)>,
 }
 
@@ -54,8 +55,23 @@ impl TufVerifier {
             expected_gw_pub_key,
             state: initial_state,
             known_pops: HashSet::new(),
+            pop_endpoints: HashMap::new(),
             delegated_keys: HashMap::new(),
         }
+    }
+
+    pub fn has_pop(&self, pop_id: &str) -> bool {
+        self.known_pops.contains(pop_id)
+    }
+
+    pub fn resolve_pop_ws_url(&self, pop_id: &str) -> Option<String> {
+        let (host, port) = self.pop_endpoints.get(pop_id)?;
+        let scheme = if host == "127.0.0.1" || host == "localhost" {
+            "ws"
+        } else {
+            "wss"
+        };
+        Some(format!("{scheme}://{host}:{port}"))
     }
 
     pub fn anti_rollback_state(&self) -> &AntiRollbackState {
@@ -67,13 +83,35 @@ impl TufVerifier {
         envelope: &SignedEnvelope,
         now_ms: u64,
     ) -> Result<PopManifest, TufError> {
+        self.apply_manifest_inner(envelope, now_ms, false)
+    }
+
+    pub fn load_bootstrap_manifest(
+        &mut self,
+        envelope: &SignedEnvelope,
+        now_ms: u64,
+    ) -> Result<PopManifest, TufError> {
+        self.apply_manifest_inner(envelope, now_ms, true)
+    }
+
+    fn apply_manifest_inner(
+        &mut self,
+        envelope: &SignedEnvelope,
+        now_ms: u64,
+        allow_equal_version: bool,
+    ) -> Result<PopManifest, TufError> {
         let manifest: PopManifest =
             verify_and_decode(&self.root_pub_key, DOMAIN_POP_MANIFEST, envelope)
                 .map_err(|_| TufError::InvalidSignature)?;
         if now_ms > manifest.expires_at_ms {
             return Err(TufError::ManifestExpired);
         }
-        if manifest.manifest_version <= self.state.manifest_version {
+        let is_rollback = if allow_equal_version {
+            manifest.manifest_version < self.state.manifest_version
+        } else {
+            manifest.manifest_version <= self.state.manifest_version
+        };
+        if is_rollback {
             return Err(TufError::ManifestRollback);
         }
 
@@ -93,6 +131,11 @@ impl TufVerifier {
         }
 
         self.known_pops = manifest.pops.iter().map(|p| p.pop_id.clone()).collect();
+        self.pop_endpoints = manifest
+            .pops
+            .iter()
+            .map(|p| (p.pop_id.clone(), (p.wss_host.clone(), p.port)))
+            .collect();
         self.delegated_keys = next_keys;
         self.state.manifest_version = manifest.manifest_version;
         Ok(manifest)

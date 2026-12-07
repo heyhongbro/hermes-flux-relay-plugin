@@ -3,16 +3,17 @@ use std::sync::Arc;
 
 use ed25519_dalek::VerifyingKey;
 use hermes_flux_relay_sidecar::identity::{SidecarIdentity, SidecarStateStore};
-use hermes_flux_relay_sidecar::tunnel::{start_sidecar, SidecarConfig};
+use hermes_flux_relay_sidecar::tunnel::{
+    decode_base64, start_sidecar, start_sidecar_supervisor, SidecarConfig, SidecarSupervisorConfig,
+};
+use hermes_relay_protocol::wire::SignedEnvelope;
+use prost::Message;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt::init();
 
     let instance_id = std::env::var("HERMES_RELAY_INSTANCE_ID")?;
-    let pop_ws_url = std::env::var("HERMES_RELAY_POP_WS_URL")?;
-    let pop_ticket_hex = std::env::var("HERMES_RELAY_POP_TICKET_HEX")?;
-    let pop_ticket = hex::decode(pop_ticket_hex)?;
     let gateway_addr: SocketAddr = std::env::var("HERMES_GATEWAY_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:18789".to_string())
         .parse()?;
@@ -40,6 +41,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         _ => Arc::new(SidecarIdentity::generate()),
     };
     let state_store = Arc::new(SidecarStateStore::new(state_dir)?);
+
+    if let Ok(control_plane_url) = std::env::var("HERMES_RELAY_CONTROL_PLANE_URL") {
+        let manifest_b64 = std::env::var("HERMES_RELAY_POP_MANIFEST_B64")?;
+        let manifest_raw = decode_base64(&manifest_b64).ok_or("invalid HERMES_RELAY_POP_MANIFEST_B64")?;
+        let initial_manifest = SignedEnvelope::decode(manifest_raw.as_slice())?;
+        let heartbeat_interval_ms: u64 = std::env::var("HERMES_RELAY_HEARTBEAT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1500);
+        let blackhole_timeout_ms: u64 = std::env::var("HERMES_RELAY_BLACKHOLE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4000);
+
+        let _sup = start_sidecar_supervisor(SidecarSupervisorConfig {
+            instance_id,
+            control_plane_url,
+            gateway_addr,
+            identity,
+            state_store,
+            root_verifying_key,
+            initial_manifest,
+            heartbeat_interval_ms,
+            blackhole_timeout_ms,
+        })
+        .await?;
+        tokio::signal::ctrl_c().await?;
+        return Ok(());
+    }
+
+    let pop_ws_url = std::env::var("HERMES_RELAY_POP_WS_URL")?;
+    let pop_ticket_hex = std::env::var("HERMES_RELAY_POP_TICKET_HEX")?;
+    let pop_ticket = hex::decode(pop_ticket_hex)?;
 
     let _handle = start_sidecar(SidecarConfig {
         instance_id,
