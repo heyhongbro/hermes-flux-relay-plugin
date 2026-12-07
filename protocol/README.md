@@ -7,12 +7,12 @@
 ```text
 protocol/
 ├── proto/                      # Protobuf / JSON Schema 契约定义
-│   ├── tunnel_frame.proto      # 外层路由信封、Yamux/QUIC 流复用、V2 SIGNAL_ICE 预留帧
-│   ├── control_commands.proto  # 4 类签名下行指令 (CMD_MIGRATE_POP / FORCE_RECONNECT / UPDATE_STANDBY / DISCONNECT_REVOKED)
-│   ├── region_catalog.proto    # 离线根私钥签名的 RegionCatalog 与 InstanceDirectory 模型
-│   └── pairing_pkce.proto      # OAuth PKCE (SHA256(verifier || gwPubKey)) 与 Pre-Auth 契约
-├── crypto/                     # Noise_IK (1-RTT, prologue 绑定) 与 WebCrypto AESGCM 降级规范
-└── test-vectors/               # 跨语言黄金测试向量（Go / TypeScript / Python 共同校验字节级一致）
+│   ├── tunnel_frame.proto      # 外层路由信封（含不透明 pop_ticket、SESSION_CREDIT、QUOTA_STATE）、Typed HTTP_REQ/WS_TUNNEL 子流、V2 预留字段
+│   ├── control_commands.proto  # SignedEnvelope + 4 类签名下行指令 (CMD_MIGRATE_POP / FORCE_RECONNECT / UPDATE_STANDBY / DISCONNECT_REVOKED)
+│   ├── region_catalog.proto    # 离线根私钥签名的 PopManifest 与在线状态目录模型
+│   └── pairing_pkce.proto      # 规范化 PKCE (SHA256(... || gwPubKey)) 与 Ed25519 PoP 契约
+├── crypto/                     # 单一套件 Noise_IK_25519_AESGCM_SHA256 (1-RTT, 65,519B 明文上限, 规范化 prologue, 确定性 Rekey)
+└── test-vectors/               # 跨语言黄金测试向量（Rust / TypeScript / Python 共同校验字节级一致）
 ```
 
 ## 变更原则
