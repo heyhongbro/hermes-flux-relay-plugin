@@ -10,7 +10,7 @@
 |---|---|---|
 | `protocol/` | Proto3 + 跨语言黄金测试向量 | 公共帧格式、`Noise_IK_25519_AESGCM_SHA256` 规范、TUF 双层 `SignedEnvelope`、PKCE PoP 契约 |
 | `sidecar/` | **Rust (`tokio`)** | 跨平台静态守护进程（Linux `musl` + `rustls`、macOS `codesign`、Windows 静态），负责 WSS 传输、Noise_IK 响应方、Yamux 多路复用、Loopback-Only 安全代理 |
-| `plugin-py/` | **Python 3.10+** | 极薄 Hermes Gateway 插件壳（`gateway:startup`/`shutdown`、`hermes relay` CLI + 独立 `hermes-relay` 回退命令、内置 Ed25519 公钥验签自举安装 `sidecar`） |
+| `plugin-py/` | **Python 3.10+** | 极薄 Hermes Gateway 插件壳（`gateway:startup`/`shutdown`、`hermes-flux-relay` CLI、内置 Ed25519 公钥验签自举安装 `sidecar`） |
 
 ---
 

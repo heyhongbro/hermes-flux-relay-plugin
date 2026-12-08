@@ -7,4 +7,4 @@ provides_hooks: true
 hooks:
   - gateway:startup
   - gateway:shutdown
-entry_point: __init__:register
+entry_point: hermes_flux_relay:register

@@ -20,7 +20,7 @@ def default_state_dir() -> Path:
     override = os.environ.get("HERMES_RELAY_STATE_DIR", "").strip()
     if override:
         return Path(override)
-    return Path.home() / ".hermes-relay"
+    return Path.home() / ".hermes-flux-relay"
 
 
 def config_path(state_dir: Path) -> Path:
@@ -129,7 +129,7 @@ def build_sidecar_env(
     missing = [k for k in required if not cfg.get(k)]
     if missing:
         raise ValueError(
-            f"Relay gateway not enrolled yet (missing {', '.join(missing)}). Run `hermes-relay login` or `hermes-relay up` first."
+            f"Relay gateway not enrolled yet (missing {', '.join(missing)}). Run `hermes-flux-relay login` or `hermes-flux-relay up` first."
         )
 
     env: Dict[str, str] = {

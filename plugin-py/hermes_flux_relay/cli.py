@@ -1,4 +1,4 @@
-"""Standalone and plugin CLI (`hermes-relay`) with secret-safe enrollment."""
+"""Standalone and plugin CLI (`hermes-flux-relay`) with secret-safe enrollment."""
 
 from __future__ import annotations
 
@@ -125,7 +125,7 @@ def _start_loopback_callback_server() -> tuple[http.server.HTTPServer, Dict[str,
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="hermes-relay", description="Hermes Flux Relay CLI")
+    parser = argparse.ArgumentParser(prog="hermes-flux-relay", description="Hermes Flux Relay CLI")
     parser.add_argument(
         "--control-plane",
         default=os.environ.get("HERMES_RELAY_CONTROL_PLANE_URL", DEFAULT_CONTROL_PLANE_URL),
@@ -216,7 +216,7 @@ def run_cli(
                 f"{base}/v1/oauth/authorize",
                 method="POST",
                 body={
-                    "client_id": "hermes-relay-cli",
+                    "client_id": "hermes-flux-relay-cli",
                     "redirect_uri": redirect_uri,
                     "code_challenge": challenge,
                     "state": state_tok,
@@ -250,7 +250,7 @@ def run_cli(
                 f"{base}/v1/oauth/authorize",
                 method="POST",
                 body={
-                    "client_id": "hermes-relay-cli",
+                    "client_id": "hermes-flux-relay-cli",
                     "redirect_uri": redirect_uri,
                     "code_challenge": challenge,
                     "state": state_tok,
