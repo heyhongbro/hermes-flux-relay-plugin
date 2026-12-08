@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import re
+import re
 import secrets
 import sys
 import threading
@@ -74,6 +75,21 @@ def _http_json(
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _verify_and_pin_root_key(ident_obj: Dict[str, Any], returned_raw: Any) -> None:
+    if not isinstance(returned_raw, str):
+        raise ValueError("Invalid rootPubKeyHex from control plane")
+    returned_norm = returned_raw.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", returned_norm):
+        raise ValueError("Invalid rootPubKeyHex from control plane")
+    pinned_env = os.environ.get("HERMES_RELAY_PINNED_ROOT_VK_HEX", "").strip().lower()
+    if pinned_env and returned_norm != pinned_env:
+        raise ValueError("TUF root public key mismatch against pinned key")
+    existing_root = str(ident_obj.get("root_pub_key_hex") or "").strip().lower()
+    if existing_root and existing_root != returned_norm:
+        raise ValueError("TUF root public key mismatch (possible MITM)")
+    ident_obj["root_pub_key_hex"] = returned_norm
 
 
 def _call_http_json(
@@ -299,8 +315,8 @@ def run_cli(
                     "pop_signature_hex": pop_sig.hex(),
                 },
             )
+            _verify_and_pin_root_key(ident, tok_resp.get("rootPubKeyHex"))
             ident["control_plane_url"] = base
-            ident["root_pub_key_hex"] = tok_resp["rootPubKeyHex"]
             ident["pop_manifest_b64"] = tok_resp["popManifestB64"]
             if tok_resp.get("sessionToken"):
                 ident["session_token"] = tok_resp["sessionToken"]
@@ -349,8 +365,8 @@ def run_cli(
             },
         )
         if resp.get("popManifestB64") and resp.get("rootPubKeyHex"):
+            _verify_and_pin_root_key(ident, resp.get("rootPubKeyHex"))
             ident["control_plane_url"] = base
-            ident["root_pub_key_hex"] = resp["rootPubKeyHex"]
             ident["pop_manifest_b64"] = resp["popManifestB64"]
             if resp.get("sessionToken"):
                 ident["session_token"] = resp["sessionToken"]

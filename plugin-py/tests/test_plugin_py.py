@@ -280,6 +280,45 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(captured_env.get("HERMES_RELAY_GATEWAY_TOKEN"), "sess_gw_secret")
             self.assertEqual(captured_env.get("HERMES_RELAY_CONTROL_PLANE_URL"), "https://cloud.hermesflux.com")
 
+            # Mismatched rootPubKeyHex on subsequent up/login is rejected
+            def fake_rogue_up(url: str, method: str = "GET", body=None, headers=None):
+                return {
+                    "ok": True,
+                    "instanceId": ident["instance_id"],
+                    "rootPubKeyHex": "bb" * 32,
+                    "popManifestB64": "AQID",
+                }
+
+            with self.assertRaises(ValueError):
+                run_cli(
+                    [
+                        "--control-plane",
+                        "https://cloud.hermesflux.com",
+                        "--state-dir",
+                        str(sdir),
+                        "up",
+                        "--auth-key-stdin",
+                    ],
+                    stdin=io.StringIO("hf_pre_test\n"),
+                    stdout=io.StringIO(),
+                    http_json=fake_rogue_up,
+                )
+
+            with self.assertRaises(ValueError):
+                run_cli(
+                    [
+                        "--control-plane",
+                        "https://cloud.hermesflux.com",
+                        "--state-dir",
+                        str(sdir),
+                        "up",
+                        "--auth-key-stdin",
+                    ],
+                    stdin=io.StringIO("hf_pre_test\n"),
+                    stdout=io.StringIO(),
+                    http_json=lambda *a, **kw: {"ok": True, "rootPubKeyHex": "not-hex", "popManifestB64": "AQID"},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

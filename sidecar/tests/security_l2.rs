@@ -50,6 +50,18 @@ fn l2_loopback_ssrf_and_path_allowlist_guards() {
         ("GET", "/api/%5csecret"),
         ("GET", "/api/foo\\bar"),
         ("GET", "//evil.com/api/status"),
+        ("GET", "/api//status"),
+        ("POST", "/api//status"),
+        ("GET", "/api//ws"),
+        ("GET", "/api/%77s"),
+        ("POST", "/api/statu%73"),
+        ("GET", "/api/auth/ws-ticke%74"),
+        ("GET", "/api/ws/"),
+        ("GET", "/api/WS"),
+        ("TRACE", "/api/status"),
+        ("TRACE", "/api/sessions"),
+        ("GET", "/api/foo;bar"),
+        ("GET", "/api/%252e%252e/secret"),
         ("GET", "/etc/passwd"),
         ("GET", "/api/status?x=1"),
     ] {
@@ -178,4 +190,51 @@ fn l2_tuf_rejects_forged_replayed_and_untrusted_pop_commands() {
 
     // Replay same cmd_epoch=5 fails
     assert!(tuf.verify_command(&good_env, now).is_err());
+}
+
+#[test]
+fn l2_offline_revocation_sync_and_root_key_pinning() {
+    use std::collections::HashSet;
+    use hermes_flux_relay_sidecar::identity::SidecarStateStore;
+    use hermes_flux_relay_sidecar::tunnel::{apply_cp_device_list, verify_or_pin_root_vk};
+
+    let tmp_dir = std::env::temp_dir().join(format!("hermes-l2-sec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let store = SidecarStateStore::new(&tmp_dir).unwrap();
+
+    // 1. Offline revocation sync prunes previously authorized key and persists revocation
+    let pk_a = [0xAAu8; 32];
+    let pk_b = [0xBBu8; 32];
+    let mut authorized = HashSet::from([pk_a, pk_b]);
+    store.save_authorized_clients(&authorized).unwrap();
+    let mut revoked_hex = HashSet::new();
+
+    let cp_list = vec![
+        serde_json::json!({
+            "clientPubKeyHex": hex::encode(pk_a),
+            "revokedAtMs": 1700000001000u64,
+            "revocationEpoch": 7
+        }),
+        serde_json::json!({
+            "clientPubKeyHex": hex::encode(pk_b),
+            "revokedAtMs": serde_json::Value::Null
+        }),
+    ];
+    let newly_revoked = apply_cp_device_list(&cp_list, &store, &mut authorized, &mut revoked_hex).unwrap();
+    assert_eq!(newly_revoked, vec![pk_a]);
+    assert!(!authorized.contains(&pk_a), "revoked device must be pruned");
+    assert!(authorized.contains(&pk_b));
+    assert!(revoked_hex.contains(&hex::encode(pk_a)));
+    assert!(!store.load_authorized_clients().unwrap().contains(&pk_a));
+    assert!(store.load_revoked_devices().unwrap().iter().any(|r| r.client_pub_key_hex == hex::encode(pk_a)));
+
+    // 2. Root key pinning rejects key swap
+    let root_a = SigningKey::from_bytes(&[0x11u8; 32]).verifying_key();
+    let root_b = SigningKey::from_bytes(&[0x22u8; 32]).verifying_key();
+    let mut ar = AntiRollbackState::default();
+    verify_or_pin_root_vk(&mut ar, &root_a).unwrap();
+    assert_eq!(ar.pinned_root_vk_hex.as_deref(), Some(hex::encode(root_a.to_bytes()).as_str()));
+    assert!(verify_or_pin_root_vk(&mut ar, &root_b).is_err(), "root key swap must be rejected");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

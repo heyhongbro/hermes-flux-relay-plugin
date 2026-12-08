@@ -11,6 +11,7 @@ use prost::Message;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     tracing_subscriber::fmt::init();
 
     let instance_id = std::env::var("HERMES_RELAY_INSTANCE_ID")?;
@@ -19,7 +20,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .parse()?;
     let state_dir = std::env::var("HERMES_RELAY_STATE_DIR")
         .unwrap_or_else(|_| ".hermes-relay-state".to_string());
-    let root_vk_hex = std::env::var("HERMES_RELAY_ROOT_VK_HEX")?;
+    let root_vk_hex = match option_env!("HERMES_RELAY_PINNED_ROOT_VK_HEX") {
+        Some(pinned) => {
+            if let Ok(env_vk) = std::env::var("HERMES_RELAY_ROOT_VK_HEX") {
+                if !env_vk.trim().eq_ignore_ascii_case(pinned.trim()) {
+                    return Err("HERMES_RELAY_ROOT_VK_HEX does not match pinned TUF root key".into());
+                }
+            }
+            pinned.trim().to_string()
+        }
+        None => std::env::var("HERMES_RELAY_ROOT_VK_HEX")?,
+    };
     let root_vk_arr: [u8; 32] = hex::decode(root_vk_hex)?
         .try_into()
         .map_err(|_| "expected 32-byte root pubkey")?;

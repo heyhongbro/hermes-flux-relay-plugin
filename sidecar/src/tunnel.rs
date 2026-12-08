@@ -103,11 +103,13 @@ pub async fn start_sidecar_with_heartbeat(
     heartbeat_interval_ms: u64,
     blackhole_timeout_ms: u64,
 ) -> Result<SidecarHandle, Box<dyn std::error::Error + Send + Sync>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     validate_loopback_target(config.gateway_addr)?;
     let probe = probe_hermes_gateway_status(config.gateway_addr).await?;
     info!(?probe, "verified local Hermes Gateway via /api/status");
 
-    let anti_rollback = config.state_store.load_anti_rollback()?;
+    let mut anti_rollback = config.state_store.load_anti_rollback()?;
+    verify_or_pin_root_vk(&mut anti_rollback, &config.root_verifying_key)?;
     let mut tuf = TufVerifier::new(
         config.root_verifying_key,
         config.instance_id.clone(),
@@ -116,8 +118,8 @@ pub async fn start_sidecar_with_heartbeat(
     );
     if let Some(env) = &config.initial_manifest {
         tuf.load_bootstrap_manifest(env, now_ms())?;
-        config.state_store.save_anti_rollback(tuf.anti_rollback_state())?;
     }
+    config.state_store.save_anti_rollback(tuf.anti_rollback_state())?;
 
     let (ws_stream, _) = tokio_tungstenite::connect_async(&config.pop_ws_url).await?;
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
@@ -146,6 +148,14 @@ pub async fn start_sidecar_with_heartbeat(
     let authorized: Arc<RwLock<HashSet<[u8; 32]>>> = Arc::new(RwLock::new(
         config.state_store.load_authorized_clients()?,
     ));
+    let revoked_hex: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(
+        config
+            .state_store
+            .load_revoked_devices()?
+            .into_iter()
+            .map(|r| r.client_pub_key_hex.to_ascii_lowercase())
+            .collect(),
+    ));
     if let Some(ref cp_url) = config.control_plane_url {
         if let Err(e) = sync_authorized_devices_from_cp(
             cp_url,
@@ -153,20 +163,13 @@ pub async fn start_sidecar_with_heartbeat(
             config.gateway_token.as_deref(),
             &config.state_store,
             &authorized,
+            &revoked_hex,
         )
         .await
         {
             warn!(error = %e, "initial authorized devices sync failed; using local cache");
         }
     }
-    let revoked_hex: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(
-        config
-            .state_store
-            .load_revoked_devices()?
-            .into_iter()
-            .map(|r| r.client_pub_key_hex)
-            .collect(),
-    ));
 
     let throttled_state = Arc::new(Mutex::new((false, None::<u32>, None::<u32>)));
     let low_pace_bps = Arc::new(AtomicU64::new(0));
@@ -297,17 +300,21 @@ pub async fn start_sidecar_with_heartbeat(
                         Some(Body::CmdEnvelope(env)) => {
                             match tuf.verify_command(&env, now_ms()) {
                                 Ok(cmd) => {
-                                    let _ = config.state_store.save_anti_rollback(tuf.anti_rollback_state());
+                                    if let Err(e) = config.state_store.save_anti_rollback(tuf.anti_rollback_state()) {
+                                        warn!(error = %e, "failed to persist anti-rollback state");
+                                    }
                                     match cmd.command {
                                         Some(Command::DisconnectRevoked(rev)) => {
                                             if let Ok(pk) = <[u8; 32]>::try_from(rev.client_pub_key.as_slice()) {
                                                 let pk_hex = hex::encode(pk);
                                                 revoked_hex.write().await.insert(pk_hex.clone());
-                                                let _ = config.state_store.append_revoked_device(RevokedDeviceRecord {
+                                                if let Err(e) = config.state_store.append_revoked_device(RevokedDeviceRecord {
                                                     client_pub_key_hex: pk_hex,
                                                     revocation_epoch: rev.revocation_epoch,
                                                     reason: rev.reason,
-                                                });
+                                                }) {
+                                                    warn!(error = %e, "failed to persist revoked device");
+                                                }
                                                 cookie_jars.evict(&pk);
                                                 let mut map = sessions.write().await;
                                                 map.retain(|_, st| match st {
@@ -358,16 +365,31 @@ pub async fn start_sidecar_with_heartbeat(
                             }
                             if !authorized.read().await.contains(&client_pk) {
                                 if let Some(ref cp_url) = config.control_plane_url {
-                                    if let Err(e) = sync_authorized_devices_from_cp(
+                                    match sync_authorized_devices_from_cp(
                                         cp_url,
                                         &config.instance_id,
                                         config.gateway_token.as_deref(),
                                         &config.state_store,
                                         &authorized,
+                                        &revoked_hex,
                                     )
                                     .await
                                     {
-                                        warn!(error = %e, "on-demand device sync failed");
+                                        Ok(newly_revoked) if !newly_revoked.is_empty() => {
+                                            let mut map = sessions.write().await;
+                                            for pk in newly_revoked {
+                                                cookie_jars.evict(&pk);
+                                                map.retain(|_, st| match st {
+                                                    ClientSessionState::AwaitingMsg1 { expected_client_pub_key, .. } => *expected_client_pub_key != pk,
+                                                    ClientSessionState::Active { client_pub_key, .. } => *client_pub_key != pk,
+                                                });
+                                                let _ = events_tx.send(SidecarEvent::ClientRevoked { client_pub_key: pk });
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            warn!(error = %e, "on-demand device sync failed");
+                                        }
                                     }
                                 }
                             }
@@ -815,7 +837,8 @@ impl SidecarSupervisorHandle {
 pub async fn start_sidecar_supervisor(
     cfg: SidecarSupervisorConfig,
 ) -> Result<SidecarSupervisorHandle, Box<dyn std::error::Error + Send + Sync>> {
-    let anti_rollback = cfg.state_store.load_anti_rollback()?;
+    let mut anti_rollback = cfg.state_store.load_anti_rollback()?;
+    verify_or_pin_root_vk(&mut anti_rollback, &cfg.root_verifying_key)?;
     let mut tuf = TufVerifier::new(
         cfg.root_verifying_key,
         cfg.instance_id.clone(),
@@ -825,8 +848,14 @@ pub async fn start_sidecar_supervisor(
     tuf.load_bootstrap_manifest(&cfg.initial_manifest, now_ms())?;
     cfg.state_store.save_anti_rollback(tuf.anti_rollback_state())?;
 
-    let (mut current_pop_id, current_ticket) =
-        request_pop_assignment(&cfg.control_plane_url, &cfg.instance_id, None, &[]).await?;
+    let (mut current_pop_id, current_ticket) = request_pop_assignment(
+        &cfg.control_plane_url,
+        &cfg.instance_id,
+        cfg.gateway_token.as_deref(),
+        None,
+        &[],
+    )
+    .await?;
     let first_ws_url = tuf
         .resolve_pop_ws_url(&current_pop_id)
         .ok_or_else(|| format!("untrusted initial POP from scheduler: {current_pop_id}"))?;
@@ -865,6 +894,7 @@ pub async fn start_sidecar_supervisor(
                         if let Ok((next_pop_id, next_ticket)) = request_pop_assignment(
                             &cfg.control_plane_url,
                             &cfg.instance_id,
+                            cfg.gateway_token.as_deref(),
                             None,
                             &[current_pop_id.clone()],
                         ).await {
@@ -904,6 +934,7 @@ pub async fn start_sidecar_supervisor(
                             let Ok((assigned_pop, next_ticket)) = request_pop_assignment(
                                 &cfg.control_plane_url,
                                 &cfg.instance_id,
+                                cfg.gateway_token.as_deref(),
                                 Some(&target_pop_id),
                                 &[],
                             ).await else {
@@ -957,6 +988,7 @@ pub async fn start_sidecar_supervisor(
                             if let Ok((next_pop_id, next_ticket)) = request_pop_assignment(
                                 &cfg.control_plane_url,
                                 &cfg.instance_id,
+                                cfg.gateway_token.as_deref(),
                                 None,
                                 &[current_pop_id.clone()],
                             ).await {
@@ -1075,50 +1107,91 @@ async fn control_plane_http_json(
     Ok(serde_json::from_slice(&raw)?)
 }
 
+pub fn verify_or_pin_root_vk(
+    state: &mut crate::identity::AntiRollbackState,
+    root_vk: &VerifyingKey,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let vk_hex = hex::encode(root_vk.to_bytes());
+    if let Some(ref pinned) = state.pinned_root_vk_hex {
+        if !pinned.eq_ignore_ascii_case(&vk_hex) {
+            return Err("TUF root verifying key mismatch against pinned key".into());
+        }
+    } else {
+        state.pinned_root_vk_hex = Some(vk_hex);
+    }
+    Ok(())
+}
+
+pub fn apply_cp_device_list(
+    list: &[serde_json::Value],
+    state_store: &SidecarStateStore,
+    authorized: &mut HashSet<[u8; 32]>,
+    revoked_hex: &mut HashSet<String>,
+) -> Result<Vec<[u8; 32]>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut auth_changed = false;
+    let mut newly_revoked = Vec::new();
+    for item in list {
+        let Some(hex_pk) = item.get("clientPubKeyHex").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(bytes) = hex::decode(hex_pk.trim()) else {
+            continue;
+        };
+        let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+            continue;
+        };
+        let pk_lower = hex::encode(arr);
+        if item.get("revokedAtMs").is_some_and(|v| !v.is_null()) {
+            if authorized.remove(&arr) {
+                auth_changed = true;
+            }
+            if revoked_hex.insert(pk_lower.clone()) {
+                newly_revoked.push(arr);
+                let rev_epoch = item
+                    .get("revocationEpoch")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                state_store.append_revoked_device(RevokedDeviceRecord {
+                    client_pub_key_hex: pk_lower,
+                    revocation_epoch: rev_epoch,
+                    reason: "cp_sync_revoked".to_string(),
+                })?;
+            }
+            continue;
+        }
+        if !revoked_hex.contains(&pk_lower) && authorized.insert(arr) {
+            auth_changed = true;
+        }
+    }
+    if auth_changed {
+        state_store.save_authorized_clients(authorized)?;
+    }
+    Ok(newly_revoked)
+}
+
 async fn sync_authorized_devices_from_cp(
     cp_url: &str,
     instance_id: &str,
     gateway_token: Option<&str>,
     state_store: &SidecarStateStore,
     authorized: &Arc<RwLock<HashSet<[u8; 32]>>>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    revoked_hex: &Arc<RwLock<HashSet<String>>>,
+) -> Result<Vec<[u8; 32]>, Box<dyn std::error::Error + Send + Sync>> {
     let trimmed = cp_url.trim_end_matches('/');
     let url = format!("{trimmed}/v1/instances/{instance_id}/devices");
     let val = control_plane_http_json(&url, "GET", gateway_token, None).await?;
     let Some(list) = val.get("devices").and_then(|d| d.as_array()) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
-    let mut fetched = Vec::new();
-    for item in list {
-        if item.get("revokedAtMs").is_some_and(|v| !v.is_null()) {
-            continue;
-        }
-        if let Some(hex_pk) = item.get("clientPubKeyHex").and_then(|v| v.as_str()) {
-            if let Ok(bytes) = hex::decode(hex_pk.trim()) {
-                if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
-                    fetched.push(arr);
-                }
-            }
-        }
-    }
-    let mut changed = false;
-    {
-        let mut guard = authorized.write().await;
-        for pk in fetched {
-            if guard.insert(pk) {
-                changed = true;
-            }
-        }
-        if changed {
-            state_store.save_authorized_clients(&guard)?;
-        }
-    }
-    Ok(())
+    let mut auth_guard = authorized.write().await;
+    let mut rev_guard = revoked_hex.write().await;
+    apply_cp_device_list(list, state_store, &mut auth_guard, &mut rev_guard)
 }
 
 async fn request_pop_assignment(
     control_plane_url: &str,
     instance_id: &str,
+    gateway_token: Option<&str>,
     preferred_pop_id: Option<&str>,
     exclude_pop_ids: &[String],
 ) -> Result<(String, Vec<u8>), Box<dyn std::error::Error + Send + Sync>> {
@@ -1131,7 +1204,7 @@ async fn request_pop_assignment(
         "preferred_pop_id": preferred_pop_id,
         "exclude_pop_ids": exclude_pop_ids,
     });
-    let val = control_plane_http_json(&url, "POST", None, Some(&body_json)).await?;
+    let val = control_plane_http_json(&url, "POST", gateway_token, Some(&body_json)).await?;
     let pop_id = val["primaryPop"]["popId"]
         .as_str()
         .ok_or("missing primaryPop.popId")?

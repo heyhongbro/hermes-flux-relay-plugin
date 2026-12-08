@@ -21,6 +21,8 @@ pub enum IdentityError {
 pub struct AntiRollbackState {
     pub manifest_version: u64,
     pub last_applied_cmd_epoch: u64,
+    #[serde(default)]
+    pub pinned_root_vk_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -57,6 +59,10 @@ impl SidecarIdentity {
     }
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub struct SidecarStateStore {
     state_dir: PathBuf,
 }
@@ -65,27 +71,43 @@ impl SidecarStateStore {
     pub fn new(state_dir: impl Into<PathBuf>) -> Result<Self, IdentityError> {
         let dir = state_dir.into();
         fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
         Ok(Self { state_dir: dir })
     }
 
     fn atomic_write(&self, filename: &str, bytes: &[u8]) -> Result<(), IdentityError> {
         let target = self.state_dir.join(filename);
-        let tmp = self.state_dir.join(format!("{filename}.tmp"));
-        {
-            let mut f = fs::File::create(&tmp)?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .state_dir
+            .join(format!("{filename}.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> Result<(), IdentityError> {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
             f.write_all(bytes)?;
             f.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
+            fs::rename(&tmp, &target)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        if target.exists() {
-            let _ = fs::remove_file(&target);
-        }
-        fs::rename(&tmp, &target)?;
-        Ok(())
+        write_res
     }
 
     pub fn load_authorized_clients(&self) -> Result<HashSet<[u8; 32]>, IdentityError> {

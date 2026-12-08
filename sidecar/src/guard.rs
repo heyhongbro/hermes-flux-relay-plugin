@@ -95,24 +95,42 @@ pub async fn probe_hermes_gateway_status(addr: SocketAddr) -> Result<GatewayProb
     })
 }
 
-fn contains_forbidden_path_encoding(raw_path: &str) -> bool {
-    if raw_path.is_empty()
-        || !raw_path.starts_with('/')
-        || raw_path.starts_with("//")
-        || raw_path.contains('\0')
-        || raw_path.contains('\r')
-        || raw_path.contains('\n')
-        || raw_path.contains('\\')
-        || raw_path.contains('?')
-        || raw_path.contains('#')
+fn decode_percent_once(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn has_forbidden_decoded_chars(path: &str) -> bool {
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path.contains("//")
+        || path.contains(';')
+        || path.contains('\0')
+        || path.contains('\r')
+        || path.contains('\n')
+        || path.contains('\\')
+        || path.contains('?')
+        || path.contains('#')
     {
         return true;
     }
-    let lower = raw_path.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
-        return true;
-    }
-    for seg in raw_path.split('/') {
+    for seg in path.split('/') {
         if seg == ".." || seg == "." {
             return true;
         }
@@ -120,43 +138,78 @@ fn contains_forbidden_path_encoding(raw_path: &str) -> bool {
     false
 }
 
+fn contains_forbidden_path_encoding(raw_path: &str) -> Option<String> {
+    if has_forbidden_decoded_chars(raw_path) {
+        return None;
+    }
+    let lower = raw_path.to_ascii_lowercase();
+    if lower.contains("%00")
+        || lower.contains("%0a")
+        || lower.contains("%0d")
+        || lower.contains("%25")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%3b")
+        || lower.contains("%3f")
+        || lower.contains("%23")
+    {
+        return None;
+    }
+    let decoded = decode_percent_once(raw_path)?;
+    if has_forbidden_decoded_chars(&decoded) {
+        return None;
+    }
+    Some(decoded)
+}
+
 /// Strict canonical allowlist for `HTTP_REQ` substreams (blocks `/auth/*` wildcard & `/api/ws`).
 pub fn validate_http_request_path(method: &str, raw_path: &str) -> Result<String, GuardError> {
-    if contains_forbidden_path_encoding(raw_path) {
+    let Some(decoded) = contains_forbidden_path_encoding(raw_path) else {
         return Err(GuardError::ForbiddenPath(raw_path.to_string()));
-    }
+    };
     let upper_method = method.to_ascii_uppercase();
-    if raw_path == "/auth/password-login" {
+    if !matches!(
+        upper_method.as_str(),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+    ) {
+        return Err(GuardError::ForbiddenMethod(format!("{upper_method} {raw_path}")));
+    }
+    let norm_lower = decoded.trim_end_matches('/').to_ascii_lowercase();
+    if norm_lower == "/auth/password-login" {
         if upper_method != "POST" {
             return Err(GuardError::ForbiddenMethod(format!("{upper_method} {raw_path}")));
         }
         return Ok(raw_path.to_string());
     }
-    if raw_path == "/api/status" {
+    if norm_lower == "/api/status" {
         if upper_method != "GET" {
             return Err(GuardError::ForbiddenMethod(format!("{upper_method} {raw_path}")));
         }
         return Ok(raw_path.to_string());
     }
-    if raw_path == "/api/auth/ws-ticket" {
+    if norm_lower == "/api/auth/ws-ticket" {
         if upper_method != "POST" {
             return Err(GuardError::ForbiddenMethod(format!("{upper_method} {raw_path}")));
         }
         return Ok(raw_path.to_string());
     }
-    if raw_path == "/api/ws" {
+    if norm_lower == "/api/ws" {
         return Err(GuardError::ForbiddenPath(
             "/api/ws must use WS_TUNNEL substream".into(),
         ));
     }
-    if raw_path.starts_with("/api/") {
+    if norm_lower.starts_with("/api/") {
         return Ok(raw_path.to_string());
     }
     Err(GuardError::ForbiddenPath(raw_path.to_string()))
 }
 
 pub fn validate_ws_path(raw_path: &str) -> Result<String, GuardError> {
-    if contains_forbidden_path_encoding(raw_path) || raw_path != "/api/ws" {
+    let Some(decoded) = contains_forbidden_path_encoding(raw_path) else {
+        return Err(GuardError::ForbiddenPath(raw_path.to_string()));
+    };
+    if decoded != "/api/ws" {
         return Err(GuardError::ForbiddenPath(raw_path.to_string()));
     }
     Ok(raw_path.to_string())
