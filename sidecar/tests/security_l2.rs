@@ -238,3 +238,167 @@ fn l2_offline_revocation_sync_and_root_key_pinning() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+fn encode_base64_for_test(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[tokio::test]
+async fn test_scheduler_assign_bearer_and_manifest_refresh() {
+    use hermes_flux_relay_sidecar::tunnel::request_pop_assignment;
+
+    let root_sk = SigningKey::from_bytes(&[0x31u8; 32]);
+    let root_vk = root_sk.verifying_key();
+    let now = 1_700_000_000_000u64;
+
+    // 1. Simulate expired / stale bootstrap manifest from before DNS cutover
+    let stale_manifest = PopManifest {
+        manifest_version: 1,
+        issued_at_ms: now - 7_200_000,
+        expires_at_ms: now - 1_000,
+        pops: vec![PopEndpoint {
+            pop_id: "pop-cn-1".into(),
+            region_id: "cn-east".into(),
+            wss_host: "81.68.249.159".into(),
+            port: 8443,
+            spki_pin_sha256: String::new(),
+        }],
+        cmd_signing_keys: vec![],
+    };
+    let stale_env = sign_envelope(&root_sk, "root-1", DOMAIN_POP_MANIFEST, stale_manifest.encode_to_vec());
+
+    let mut tuf = TufVerifier::new(root_vk, "inst-test".into(), [9u8; 32], AntiRollbackState::default());
+    assert!(tuf.load_bootstrap_manifest(&stale_env, now).is_err(), "expired bootstrap manifest must error");
+
+    // 2. Fresh manifest returned inside /v1/scheduler/assign
+    let fresh_manifest = PopManifest {
+        manifest_version: 2,
+        issued_at_ms: now,
+        expires_at_ms: now + 3_600_000,
+        pops: vec![PopEndpoint {
+            pop_id: "pop-cn-1".into(),
+            region_id: "cn-east".into(),
+            wss_host: "cn1.relay.hermesflux.com".into(),
+            port: 443,
+            spki_pin_sha256: String::new(),
+        }],
+        cmd_signing_keys: vec![DelegatedSigningKey {
+            key_id: "kms-1".into(),
+            ed25519_pub_key: root_vk.to_bytes().to_vec(),
+            not_before_ms: now - 1000,
+            expires_at_ms: now + 3_600_000,
+        }],
+    };
+    let fresh_env = sign_envelope(&root_sk, "root-1", DOMAIN_POP_MANIFEST, fresh_manifest.encode_to_vec());
+    let fresh_manifest_b64 = encode_base64_for_test(&fresh_env.encode_to_vec());
+    let ticket_b64 = encode_base64_for_test(b"pop-ticket-1");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            let header_end;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let content_len = head_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+
+            let authorized = head_str
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer gw_tok_valid"));
+            let (status_line, body) = if !authorized {
+                ("401 Unauthorized", r#"{"error":"UNAUTHORIZED"}"#.to_string())
+            } else {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "primaryPop": { "popId": "pop-cn-1", "regionId": "cn-east", "wsUrl": "wss://cn1.relay.hermesflux.com" },
+                        "popTicketB64": ticket_b64,
+                        "popManifestB64": fresh_manifest_b64,
+                    })
+                    .to_string(),
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let cp_url = format!("http://{addr}");
+    // Missing token -> HTTP 401 surfaced
+    let err_missing = request_pop_assignment(&cp_url, "inst-test", None, None, &[])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_missing.contains("HTTP 401"), "expected HTTP 401 error, got: {err_missing}");
+
+    // Wrong token -> HTTP 401 surfaced
+    let err_wrong = request_pop_assignment(&cp_url, "inst-test", Some("wrong_tok"), None, &[])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_wrong.contains("HTTP 401"), "expected HTTP 401 error, got: {err_wrong}");
+
+    // Valid token -> 200 OK, decodes popManifestB64, updates TUF endpoints to cn1.relay.hermesflux.com:443
+    let (pop_id, ticket, maybe_env) =
+        request_pop_assignment(&cp_url, "inst-test", Some("gw_tok_valid"), None, &[])
+            .await
+            .unwrap();
+    assert_eq!(pop_id, "pop-cn-1");
+    assert_eq!(ticket, b"pop-ticket-1");
+    let refreshed_env = maybe_env.expect("expected decoded popManifestB64 envelope");
+    tuf.load_bootstrap_manifest(&refreshed_env, now).unwrap();
+    assert_eq!(
+        tuf.resolve_pop_ws_url("pop-cn-1").as_deref(),
+        Some("wss://cn1.relay.hermesflux.com:443")
+    );
+
+    // Forged manifest with wrong key must still be rejected
+    let forged_sk = SigningKey::from_bytes(&[0x99u8; 32]);
+    let forged_env = sign_envelope(&forged_sk, "root-1", DOMAIN_POP_MANIFEST, fresh_manifest.encode_to_vec());
+    assert!(tuf.load_bootstrap_manifest(&forged_env, now).is_err());
+
+    srv_handle.await.unwrap();
+}

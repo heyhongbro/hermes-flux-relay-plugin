@@ -845,10 +845,13 @@ pub async fn start_sidecar_supervisor(
         cfg.identity.noise_static_pub_bytes(),
         anti_rollback,
     );
-    tuf.load_bootstrap_manifest(&cfg.initial_manifest, now_ms())?;
-    cfg.state_store.save_anti_rollback(tuf.anti_rollback_state())?;
+    let mut active_manifest = cfg.initial_manifest.clone();
+    let bootstrap_res = tuf.load_bootstrap_manifest(&active_manifest, now_ms());
+    if let Err(ref e) = bootstrap_res {
+        warn!(error = %e, "initial bootstrap manifest invalid/expired; refreshing via scheduler assign");
+    }
 
-    let (mut current_pop_id, current_ticket) = request_pop_assignment(
+    let (mut current_pop_id, current_ticket, fresh_manifest) = request_pop_assignment(
         &cfg.control_plane_url,
         &cfg.instance_id,
         cfg.gateway_token.as_deref(),
@@ -856,6 +859,13 @@ pub async fn start_sidecar_supervisor(
         &[],
     )
     .await?;
+    if let Some(env) = fresh_manifest {
+        tuf.load_bootstrap_manifest(&env, now_ms())?;
+        active_manifest = env;
+    } else {
+        bootstrap_res?;
+    }
+    cfg.state_store.save_anti_rollback(tuf.anti_rollback_state())?;
     let first_ws_url = tuf
         .resolve_pop_ws_url(&current_pop_id)
         .ok_or_else(|| format!("untrusted initial POP from scheduler: {current_pop_id}"))?;
@@ -869,7 +879,7 @@ pub async fn start_sidecar_supervisor(
             identity: Arc::clone(&cfg.identity),
             state_store: Arc::clone(&cfg.state_store),
             root_verifying_key: cfg.root_verifying_key,
-            initial_manifest: Some(cfg.initial_manifest.clone()),
+            initial_manifest: Some(active_manifest.clone()),
             control_plane_url: Some(cfg.control_plane_url.clone()),
             gateway_token: cfg.gateway_token.clone(),
         },
@@ -891,13 +901,19 @@ pub async fn start_sidecar_supervisor(
                 ev_opt = current_events.recv() => {
                     let Some(ev) = ev_opt else {
                         // Channel closed unexpectedly -> failover excluding current POP
-                        if let Ok((next_pop_id, next_ticket)) = request_pop_assignment(
+                        if let Ok((next_pop_id, next_ticket, fresh_manifest)) = request_pop_assignment(
                             &cfg.control_plane_url,
                             &cfg.instance_id,
                             cfg.gateway_token.as_deref(),
                             None,
                             &[current_pop_id.clone()],
                         ).await {
+                            try_apply_refreshed_manifest(
+                                &mut tuf,
+                                &cfg.state_store,
+                                &mut active_manifest,
+                                fresh_manifest,
+                            );
                             if let Some(next_ws_url) = tuf.resolve_pop_ws_url(&next_pop_id) {
                                 if let Ok(new_handle) = start_sidecar_with_heartbeat(
                                     SidecarConfig {
@@ -908,7 +924,7 @@ pub async fn start_sidecar_supervisor(
                                         identity: Arc::clone(&cfg.identity),
                                         state_store: Arc::clone(&cfg.state_store),
                                         root_verifying_key: cfg.root_verifying_key,
-                                        initial_manifest: Some(cfg.initial_manifest.clone()),
+                                        initial_manifest: Some(active_manifest.clone()),
                                         control_plane_url: Some(cfg.control_plane_url.clone()),
                                         gateway_token: cfg.gateway_token.clone(),
                                     },
@@ -931,7 +947,7 @@ pub async fn start_sidecar_supervisor(
                                 continue;
                             };
                             info!(from = %current_pop_id, to = %target_pop_id, "starting Make-Before-Break POP migration");
-                            let Ok((assigned_pop, next_ticket)) = request_pop_assignment(
+                            let Ok((assigned_pop, next_ticket, fresh_manifest)) = request_pop_assignment(
                                 &cfg.control_plane_url,
                                 &cfg.instance_id,
                                 cfg.gateway_token.as_deref(),
@@ -940,6 +956,12 @@ pub async fn start_sidecar_supervisor(
                             ).await else {
                                 continue;
                             };
+                            try_apply_refreshed_manifest(
+                                &mut tuf,
+                                &cfg.state_store,
+                                &mut active_manifest,
+                                fresh_manifest,
+                            );
                             let Some(assigned_ws) = tuf.resolve_pop_ws_url(&assigned_pop) else {
                                 continue;
                             };
@@ -953,7 +975,7 @@ pub async fn start_sidecar_supervisor(
                                     identity: Arc::clone(&cfg.identity),
                                     state_store: Arc::clone(&cfg.state_store),
                                     root_verifying_key: cfg.root_verifying_key,
-                                    initial_manifest: Some(cfg.initial_manifest.clone()),
+                                    initial_manifest: Some(active_manifest.clone()),
                                     control_plane_url: Some(cfg.control_plane_url.clone()),
                                     gateway_token: cfg.gateway_token.clone(),
                                 },
@@ -985,13 +1007,19 @@ pub async fn start_sidecar_supervisor(
                         SidecarEvent::Disconnected { reason } => {
                             warn!(pop = %current_pop_id, %reason, "POP disconnected; failing over to standby POP");
                             current_handle.shutdown();
-                            if let Ok((next_pop_id, next_ticket)) = request_pop_assignment(
+                            if let Ok((next_pop_id, next_ticket, fresh_manifest)) = request_pop_assignment(
                                 &cfg.control_plane_url,
                                 &cfg.instance_id,
                                 cfg.gateway_token.as_deref(),
                                 None,
                                 &[current_pop_id.clone()],
                             ).await {
+                                try_apply_refreshed_manifest(
+                                    &mut tuf,
+                                    &cfg.state_store,
+                                    &mut active_manifest,
+                                    fresh_manifest,
+                                );
                                 if let Some(next_ws_url) = tuf.resolve_pop_ws_url(&next_pop_id) {
                                     if let Ok(new_handle) = start_sidecar_with_heartbeat(
                                         SidecarConfig {
@@ -1002,7 +1030,7 @@ pub async fn start_sidecar_supervisor(
                                             identity: Arc::clone(&cfg.identity),
                                             state_store: Arc::clone(&cfg.state_store),
                                             root_verifying_key: cfg.root_verifying_key,
-                                            initial_manifest: Some(cfg.initial_manifest.clone()),
+                                            initial_manifest: Some(active_manifest.clone()),
                                             control_plane_url: Some(cfg.control_plane_url.clone()),
                                             gateway_token: cfg.gateway_token.clone(),
                                         },
@@ -1075,7 +1103,7 @@ async fn control_plane_http_json(
     let req = builder.body(Full::new(Bytes::from(body_bytes)))?;
 
     let tcp = tokio::net::TcpStream::connect(&connect_addr).await?;
-    let raw = if use_tls {
+    let (status, raw) = if use_tls {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -1093,7 +1121,9 @@ async fn control_plane_http_json(
             let _ = conn.await;
         });
         let res = sender.send_request(req).await?;
-        res.into_body().collect().await?.to_bytes()
+        let status = res.status();
+        let raw = res.into_body().collect().await?.to_bytes();
+        (status, raw)
     } else {
         let io = TokioIo::new(tcp);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
@@ -1101,8 +1131,19 @@ async fn control_plane_http_json(
             let _ = conn.await;
         });
         let res = sender.send_request(req).await?;
-        res.into_body().collect().await?.to_bytes()
+        let status = res.status();
+        let raw = res.into_body().collect().await?.to_bytes();
+        (status, raw)
     };
+
+    if !status.is_success() {
+        return Err(format!(
+            "control plane HTTP {}: {}",
+            status.as_u16(),
+            String::from_utf8_lossy(&raw)
+        )
+        .into());
+    }
 
     Ok(serde_json::from_slice(&raw)?)
 }
@@ -1188,13 +1229,34 @@ async fn sync_authorized_devices_from_cp(
     apply_cp_device_list(list, state_store, &mut auth_guard, &mut rev_guard)
 }
 
-async fn request_pop_assignment(
+fn try_apply_refreshed_manifest(
+    tuf: &mut TufVerifier,
+    state_store: &SidecarStateStore,
+    active_manifest: &mut SignedEnvelope,
+    fresh_manifest: Option<SignedEnvelope>,
+) {
+    if let Some(env) = fresh_manifest {
+        match tuf.load_bootstrap_manifest(&env, now_ms()) {
+            Ok(_) => {
+                *active_manifest = env;
+                if let Err(e) = state_store.save_anti_rollback(tuf.anti_rollback_state()) {
+                    warn!(error = %e, "failed to persist refreshed anti-rollback state");
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "ignoring invalid/stale popManifestB64 from scheduler assign");
+            }
+        }
+    }
+}
+
+pub async fn request_pop_assignment(
     control_plane_url: &str,
     instance_id: &str,
     gateway_token: Option<&str>,
     preferred_pop_id: Option<&str>,
     exclude_pop_ids: &[String],
-) -> Result<(String, Vec<u8>), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(String, Vec<u8>, Option<SignedEnvelope>), Box<dyn std::error::Error + Send + Sync>> {
     let trimmed = control_plane_url.trim_end_matches('/');
     let url = format!("{trimmed}/v1/scheduler/assign");
     let body_json = serde_json::json!({
@@ -1213,7 +1275,12 @@ async fn request_pop_assignment(
         .as_str()
         .ok_or("missing popTicketB64")?;
     let ticket = decode_base64(ticket_b64).ok_or("invalid popTicketB64")?;
-    Ok((pop_id, ticket))
+    let fresh_manifest = val
+        .get("popManifestB64")
+        .and_then(|v| v.as_str())
+        .and_then(decode_base64)
+        .and_then(|raw| SignedEnvelope::decode(raw.as_slice()).ok());
+    Ok((pop_id, ticket, fresh_manifest))
 }
 
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
