@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 import argparse
+import http.server
 import json
 import os
 import re
 import secrets
 import sys
+import threading
+import urllib.parse
 import urllib.request
+import webbrowser
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TextIO
 
-from .bootstrap import detect_platform_triple, sidecar_asset_name
-from .pkce import compute_canonical_pkce_challenge
+from .bootstrap import detect_platform_triple, resolve_sidecar_binary, sidecar_asset_name
+from .pkce import compute_canonical_pkce_challenge, sign_gateway_pop
+from .state import (
+    DEFAULT_CONTROL_PLANE_URL,
+    build_sidecar_env,
+    default_state_dir,
+    ensure_gateway_identity,
+    load_config,
+    save_config,
+)
 
 _SECRET_PATTERN = re.compile(r"(hf_pre_[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+)")
 
@@ -44,43 +56,112 @@ def read_auth_key_safe(
     raise ValueError("Must provide --auth-key-stdin or --auth-key-file (raw CLI arg forbidden)")
 
 
-def _http_json(url: str, method: str = "GET", body: Optional[Dict[str, Any]] = None) -> Any:
+def _http_json(
+    url: str,
+    method: str = "GET",
+    body: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+) -> Any:
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Accept": "application/json"}
+    req_headers = {"Accept": "application/json"}
     if data is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        req_headers["Content-Type"] = "application/json"
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _call_http_json(
+    http_json: Callable[..., Any],
+    url: str,
+    *,
+    method: str = "GET",
+    body: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+) -> Any:
+    if headers:
+        try:
+            return http_json(url, method=method, body=body, headers=headers)
+        except TypeError:
+            pass
+    return http_json(url, method=method, body=body)
+
+
+def _start_loopback_callback_server() -> tuple[http.server.HTTPServer, Dict[str, Optional[str]], threading.Event]:
+    result: Dict[str, Optional[str]] = {"code": None, "state": None, "error": None}
+    done = threading.Event()
+
+    class CallbackHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/cb":
+                self.send_response(404)
+                self.end_headers()
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            result["code"] = (qs.get("code") or [None])[0]
+            result["state"] = (qs.get("state") or [None])[0]
+            result["error"] = (qs.get("error") or [None])[0]
+            body = (
+                "<!doctype html><html><body style='font-family:sans-serif;padding:32px;'>"
+                "<h2>Hermes Flux Relay 授权完成</h2>"
+                "<p>可以关闭此页面并返回终端。</p>"
+                "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            done.set()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), CallbackHandler)
+    return server, result, done
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hermes-relay", description="Hermes Flux Relay CLI")
     parser.add_argument(
         "--control-plane",
-        default=os.environ.get("HERMES_RELAY_CONTROL_PLANE_URL", "http://127.0.0.1:8787"),
+        default=os.environ.get("HERMES_RELAY_CONTROL_PLANE_URL", DEFAULT_CONTROL_PLANE_URL),
     )
+    parser.add_argument("--state-dir", default=None)
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_login = sub.add_parser("login", help="Start PKCE device pairing")
-    p_login.add_argument("--instance-id", required=True)
-    p_login.add_argument("--gw-pub-key-hex", required=True)
-    p_login.add_argument("--redirect-uri", default="http://127.0.0.1:4321/cb")
+    p_login.add_argument("--instance-id", default=None)
+    p_login.add_argument("--gw-pub-key-hex", default=None)
+    p_login.add_argument("--redirect-uri", default=None)
+    p_login.add_argument("--hostname", default=None)
+    p_login.add_argument("--no-browser", action="store_true")
+    p_login.add_argument("--no-wait", action="store_true")
+    p_login.add_argument("--timeout", type=int, default=300)
 
     p_up = sub.add_parser("up", help="Enroll headless node via pre-auth key")
-    p_up.add_argument("--instance-id", required=True)
-    p_up.add_argument("--gw-pub-key-hex", required=True)
-    p_up.add_argument("--gw-identity-pub-key-hex", required=True)
+    p_up.add_argument("--instance-id", default=None)
+    p_up.add_argument("--gw-pub-key-hex", default=None)
+    p_up.add_argument("--gw-identity-pub-key-hex", default=None)
+    p_up.add_argument("--hostname", default=None)
     p_up.add_argument("--auth-key-stdin", action="store_true")
     p_up.add_argument("--auth-key-file", default=None)
+
+    p_serve = sub.add_parser("serve", help="Run the E2EE Sidecar daemon using saved enrollment")
+    p_serve.add_argument("--gateway-addr", default="127.0.0.1:18789")
+    p_serve.add_argument("--sidecar-bin", default=None)
+    p_serve.add_argument("--insecure-ws-test", action="store_true")
 
     sub.add_parser("status", help="Show local relay platform & binary status")
 
     p_dev = sub.add_parser("devices", help="List authorized devices")
-    p_dev.add_argument("--instance-id", required=True)
+    p_dev.add_argument("--instance-id", default=None)
 
     p_rev = sub.add_parser("revoke", help="Revoke an authorized device")
-    p_rev.add_argument("--instance-id", required=True)
+    p_rev.add_argument("--instance-id", default=None)
     p_rev.add_argument("--device-id", required=True)
     return parser
 
@@ -95,33 +176,148 @@ def run_cli(
     parser = build_parser()
     args = parser.parse_args(argv)
     base = args.control_plane.rstrip("/")
+    state_dir = Path(args.state_dir) if args.state_dir else default_state_dir()
 
     if args.command == "status":
         triple = detect_platform_triple()
+        cfg = load_config(state_dir)
         stdout.write(
-            json.dumps({"platform": triple, "asset": sidecar_asset_name(triple)}) + "\n"
+            json.dumps(
+                {
+                    "platform": triple,
+                    "asset": sidecar_asset_name(triple),
+                    "stateDir": str(state_dir),
+                    "configured": bool(cfg.get("pop_manifest_b64") and cfg.get("instance_id")),
+                    "instanceId": cfg.get("instance_id"),
+                    "controlPlaneUrl": cfg.get("control_plane_url") or base,
+                    "gwPubKeyHex": cfg.get("gw_pub_key_hex"),
+                }
+            )
+            + "\n"
         )
         return 0
 
     if args.command == "login":
+        ident = ensure_gateway_identity(
+            state_dir,
+            instance_id=args.instance_id,
+            hostname=args.hostname,
+        )
+        instance_id = args.instance_id or ident["instance_id"]
+        gw_pub_hex = args.gw_pub_key_hex or ident["gw_pub_key_hex"]
         verifier = secrets.token_urlsafe(32)
-        challenge = compute_canonical_pkce_challenge(
-            verifier, bytes.fromhex(args.gw_pub_key_hex)
-        )
-        resp = http_json(
-            f"{base}/v1/oauth/authorize",
-            method="POST",
-            body={
-                "client_id": "hermes-relay-cli",
-                "redirect_uri": args.redirect_uri,
-                "code_challenge": challenge,
-                "state": secrets.token_urlsafe(12),
-                "instance_id": args.instance_id,
-                "gw_pub_key_hex": args.gw_pub_key_hex,
-            },
-        )
-        stdout.write(json.dumps({"verifyUrl": resp.get("verifyUrl"), "requestId": resp.get("requestId")}) + "\n")
-        return 0
+        challenge = compute_canonical_pkce_challenge(verifier, bytes.fromhex(gw_pub_hex))
+        state_tok = secrets.token_urlsafe(12)
+
+        if args.no_wait or args.redirect_uri:
+            redirect_uri = args.redirect_uri or "http://127.0.0.1:4321/cb"
+            resp = _call_http_json(
+                http_json,
+                f"{base}/v1/oauth/authorize",
+                method="POST",
+                body={
+                    "client_id": "hermes-relay-cli",
+                    "redirect_uri": redirect_uri,
+                    "code_challenge": challenge,
+                    "state": state_tok,
+                    "instance_id": instance_id,
+                    "gw_pub_key_hex": gw_pub_hex,
+                    "hostname": ident.get("hostname"),
+                },
+            )
+            verify_url = resp.get("verifyUrl") or ""
+            full_url = f"{base}{verify_url}" if str(verify_url).startswith("/") else verify_url
+            stdout.write(
+                json.dumps(
+                    {
+                        "verifyUrl": verify_url,
+                        "fullVerifyUrl": full_url,
+                        "requestId": resp.get("requestId"),
+                    }
+                )
+                + "\n"
+            )
+            return 0
+
+        cb_server, cb_res, cb_done = _start_loopback_callback_server()
+        cb_port = cb_server.server_address[1]
+        redirect_uri = f"http://127.0.0.1:{cb_port}/cb"
+        srv_thread = threading.Thread(target=cb_server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            resp = _call_http_json(
+                http_json,
+                f"{base}/v1/oauth/authorize",
+                method="POST",
+                body={
+                    "client_id": "hermes-relay-cli",
+                    "redirect_uri": redirect_uri,
+                    "code_challenge": challenge,
+                    "state": state_tok,
+                    "instance_id": instance_id,
+                    "gw_pub_key_hex": gw_pub_hex,
+                    "hostname": ident.get("hostname"),
+                },
+            )
+            verify_url = resp.get("verifyUrl") or ""
+            full_url = f"{base}{verify_url}" if str(verify_url).startswith("/") else verify_url
+            sys.stderr.write(f"Open this URL in your browser to authorize Gateway {instance_id}:\n{full_url}\n")
+            sys.stderr.flush()
+            if not args.no_browser:
+                try:
+                    webbrowser.open(full_url)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            if not cb_done.wait(timeout=args.timeout):
+                raise TimeoutError(f"Timed out waiting for browser authorization callback ({args.timeout}s)")
+            if cb_res.get("error"):
+                raise RuntimeError(f"Authorization failed: {cb_res['error']}")
+            if cb_res.get("state") != state_tok or not cb_res.get("code"):
+                raise ValueError("Invalid OAuth callback state or missing code")
+
+            pop_sig = sign_gateway_pop(
+                bytes.fromhex(ident["ed25519_seed_hex"]),
+                instance_id,
+                bytes.fromhex(gw_pub_hex),
+                challenge,
+            )
+            tok_resp = _call_http_json(
+                http_json,
+                f"{base}/v1/oauth/token",
+                method="POST",
+                body={
+                    "code": cb_res["code"],
+                    "code_verifier": verifier,
+                    "redirect_uri": redirect_uri,
+                    "instance_id": instance_id,
+                    "gw_pub_key_hex": gw_pub_hex,
+                    "gw_identity_pub_key_hex": ident["gw_identity_pub_key_hex"],
+                    "pop_signature_hex": pop_sig.hex(),
+                },
+            )
+            ident["control_plane_url"] = base
+            ident["root_pub_key_hex"] = tok_resp["rootPubKeyHex"]
+            ident["pop_manifest_b64"] = tok_resp["popManifestB64"]
+            if tok_resp.get("sessionToken"):
+                ident["session_token"] = tok_resp["sessionToken"]
+            save_config(state_dir, ident)
+            stdout.write(
+                redact_secrets(
+                    json.dumps(
+                        {
+                            "ok": bool(tok_resp.get("ok")),
+                            "instanceId": tok_resp.get("instanceId") or instance_id,
+                            "controlPlaneUrl": base,
+                        }
+                    )
+                )
+                + "\n"
+            )
+            return 0
+        finally:
+            cb_server.shutdown()
+            cb_server.server_close()
 
     if args.command == "up":
         pre_auth_key = read_auth_key_safe(
@@ -129,29 +325,97 @@ def run_cli(
             auth_key_file=args.auth_key_file,
             stdin=stdin,
         )
-        resp = http_json(
+        ident = ensure_gateway_identity(
+            state_dir,
+            instance_id=args.instance_id,
+            hostname=args.hostname,
+        )
+        instance_id = args.instance_id or ident["instance_id"]
+        gw_pub_hex = args.gw_pub_key_hex or ident["gw_pub_key_hex"]
+        gw_id_hex = args.gw_identity_pub_key_hex or ident["gw_identity_pub_key_hex"]
+        resp = _call_http_json(
+            http_json,
             f"{base}/v1/auth/pre-auth-keys/exchange",
             method="POST",
             body={
                 "pre_auth_key": pre_auth_key,
-                "instance_id": args.instance_id,
-                "gw_pub_key_hex": args.gw_pub_key_hex,
-                "gw_identity_pub_key_hex": args.gw_identity_pub_key_hex,
+                "instance_id": instance_id,
+                "gw_pub_key_hex": gw_pub_hex,
+                "gw_identity_pub_key_hex": gw_id_hex,
+                "hostname": ident.get("hostname"),
             },
         )
-        stdout.write(redact_secrets(json.dumps({"ok": resp.get("ok"), "instanceId": resp.get("instanceId")})) + "\n")
+        if resp.get("popManifestB64") and resp.get("rootPubKeyHex"):
+            ident["control_plane_url"] = base
+            ident["root_pub_key_hex"] = resp["rootPubKeyHex"]
+            ident["pop_manifest_b64"] = resp["popManifestB64"]
+            if resp.get("sessionToken"):
+                ident["session_token"] = resp["sessionToken"]
+            save_config(state_dir, ident)
+        stdout.write(
+            redact_secrets(
+                json.dumps({"ok": resp.get("ok"), "instanceId": resp.get("instanceId") or instance_id})
+            )
+            + "\n"
+        )
         return 0
 
+    if args.command == "serve":
+        import subprocess
+
+        cfg = load_config(state_dir)
+        env = os.environ.copy()
+        env.update(
+            build_sidecar_env(
+                cfg,
+                gateway_addr=args.gateway_addr,
+                state_dir=state_dir,
+                insecure_ws_test=bool(args.insecure_ws_test),
+            )
+        )
+        bin_path = resolve_sidecar_binary(explicit_path=args.sidecar_bin)
+        proc = subprocess.Popen([str(bin_path)], env=env)
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            proc.terminate()
+            return proc.wait(timeout=5)
+
     if args.command == "devices":
-        resp = http_json(f"{base}/v1/instances/{args.instance_id}/devices", method="GET")
+        cfg = load_config(state_dir)
+        instance_id = args.instance_id or cfg.get("instance_id")
+        if not instance_id:
+            raise ValueError("Missing --instance-id (and no enrolled instance in config.json)")
+        headers = (
+            {"Authorization": f"Bearer {cfg['session_token']}"}
+            if cfg.get("session_token")
+            else None
+        )
+        resp = _call_http_json(
+            http_json,
+            f"{base}/v1/instances/{instance_id}/devices",
+            method="GET",
+            headers=headers,
+        )
         stdout.write(json.dumps(resp) + "\n")
         return 0
 
     if args.command == "revoke":
-        resp = http_json(
-            f"{base}/v1/instances/{args.instance_id}/devices/{args.device_id}/revoke",
+        cfg = load_config(state_dir)
+        instance_id = args.instance_id or cfg.get("instance_id")
+        if not instance_id:
+            raise ValueError("Missing --instance-id (and no enrolled instance in config.json)")
+        headers = (
+            {"Authorization": f"Bearer {cfg['session_token']}"}
+            if cfg.get("session_token")
+            else None
+        )
+        resp = _call_http_json(
+            http_json,
+            f"{base}/v1/instances/{instance_id}/devices/{args.device_id}/revoke",
             method="POST",
             body={},
+            headers=headers,
         )
         stdout.write(json.dumps(resp) + "\n")
         return 0

@@ -41,6 +41,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         _ => Arc::new(SidecarIdentity::generate()),
     };
     let state_store = Arc::new(SidecarStateStore::new(state_dir)?);
+    let gateway_token = std::env::var("HERMES_RELAY_GATEWAY_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
 
     if let Ok(control_plane_url) = std::env::var("HERMES_RELAY_CONTROL_PLANE_URL") {
         let manifest_b64 = std::env::var("HERMES_RELAY_POP_MANIFEST_B64")?;
@@ -58,6 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let _sup = start_sidecar_supervisor(SidecarSupervisorConfig {
             instance_id,
             control_plane_url,
+            gateway_token,
             gateway_addr,
             identity,
             state_store,
@@ -84,6 +88,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         state_store,
         root_verifying_key,
         initial_manifest: None,
+        control_plane_url: None,
+        gateway_token,
     })
     .await?;
 

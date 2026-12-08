@@ -51,6 +51,8 @@ pub struct SidecarConfig {
     pub state_store: Arc<SidecarStateStore>,
     pub root_verifying_key: VerifyingKey,
     pub initial_manifest: Option<SignedEnvelope>,
+    pub control_plane_url: Option<String>,
+    pub gateway_token: Option<String>,
 }
 
 enum ClientSessionState {
@@ -138,6 +140,19 @@ pub async fn start_sidecar_with_heartbeat(
     let authorized: Arc<RwLock<HashSet<[u8; 32]>>> = Arc::new(RwLock::new(
         config.state_store.load_authorized_clients()?,
     ));
+    if let Some(ref cp_url) = config.control_plane_url {
+        if let Err(e) = sync_authorized_devices_from_cp(
+            cp_url,
+            &config.instance_id,
+            config.gateway_token.as_deref(),
+            &config.state_store,
+            &authorized,
+        )
+        .await
+        {
+            warn!(error = %e, "initial authorized devices sync failed; using local cache");
+        }
+    }
     let revoked_hex: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(
         config
             .state_store
@@ -314,6 +329,21 @@ pub async fn start_sidecar_with_heartbeat(
                             if revoked_hex.read().await.contains(&hex::encode(client_pk)) {
                                 reject("DEVICE_REVOKED");
                                 continue;
+                            }
+                            if !authorized.read().await.contains(&client_pk) {
+                                if let Some(ref cp_url) = config.control_plane_url {
+                                    if let Err(e) = sync_authorized_devices_from_cp(
+                                        cp_url,
+                                        &config.instance_id,
+                                        config.gateway_token.as_deref(),
+                                        &config.state_store,
+                                        &authorized,
+                                    )
+                                    .await
+                                    {
+                                        warn!(error = %e, "on-demand device sync failed");
+                                    }
+                                }
                             }
                             if !authorized.read().await.contains(&client_pk) {
                                 reject("UNAUTHORIZED_CLIENT");
@@ -626,6 +656,7 @@ fn now_ms() -> u64 {
 pub struct SidecarSupervisorConfig {
     pub instance_id: String,
     pub control_plane_url: String,
+    pub gateway_token: Option<String>,
     pub gateway_addr: SocketAddr,
     pub identity: Arc<SidecarIdentity>,
     pub state_store: Arc<SidecarStateStore>,
@@ -676,6 +707,8 @@ pub async fn start_sidecar_supervisor(
             state_store: Arc::clone(&cfg.state_store),
             root_verifying_key: cfg.root_verifying_key,
             initial_manifest: Some(cfg.initial_manifest.clone()),
+            control_plane_url: Some(cfg.control_plane_url.clone()),
+            gateway_token: cfg.gateway_token.clone(),
         },
         cfg.heartbeat_interval_ms,
         cfg.blackhole_timeout_ms,
@@ -711,7 +744,9 @@ pub async fn start_sidecar_supervisor(
                                         identity: Arc::clone(&cfg.identity),
                                         state_store: Arc::clone(&cfg.state_store),
                                         root_verifying_key: cfg.root_verifying_key,
-                                        initial_manifest: None,
+                                        initial_manifest: Some(cfg.initial_manifest.clone()),
+                                        control_plane_url: Some(cfg.control_plane_url.clone()),
+                                        gateway_token: cfg.gateway_token.clone(),
                                     },
                                     cfg.heartbeat_interval_ms,
                                     cfg.blackhole_timeout_ms,
@@ -753,7 +788,9 @@ pub async fn start_sidecar_supervisor(
                                     identity: Arc::clone(&cfg.identity),
                                     state_store: Arc::clone(&cfg.state_store),
                                     root_verifying_key: cfg.root_verifying_key,
-                                    initial_manifest: None,
+                                    initial_manifest: Some(cfg.initial_manifest.clone()),
+                                    control_plane_url: Some(cfg.control_plane_url.clone()),
+                                    gateway_token: cfg.gateway_token.clone(),
                                 },
                                 cfg.heartbeat_interval_ms,
                                 cfg.blackhole_timeout_ms,
@@ -799,7 +836,9 @@ pub async fn start_sidecar_supervisor(
                                             identity: Arc::clone(&cfg.identity),
                                             state_store: Arc::clone(&cfg.state_store),
                                             root_verifying_key: cfg.root_verifying_key,
-                                            initial_manifest: None,
+                                            initial_manifest: Some(cfg.initial_manifest.clone()),
+                                            control_plane_url: Some(cfg.control_plane_url.clone()),
+                                            gateway_token: cfg.gateway_token.clone(),
                                         },
                                         cfg.heartbeat_interval_ms,
                                         cfg.blackhole_timeout_ms,
@@ -823,25 +862,134 @@ pub async fn start_sidecar_supervisor(
     })
 }
 
+async fn control_plane_http_json(
+    url: &str,
+    method: &str,
+    bearer_token: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    use http_body_util::{BodyExt, Full};
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+    use rustls::pki_types::ServerName;
+
+    let (use_tls, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r, 443u16)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r, 80u16)
+    } else {
+        return Err("control_plane_url must start with http:// or https://".into());
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let host_only = authority.split(':').next().unwrap_or(authority).to_string();
+    let connect_addr = if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:{default_port}")
+    };
+
+    let body_bytes = match body {
+        Some(v) => serde_json::to_vec(v)?,
+        None => Vec::new(),
+    };
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", authority)
+        .header("accept", "application/json");
+    if body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    if let Some(tok) = bearer_token {
+        builder = builder.header("authorization", format!("Bearer {tok}"));
+    }
+    let req = builder.body(Full::new(Bytes::from(body_bytes)))?;
+
+    let tcp = tokio::net::TcpStream::connect(&connect_addr).await?;
+    let raw = if use_tls {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let server_name = ServerName::try_from(host_only)?;
+        let tls_stream = connector.connect(server_name, tcp).await?;
+        let io = TokioIo::new(tls_stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let res = sender.send_request(req).await?;
+        res.into_body().collect().await?.to_bytes()
+    } else {
+        let io = TokioIo::new(tcp);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let res = sender.send_request(req).await?;
+        res.into_body().collect().await?.to_bytes()
+    };
+
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+async fn sync_authorized_devices_from_cp(
+    cp_url: &str,
+    instance_id: &str,
+    gateway_token: Option<&str>,
+    state_store: &SidecarStateStore,
+    authorized: &Arc<RwLock<HashSet<[u8; 32]>>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let trimmed = cp_url.trim_end_matches('/');
+    let url = format!("{trimmed}/v1/instances/{instance_id}/devices");
+    let val = control_plane_http_json(&url, "GET", gateway_token, None).await?;
+    let Some(list) = val.get("devices").and_then(|d| d.as_array()) else {
+        return Ok(());
+    };
+    let mut fetched = Vec::new();
+    for item in list {
+        if item.get("revokedAtMs").is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        if let Some(hex_pk) = item.get("clientPubKeyHex").and_then(|v| v.as_str()) {
+            if let Ok(bytes) = hex::decode(hex_pk.trim()) {
+                if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                    fetched.push(arr);
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    {
+        let mut guard = authorized.write().await;
+        for pk in fetched {
+            if guard.insert(pk) {
+                changed = true;
+            }
+        }
+        if changed {
+            state_store.save_authorized_clients(&guard)?;
+        }
+    }
+    Ok(())
+}
+
 async fn request_pop_assignment(
     control_plane_url: &str,
     instance_id: &str,
     preferred_pop_id: Option<&str>,
     exclude_pop_ids: &[String],
 ) -> Result<(String, Vec<u8>), Box<dyn std::error::Error + Send + Sync>> {
-    use http_body_util::{BodyExt, Full};
-    use hyper::Request;
-    use hyper_util::rt::TokioIo;
-
     let trimmed = control_plane_url.trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("http://")
-        .ok_or("control_plane_url must start with http://")?;
-    let (host_port, base_path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    let path = format!("{base_path}/v1/scheduler/assign");
+    let url = format!("{trimmed}/v1/scheduler/assign");
     let body_json = serde_json::json!({
         "instance_id": instance_id,
         "role": "gateway",
@@ -849,24 +997,7 @@ async fn request_pop_assignment(
         "preferred_pop_id": preferred_pop_id,
         "exclude_pop_ids": exclude_pop_ids,
     });
-    let body_bytes = serde_json::to_vec(&body_json)?;
-
-    let stream = tokio::net::TcpStream::connect(host_port).await?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let req = Request::builder()
-        .method("POST")
-        .uri(&path)
-        .header("host", host_port)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body_bytes)))?;
-    let res = sender.send_request(req).await?;
-    let raw = res.into_body().collect().await?.to_bytes();
-    let val: serde_json::Value = serde_json::from_slice(&raw)?;
+    let val = control_plane_http_json(&url, "POST", None, Some(&body_json)).await?;
     let pop_id = val["primaryPop"]["popId"]
         .as_str()
         .ok_or("missing primaryPop.popId")?

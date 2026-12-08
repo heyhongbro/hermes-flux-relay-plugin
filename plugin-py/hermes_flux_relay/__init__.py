@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import os
 import subprocess
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from .bootstrap import resolve_sidecar_binary
+from .state import build_sidecar_env, default_state_dir, load_config
 
 
 class SidecarLifecycleManager:
@@ -32,6 +34,20 @@ class SidecarLifecycleManager:
             cache_dir=cfg.get("cache_dir"),
         )
         env = os.environ.copy()
+        state_dir = Path(cfg["state_dir"]) if cfg.get("state_dir") else default_state_dir()
+        saved_cfg = load_config(state_dir)
+        if saved_cfg.get("pop_manifest_b64") and saved_cfg.get("instance_id"):
+            try:
+                env.update(
+                    build_sidecar_env(
+                        saved_cfg,
+                        gateway_addr=str(cfg.get("gateway_addr") or "127.0.0.1:18789"),
+                        state_dir=state_dir,
+                        insecure_ws_test=bool(cfg.get("insecure_ws_test")),
+                    )
+                )
+            except ValueError:
+                pass
         if cfg.get("gateway_addr"):
             env["HERMES_GATEWAY_ADDR"] = str(cfg["gateway_addr"])
         if cfg.get("instance_id"):
