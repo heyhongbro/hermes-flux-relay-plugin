@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,7 +17,7 @@ use hermes_relay_protocol::wire::{
 };
 use hermes_relay_protocol::PROTOCOL_VERSION;
 use prost::Message;
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, Notify, RwLock};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{info, warn};
 
@@ -31,6 +31,7 @@ use crate::proxy::run_substream_handler;
 use crate::tuf::TufVerifier;
 
 const CLIENT_CREDIT_WINDOW: u64 = 65_536;
+const CLIENT_CREDIT_WAIT_ABORT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub enum SidecarEvent {
@@ -59,11 +60,15 @@ enum ClientSessionState {
     AwaitingMsg1 {
         expected_client_pub_key: [u8; 32],
         handshake: ResponderHandshake,
+        pending_send_credit: i64,
+        credit_announced: bool,
     },
     Active {
         client_pub_key: [u8; 32],
         inbound_tx: mpsc::Sender<Vec<u8>>,
         mux: PrioritizedMuxSender,
+        send_credit: Arc<AtomicI64>,
+        send_credit_notify: Arc<Notify>,
     },
 }
 
@@ -128,7 +133,8 @@ pub async fn start_sidecar_with_heartbeat(
     };
     ws_tx.send(WsMessage::Binary(hello.encode_to_vec())).await?;
 
-    let (out_tx, mut out_rx) = mpsc::channel::<TunnelFrame>(256);
+    let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<TunnelFrame>(256);
+    let (data_out_tx, mut data_out_rx) = mpsc::channel::<TunnelFrame>(256);
     let (events_tx, events_rx) = mpsc::unbounded_channel::<SidecarEvent>();
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let ready = Arc::new(AtomicBool::new(false));
@@ -166,9 +172,29 @@ pub async fn start_sidecar_with_heartbeat(
     let low_pace_bps = Arc::new(AtomicU64::new(0));
 
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            if ws_tx.send(WsMessage::Binary(frame.encode_to_vec())).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                biased;
+                ctrl = ctrl_out_rx.recv() => {
+                    match ctrl {
+                        Some(frame) => {
+                            if ws_tx.send(WsMessage::Binary(frame.encode_to_vec())).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                data = data_out_rx.recv() => {
+                    match data {
+                        Some(frame) => {
+                            if ws_tx.send(WsMessage::Binary(frame.encode_to_vec())).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
             }
         }
     });
@@ -205,7 +231,7 @@ pub async fn start_sidecar_with_heartbeat(
                         break;
                     }
                     ping_nonce = ping_nonce.wrapping_add(1);
-                    let _ = out_tx.try_send(TunnelFrame {
+                    let _ = ctrl_out_tx.try_send(TunnelFrame {
                         version: 1,
                         client_id: String::new(),
                         transport_epoch: 0,
@@ -308,7 +334,7 @@ pub async fn start_sidecar_with_heartbeat(
                         Some(Body::ConnectReq(creq)) => {
                             let cid = frame.client_id.clone();
                             let reject = |code: &str| {
-                                let _ = out_tx.try_send(TunnelFrame {
+                                let _ = ctrl_out_tx.try_send(TunnelFrame {
                                     version: 1,
                                     client_id: cid.clone(),
                                     transport_epoch: 0,
@@ -369,8 +395,51 @@ pub async fn start_sidecar_with_heartbeat(
                                 ClientSessionState::AwaitingMsg1 {
                                     expected_client_pub_key: client_pk,
                                     handshake,
+                                    pending_send_credit: 0,
+                                    credit_announced: false,
                                 },
                             );
+                        }
+                        Some(Body::SessionCredit(sc)) => {
+                            let cid = frame.client_id;
+                            let mut handled = false;
+                            {
+                                let map = sessions.read().await;
+                                if let Some(ClientSessionState::Active {
+                                    send_credit,
+                                    send_credit_notify,
+                                    ..
+                                }) = map.get(&cid)
+                                {
+                                    send_credit.fetch_add(sc.credit_bytes as i64, Ordering::Release);
+                                    send_credit_notify.notify_waiters();
+                                    handled = true;
+                                }
+                            }
+                            if !handled {
+                                let mut map = sessions.write().await;
+                                match map.get_mut(&cid) {
+                                    Some(ClientSessionState::AwaitingMsg1 {
+                                        pending_send_credit,
+                                        credit_announced,
+                                        ..
+                                    }) => {
+                                        *pending_send_credit =
+                                            pending_send_credit.saturating_add(sc.credit_bytes as i64);
+                                        *credit_announced = true;
+                                    }
+                                    Some(ClientSessionState::Active {
+                                        send_credit,
+                                        send_credit_notify,
+                                        ..
+                                    }) => {
+                                        send_credit
+                                            .fetch_add(sc.credit_bytes as i64, Ordering::Release);
+                                        send_credit_notify.notify_waiters();
+                                    }
+                                    None => {}
+                                }
+                            }
                         }
                         Some(Body::NoiseData(nd)) => {
                             let cid = frame.client_id.clone();
@@ -382,9 +451,11 @@ pub async fn start_sidecar_with_heartbeat(
                                 ClientSessionState::AwaitingMsg1 {
                                     expected_client_pub_key,
                                     mut handshake,
+                                    pending_send_credit,
+                                    credit_announced,
                                 } => {
                                     let Ok(remote_static) = handshake.read_msg1(&nd.ciphertext) else {
-                                        let _ = out_tx.try_send(TunnelFrame {
+                                        let _ = ctrl_out_tx.try_send(TunnelFrame {
                                             version: 1,
                                             client_id: cid,
                                             transport_epoch: 0,
@@ -402,7 +473,7 @@ pub async fn start_sidecar_with_heartbeat(
                                     let Ok((msg2, transport)) = handshake.write_msg2(b"") else {
                                         continue;
                                     };
-                                    let _ = out_tx.try_send(TunnelFrame {
+                                    let _ = ctrl_out_tx.try_send(TunnelFrame {
                                         version: 1,
                                         client_id: cid.clone(),
                                         transport_epoch: 0,
@@ -411,7 +482,16 @@ pub async fn start_sidecar_with_heartbeat(
                                             error_code: String::new(),
                                         })),
                                     });
-                                    let _ = out_tx.try_send(TunnelFrame {
+                                    let base_credit = if credit_announced {
+                                        pending_send_credit
+                                    } else {
+                                        CLIENT_CREDIT_WINDOW as i64
+                                    };
+                                    let send_credit = Arc::new(AtomicI64::new(
+                                        base_credit.saturating_sub(msg2.len() as i64),
+                                    ));
+                                    let send_credit_notify = Arc::new(Notify::new());
+                                    let _ = data_out_tx.try_send(TunnelFrame {
                                         version: 1,
                                         client_id: cid.clone(),
                                         transport_epoch: 0,
@@ -421,10 +501,14 @@ pub async fn start_sidecar_with_heartbeat(
                                     let (inbound_tx, mux) = spawn_client_session(
                                         cid.clone(),
                                         transport,
-                                        out_tx.clone(),
+                                        ctrl_out_tx.clone(),
+                                        data_out_tx.clone(),
                                         config.gateway_addr,
                                         Arc::clone(&cookie_jars),
                                         Arc::clone(&low_pace_bps),
+                                        Arc::clone(&send_credit),
+                                        Arc::clone(&send_credit_notify),
+                                        Arc::clone(&sessions),
                                     );
                                     mux.set_throttled(th, rc, rw);
                                     map.insert(
@@ -433,6 +517,8 @@ pub async fn start_sidecar_with_heartbeat(
                                             client_pub_key: remote_static,
                                             inbound_tx,
                                             mux,
+                                            send_credit,
+                                            send_credit_notify,
                                         },
                                     );
                                     let _ = events_tx.send(SidecarEvent::ClientConnected {
@@ -444,6 +530,8 @@ pub async fn start_sidecar_with_heartbeat(
                                     client_pub_key,
                                     inbound_tx,
                                     mux,
+                                    send_credit,
+                                    send_credit_notify,
                                 } => {
                                     let _ = inbound_tx.try_send(nd.ciphertext);
                                     map.insert(
@@ -452,6 +540,8 @@ pub async fn start_sidecar_with_heartbeat(
                                             client_pub_key,
                                             inbound_tx,
                                             mux,
+                                            send_credit,
+                                            send_credit_notify,
                                         },
                                     );
                                 }
@@ -475,127 +565,155 @@ pub async fn start_sidecar_with_heartbeat(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_client_session(
     client_id: String,
     transport: TransportState,
-    out_tx: mpsc::Sender<TunnelFrame>,
+    ctrl_out_tx: mpsc::Sender<TunnelFrame>,
+    data_out_tx: mpsc::Sender<TunnelFrame>,
     gateway_addr: SocketAddr,
     cookie_jars: Arc<CookieJarMap>,
     low_pace_bps: Arc<AtomicU64>,
+    send_credit: Arc<AtomicI64>,
+    send_credit_notify: Arc<Notify>,
+    sessions: Arc<RwLock<HashMap<String, ClientSessionState>>>,
 ) -> (mpsc::Sender<Vec<u8>>, PrioritizedMuxSender) {
-    let (inbound_tx, mut inbound_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (inbound_tx, mut inbound_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (ctrl_mux_tx, mut ctrl_mux_rx) = mpsc::channel::<YamuxFrame>(256);
     let (high_tx, mut high_rx) = mpsc::channel::<YamuxFrame>(128);
     let (low_tx, mut low_rx) = mpsc::channel::<YamuxFrame>(128);
-    let mux = PrioritizedMuxSender::new(high_tx, low_tx);
+    let mux = PrioritizedMuxSender::new(ctrl_mux_tx, high_tx, low_tx);
     let streams = Arc::new(StreamDispatchTable::default());
 
     let client_pub_key = transport.remote_static;
     let mux_in = mux.clone();
     let streams_in = Arc::clone(&streams);
-    let out_tx_credit = out_tx.clone();
     let cid_in = client_id.clone();
 
-    // Inbound decrypt + Yamux dispatch + prioritized outbound encrypt (WS_TUNNEL > HTTP_REQ)
+    let (session_close_tx, mut session_close_rx) = oneshot::channel::<()>();
     let mut recv_cipher = transport.recv;
     let mut send_cipher = transport.send;
+
+    // Task A: Inbound decrypt & Yamux dispatch (owns recv_cipher, never blocks on outbound credit/encryption)
+    let cid_rx = cid_in.clone();
+    let ctrl_out_rx_credit = ctrl_out_tx.clone();
+    let low_pace_bps_rx = Arc::clone(&low_pace_bps);
     tokio::spawn(async move {
         let mut parser = YamuxParser::new();
         let mut consumed_since_credit: u64 = 0;
+        while let Some(ct) = inbound_rx.recv().await {
+            consumed_since_credit += ct.len() as u64;
+            let credit_threshold = if low_pace_bps_rx.load(Ordering::Relaxed) > 0 {
+                4_096
+            } else {
+                16_384
+            };
+            if consumed_since_credit >= credit_threshold {
+                let delta = consumed_since_credit;
+                consumed_since_credit = 0;
+                let _ = ctrl_out_rx_credit.try_send(TunnelFrame {
+                    version: 1,
+                    client_id: cid_rx.clone(),
+                    transport_epoch: 0,
+                    body: Some(Body::SessionCredit(SessionCredit { credit_bytes: delta })),
+                });
+            }
+            let Ok(pt) = recv_cipher.decrypt_with_ad(b"", &ct) else {
+                break;
+            };
+            let Ok(frames) = parser.push_and_parse(&pt) else {
+                break;
+            };
+            for yf in frames {
+                match yf.frame_type {
+                    YAMUX_TYPE_DATA => {
+                        let is_syn = (yf.flags & YAMUX_FLAG_SYN) != 0;
+                        let is_fin = (yf.flags & YAMUX_FLAG_FIN) != 0;
+                        let is_rst = (yf.flags & YAMUX_FLAG_RST) != 0;
+                        if is_syn {
+                            let (stx, srx) = mpsc::channel::<(Bytes, bool)>(128);
+                            streams_in.insert(yf.stream_id, stx.clone());
+                            let _ = mux_in.send_ack(yf.stream_id).await;
+                            let m = mux_in.clone();
+                            let st_tbl = Arc::clone(&streams_in);
+                            let jars = Arc::clone(&cookie_jars);
+                            tokio::spawn(run_substream_handler(
+                                yf.stream_id,
+                                srx,
+                                m,
+                                st_tbl,
+                                gateway_addr,
+                                client_pub_key,
+                                jars,
+                            ));
+                            if !yf.data.is_empty() || is_fin {
+                                let _ = stx.send((yf.data, is_fin)).await;
+                            }
+                        } else if is_rst {
+                            streams_in.remove(yf.stream_id);
+                        } else if let Some(stx) = streams_in.get(yf.stream_id) {
+                            let _ = stx.send((yf.data, is_fin)).await;
+                            if is_fin {
+                                streams_in.remove(yf.stream_id);
+                            }
+                        }
+                    }
+                    YAMUX_TYPE_PING => {
+                        if (yf.flags & YAMUX_FLAG_SYN) != 0 {
+                            let _ = mux_in.send_ping_ack(yf.length).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let _ = session_close_tx.send(());
+    });
+
+    // Task B: Outbound credit-paced encrypt (owns send_cipher; ctrl > high > low)
+    let mux_out = mux.clone();
+    tokio::spawn(async move {
         let mut low_next_send_at = tokio::time::Instant::now();
+        let mut credit_stalled_since: Option<tokio::time::Instant> = None;
 
         loop {
             let pace_bps = low_pace_bps.load(Ordering::Relaxed);
             let now_inst = tokio::time::Instant::now();
             let low_ready = pace_bps == 0 || now_inst >= low_next_send_at;
+            let credit_notified = send_credit_notify.notified();
+            tokio::pin!(credit_notified);
+            credit_notified.as_mut().enable();
+            let credit_ready = send_credit.load(Ordering::Acquire) >= 0;
+            if credit_ready {
+                credit_stalled_since = None;
+            } else if credit_stalled_since.is_none() {
+                credit_stalled_since = Some(now_inst);
+            }
+            let credit_abort_at = credit_stalled_since
+                .map(|t| t + CLIENT_CREDIT_WAIT_ABORT)
+                .unwrap_or_else(|| now_inst + CLIENT_CREDIT_WAIT_ABORT);
             tokio::select! {
                 biased;
-                ct_opt = inbound_rx.recv() => {
-                    let Some(ct) = ct_opt else { break; };
-                    consumed_since_credit += ct.len() as u64;
-                    if consumed_since_credit >= CLIENT_CREDIT_WINDOW / 2 {
-                        let delta = consumed_since_credit;
-                        consumed_since_credit = 0;
-                        let _ = out_tx_credit.try_send(TunnelFrame {
-                            version: 1,
-                            client_id: cid_in.clone(),
-                            transport_epoch: 0,
-                            body: Some(Body::SessionCredit(SessionCredit { credit_bytes: delta })),
-                        });
-                    }
-                    let Ok(pt) = recv_cipher.decrypt_with_ad(b"", &ct) else {
+                _ = &mut session_close_rx => {
+                    break;
+                }
+                c_opt = ctrl_mux_rx.recv(), if credit_ready => {
+                    let Some(yf) = c_opt else { break; };
+                    if send_yamux_encrypted(&mut send_cipher, &data_out_tx, &cid_in, &mux_out, &yf, &send_credit).await == 0 {
                         break;
-                    };
-                    let Ok(frames) = parser.push_and_parse(&pt) else {
-                        break;
-                    };
-                    for yf in frames {
-                        match yf.frame_type {
-                            YAMUX_TYPE_DATA => {
-                                let is_syn = (yf.flags & YAMUX_FLAG_SYN) != 0;
-                                let is_fin = (yf.flags & YAMUX_FLAG_FIN) != 0;
-                                let is_rst = (yf.flags & YAMUX_FLAG_RST) != 0;
-                                if is_syn {
-                                    let (stx, srx) = mpsc::channel::<(Bytes, bool)>(64);
-                                    streams_in.insert(yf.stream_id, stx.clone());
-                                    let _ = mux_in.send_ack(yf.stream_id).await;
-                                    let m = mux_in.clone();
-                                    let st_tbl = Arc::clone(&streams_in);
-                                    let jars = Arc::clone(&cookie_jars);
-                                    tokio::spawn(run_substream_handler(
-                                        yf.stream_id,
-                                        srx,
-                                        m,
-                                        st_tbl,
-                                        gateway_addr,
-                                        client_pub_key,
-                                        jars,
-                                    ));
-                                    if !yf.data.is_empty() || is_fin {
-                                        let _ = stx.send((yf.data, is_fin)).await;
-                                    }
-                                } else if is_rst {
-                                    streams_in.remove(yf.stream_id);
-                                } else if let Some(stx) = streams_in.get(yf.stream_id) {
-                                    let _ = stx.send((yf.data, is_fin)).await;
-                                    if is_fin {
-                                        streams_in.remove(yf.stream_id);
-                                    }
-                                }
-                            }
-                            YAMUX_TYPE_PING => {
-                                if (yf.flags & YAMUX_FLAG_SYN) != 0 {
-                                    let pong = YamuxFrame {
-                                        frame_type: YAMUX_TYPE_PING,
-                                        flags: hermes_relay_protocol::wire::MAX_SUBSTREAM_FRAME_LEN as u16 & 0 | 0x0002,
-                                        stream_id: 0,
-                                        length: yf.length,
-                                        data: Bytes::new(),
-                                    };
-                                    if let Ok(ct) = send_cipher.encrypt_with_ad(b"", &pong.encode()) {
-                                        let _ = out_tx_credit.send(TunnelFrame {
-                                            version: 1,
-                                            client_id: cid_in.clone(),
-                                            transport_epoch: 0,
-                                            body: Some(Body::NoiseData(NoiseData { ciphertext: ct })),
-                                        }).await;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
                     }
                 }
-                h_opt = high_rx.recv() => {
+                h_opt = high_rx.recv(), if credit_ready => {
                     let Some(yf) = h_opt else { break; };
-                    if send_yamux_encrypted(&mut send_cipher, &out_tx_credit, &cid_in, &mux_in, &yf).await == 0 {
-                        return;
+                    if send_yamux_encrypted(&mut send_cipher, &data_out_tx, &cid_in, &mux_out, &yf, &send_credit).await == 0 {
+                        break;
                     }
                 }
-                l_opt = low_rx.recv(), if low_ready => {
+                l_opt = low_rx.recv(), if credit_ready && low_ready => {
                     let Some(yf) = l_opt else { break; };
-                    let sent_bytes = send_yamux_encrypted(&mut send_cipher, &out_tx_credit, &cid_in, &mux_in, &yf).await;
+                    let sent_bytes = send_yamux_encrypted(&mut send_cipher, &data_out_tx, &cid_in, &mux_out, &yf, &send_credit).await;
                     if sent_bytes == 0 {
-                        return;
+                        break;
                     }
                     if pace_bps > 0 {
                         let wait_ms = ((sent_bytes as u64) * 8 * 1000) / pace_bps.max(8_000);
@@ -603,8 +721,22 @@ fn spawn_client_session(
                             + std::time::Duration::from_millis(wait_ms.min(1_500));
                     }
                 }
-                _ = tokio::time::sleep_until(low_next_send_at), if !low_ready => {}
+                _ = &mut credit_notified, if !credit_ready => {}
+                _ = tokio::time::sleep_until(credit_abort_at), if !credit_ready => {
+                    warn!(client_id = %cid_in, "client downlink credit stalled for 60s; closing session");
+                    break;
+                }
+                _ = tokio::time::sleep_until(low_next_send_at), if credit_ready && !low_ready => {}
             }
+        }
+
+        let mut map = sessions.write().await;
+        let should_remove = matches!(
+            map.get(&cid_in),
+            Some(ClientSessionState::Active { send_credit: sc, .. }) if Arc::ptr_eq(sc, &send_credit)
+        );
+        if should_remove {
+            map.remove(&cid_in);
         }
     });
 
@@ -613,10 +745,11 @@ fn spawn_client_session(
 
 async fn send_yamux_encrypted(
     send_cipher: &mut hermes_relay_protocol::noise::CipherState,
-    out_tx_credit: &mpsc::Sender<TunnelFrame>,
+    data_out_tx: &mpsc::Sender<TunnelFrame>,
     cid_in: &str,
     mux_in: &PrioritizedMuxSender,
     yf: &YamuxFrame,
+    send_credit: &AtomicI64,
 ) -> usize {
     let encoded = yf.encode();
     let chunk_limit = mux_in.max_chunk_bytes().min(hermes_relay_protocol::MAX_NOISE_PLAINTEXT_LEN);
@@ -628,7 +761,8 @@ async fn send_yamux_encrypted(
             return 0;
         };
         total_sent += ct.len();
-        if out_tx_credit
+        send_credit.fetch_sub(ct.len() as i64, Ordering::AcqRel);
+        if data_out_tx
             .send(TunnelFrame {
                 version: 1,
                 client_id: cid_in.to_string(),

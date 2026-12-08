@@ -63,7 +63,10 @@ def _http_json(
     headers: Optional[Dict[str, str]] = None,
 ) -> Any:
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    req_headers = {"Accept": "application/json"}
+    req_headers = {
+        "Accept": "application/json",
+        "User-Agent": "hermes-flux-relay-cli/0.1.0",
+    }
     if data is not None:
         req_headers["Content-Type"] = "application/json"
     if headers:

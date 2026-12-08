@@ -52,11 +52,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let heartbeat_interval_ms: u64 = std::env::var("HERMES_RELAY_HEARTBEAT_MS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(1500);
+            .unwrap_or(3000);
         let blackhole_timeout_ms: u64 = std::env::var("HERMES_RELAY_BLACKHOLE_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4000);
+            .unwrap_or(12000);
 
         let _sup = start_sidecar_supervisor(SidecarSupervisorConfig {
             instance_id,

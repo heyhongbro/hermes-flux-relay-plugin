@@ -151,6 +151,7 @@ impl SubstreamFrameReader {
 
 #[derive(Clone)]
 pub struct PrioritizedMuxSender {
+    ctrl_tx: mpsc::Sender<YamuxFrame>,
     high_tx: mpsc::Sender<YamuxFrame>,
     low_tx: mpsc::Sender<YamuxFrame>,
     max_chunk_bytes: Arc<AtomicUsize>,
@@ -159,10 +160,12 @@ pub struct PrioritizedMuxSender {
 
 impl PrioritizedMuxSender {
     pub fn new(
+        ctrl_tx: mpsc::Sender<YamuxFrame>,
         high_tx: mpsc::Sender<YamuxFrame>,
         low_tx: mpsc::Sender<YamuxFrame>,
     ) -> Self {
         Self {
+            ctrl_tx,
             high_tx,
             low_tx,
             max_chunk_bytes: Arc::new(AtomicUsize::new(DEFAULT_CHUNK_LEN)),
@@ -238,7 +241,7 @@ impl PrioritizedMuxSender {
             length: 0,
             data: Bytes::new(),
         };
-        self.high_tx.send(yf).await.map_err(|_| ())
+        self.ctrl_tx.send(yf).await.map_err(|_| ())
     }
 
     pub async fn send_rst(&self, stream_id: u32) -> Result<(), ()> {
@@ -249,7 +252,18 @@ impl PrioritizedMuxSender {
             length: 0,
             data: Bytes::new(),
         };
-        self.high_tx.send(yf).await.map_err(|_| ())
+        self.ctrl_tx.send(yf).await.map_err(|_| ())
+    }
+
+    pub async fn send_ping_ack(&self, length: u32) -> Result<(), ()> {
+        let yf = YamuxFrame {
+            frame_type: YAMUX_TYPE_PING,
+            flags: YAMUX_FLAG_ACK,
+            stream_id: 0,
+            length,
+            data: Bytes::new(),
+        };
+        self.ctrl_tx.send(yf).await.map_err(|_| ())
     }
 
     pub async fn send_fin(&self, stream_id: u32, high_priority: bool) -> Result<(), ()> {
