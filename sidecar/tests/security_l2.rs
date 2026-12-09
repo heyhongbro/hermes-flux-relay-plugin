@@ -402,3 +402,64 @@ async fn test_scheduler_assign_bearer_and_manifest_refresh() {
 
     srv_handle.await.unwrap();
 }
+
+#[test]
+fn l2_tuf_resolves_ip_non_443_as_ws_while_keeping_443_wss() {
+    let root_sk = SigningKey::from_bytes(&[0x31u8; 32]);
+    let gw_pub = [0x44u8; 32];
+    let now = 1_700_000_000_000u64;
+
+    let mut tuf = TufVerifier::new(
+        root_sk.verifying_key(),
+        "inst_mixed".into(),
+        gw_pub,
+        AntiRollbackState::default(),
+    );
+    let manifest = PopManifest {
+        manifest_version: 1,
+        issued_at_ms: now - 1000,
+        expires_at_ms: now + 60_000,
+        pops: vec![
+            PopEndpoint {
+                pop_id: "pop-us-1".into(),
+                region_id: "us-west".into(),
+                wss_host: "us1.relay.hermesflux.com".into(),
+                port: 443,
+                spki_pin_sha256: String::new(),
+            },
+            PopEndpoint {
+                pop_id: "pop-cn-1".into(),
+                region_id: "cn-east".into(),
+                wss_host: "81.68.249.159".into(),
+                port: 14443,
+                spki_pin_sha256: String::new(),
+            },
+        ],
+        cmd_signing_keys: vec![],
+    };
+    let env = sign_envelope(&root_sk, "root-1", DOMAIN_POP_MANIFEST, manifest.encode_to_vec());
+    tuf.apply_manifest(&env, now).unwrap();
+
+    // Fail-closed by default: without HERMES_RELAY_INSECURE_WS_TEST=1, non-loopback uses wss://
+    std::env::remove_var("HERMES_RELAY_INSECURE_WS_TEST");
+    assert_eq!(
+        tuf.resolve_pop_ws_url("pop-us-1").as_deref(),
+        Some("wss://us1.relay.hermesflux.com:443")
+    );
+    assert_eq!(
+        tuf.resolve_pop_ws_url("pop-cn-1").as_deref(),
+        Some("wss://81.68.249.159:14443")
+    );
+
+    // Explicit opt-in: HERMES_RELAY_INSECURE_WS_TEST=1 allows ws:// on non-443 while keeping 443 wss://
+    std::env::set_var("HERMES_RELAY_INSECURE_WS_TEST", "1");
+    assert_eq!(
+        tuf.resolve_pop_ws_url("pop-us-1").as_deref(),
+        Some("wss://us1.relay.hermesflux.com:443")
+    );
+    assert_eq!(
+        tuf.resolve_pop_ws_url("pop-cn-1").as_deref(),
+        Some("ws://81.68.249.159:14443")
+    );
+    std::env::remove_var("HERMES_RELAY_INSECURE_WS_TEST");
+}

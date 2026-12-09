@@ -67,7 +67,8 @@ impl TufVerifier {
     pub fn resolve_pop_ws_url(&self, pop_id: &str) -> Option<String> {
         let (host, port) = self.pop_endpoints.get(pop_id)?;
         let allow_insecure = std::env::var("HERMES_RELAY_INSECURE_WS_TEST").as_deref() == Ok("1");
-        let scheme = if host == "127.0.0.1" || host == "localhost" || allow_insecure {
+        let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "::1";
+        let scheme = if is_loopback || (*port != 443 && allow_insecure) {
             "ws"
         } else {
             "wss"
