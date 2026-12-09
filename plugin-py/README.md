@@ -30,11 +30,14 @@ pip install -e ./plugin-py
 # 浏览器扫码/登录授权绑定（默认控制面 https://cloud.hermesflux.com，测试期可用 --control-plane 覆盖）
 hermes-flux-relay login
 
-# 或无头服务器用一次性 Pre-Auth Key 入网
+# 或无头服务器用一次性 Pre-Auth Key 入网（默认指向本地 Gateway 127.0.0.1:9119）
 printf '%s' 'hf_pre_xxx' | hermes-flux-relay up --auth-key-stdin
 
-# 启动 E2EE Sidecar 守护进程
-hermes-flux-relay serve --gateway-addr 127.0.0.1:18789 --sidecar-bin /path/to/hermes-flux-relay-sidecar
+# 入网后立即在后台拉起 Sidecar（或显式指定 --gateway-addr / --sidecar-bin）
+printf '%s' 'hf_pre_xxx' | hermes-flux-relay up --auth-key-stdin --start --sidecar-bin /path/to/hermes-flux-relay-sidecar
+
+# 单独启动 E2EE Sidecar 守护进程（默认 127.0.0.1:9119，可用 HERMES_GATEWAY_ADDR 或 --gateway-addr 覆盖）
+hermes-flux-relay serve --gateway-addr 127.0.0.1:9119 --sidecar-bin /path/to/hermes-flux-relay-sidecar
 ```
 
 ### 3. 接入 Hermes Gateway 插件目录

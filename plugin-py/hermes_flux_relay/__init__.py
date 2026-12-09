@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from .bootstrap import resolve_sidecar_binary
-from .state import build_sidecar_env, default_state_dir, load_config
+from .state import (
+    DEFAULT_GATEWAY_ADDR,
+    build_sidecar_env,
+    config_path,
+    default_state_dir,
+    load_config,
+    validate_loopback_gateway_addr,
+)
 
 
 class SidecarLifecycleManager:
@@ -17,48 +25,173 @@ class SidecarLifecycleManager:
     def __init__(
         self,
         popen_fn: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
+        watch_interval_sec: Optional[float] = None,
     ) -> None:
         self._popen_fn = popen_fn
         self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._startup_ctx: Dict[str, Any] = {}
+        self._config_exists: bool = False
+        self._config_mtime_ns: Optional[int] = None
+        self._watch_interval_sec = watch_interval_sec
+        self._watch_stop = threading.Event()
+        self._watch_thread: Optional[threading.Thread] = None
+        self._stopped: bool = False
+        self._lock = threading.Lock()
 
     @property
     def process(self) -> Optional[subprocess.Popen[bytes]]:
         return self._proc
 
-    def on_gateway_startup(self, ctx: Optional[Dict[str, Any]] = None) -> subprocess.Popen[bytes]:
-        if self._proc is not None and self._proc.poll() is None:
-            return self._proc
-        cfg = ctx or {}
+    @staticmethod
+    def _resolve_state_dir(cfg: Dict[str, Any]) -> Path:
+        return Path(cfg["state_dir"]) if cfg.get("state_dir") else default_state_dir()
+
+    @staticmethod
+    def _is_enrolled(saved_cfg: Dict[str, Any]) -> bool:
+        return bool(saved_cfg.get("pop_manifest_b64") and saved_cfg.get("instance_id"))
+
+    @staticmethod
+    def _resolve_gateway_addr(cfg: Dict[str, Any], saved_cfg: Dict[str, Any]) -> str:
+        raw = (
+            cfg.get("gateway_addr")
+            or os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
+            or saved_cfg.get("gateway_addr")
+            or DEFAULT_GATEWAY_ADDR
+        )
+        return validate_loopback_gateway_addr(str(raw))
+
+    def _record_config_stat(self, state_dir: Path) -> None:
+        cfg_file = config_path(state_dir)
+        if not cfg_file.exists():
+            self._config_exists = False
+            self._config_mtime_ns = None
+            return
+        self._config_exists = True
+        try:
+            self._config_mtime_ns = cfg_file.stat().st_mtime_ns
+        except OSError:
+            self._config_mtime_ns = None
+
+    def config_changed(self) -> bool:
+        """Returns True if config.json appeared or its mtime changed since startup."""
+        state_dir = self._resolve_state_dir(self._startup_ctx)
+        cfg_file = config_path(state_dir)
+        if not cfg_file.exists():
+            return False
+        try:
+            mtime_ns = cfg_file.stat().st_mtime_ns
+        except OSError:
+            return False
+        return (not self._config_exists) or (self._config_mtime_ns != mtime_ns)
+
+    def _start_sidecar_locked(
+        self,
+        cfg: Dict[str, Any],
+        saved_cfg: Dict[str, Any],
+        state_dir: Path,
+    ) -> subprocess.Popen[bytes]:
         bin_path = resolve_sidecar_binary(
             explicit_path=cfg.get("sidecar_bin"),
             cache_dir=cfg.get("cache_dir"),
         )
         env = os.environ.copy()
-        state_dir = Path(cfg["state_dir"]) if cfg.get("state_dir") else default_state_dir()
-        saved_cfg = load_config(state_dir)
-        if saved_cfg.get("pop_manifest_b64") and saved_cfg.get("instance_id"):
+        gateway_addr = self._resolve_gateway_addr(cfg, saved_cfg)
+        if self._is_enrolled(saved_cfg):
             try:
                 env.update(
                     build_sidecar_env(
                         saved_cfg,
-                        gateway_addr=str(cfg.get("gateway_addr") or "127.0.0.1:18789"),
+                        gateway_addr=gateway_addr,
                         state_dir=state_dir,
                         insecure_ws_test=bool(cfg.get("insecure_ws_test")),
                     )
                 )
             except ValueError:
                 pass
-        if cfg.get("gateway_addr"):
-            env["HERMES_GATEWAY_ADDR"] = str(cfg["gateway_addr"])
+        env["HERMES_GATEWAY_ADDR"] = gateway_addr
         if cfg.get("instance_id"):
             env["HERMES_RELAY_INSTANCE_ID"] = str(cfg["instance_id"])
         # Never pass auth tokens or pre-auth keys via command-line argv
         self._proc = self._popen_fn([str(bin_path)], env=env)
+        self._record_config_stat(state_dir)
+        self._watch_stop.set()
         return self._proc
 
+    def start_config_watcher(self, interval_sec: float = 2.0) -> None:
+        """Starts a background daemon watcher that brings sidecar online once enrolled."""
+        if interval_sec <= 0:
+            return
+        with self._lock:
+            if self._stopped:
+                return
+            if self._watch_thread is not None and self._watch_thread.is_alive():
+                return
+            self._watch_stop.clear()
+
+            def _watch_loop() -> None:
+                while not self._watch_stop.wait(interval_sec):
+                    try:
+                        proc = self.check_config_and_reload()
+                        if proc is not None:
+                            return
+                    except Exception:  # noqa: BLE001
+                        continue
+
+            t = threading.Thread(target=_watch_loop, name="hermes-flux-relay-config-watch", daemon=True)
+            self._watch_thread = t
+            t.start()
+
+    def on_gateway_startup(self, ctx: Optional[Dict[str, Any]] = None) -> Optional[subprocess.Popen[bytes]]:
+        with self._lock:
+            self._stopped = False
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc
+            cfg = dict(ctx or {})
+            self._startup_ctx = cfg
+            state_dir = self._resolve_state_dir(cfg)
+            self._record_config_stat(state_dir)
+            saved_cfg = load_config(state_dir)
+
+            if self._is_enrolled(saved_cfg) or (cfg.get("sidecar_bin") and cfg.get("instance_id")):
+                return self._start_sidecar_locked(cfg, saved_cfg, state_dir)
+
+            watch_interval = cfg.get("watch_interval_sec", self._watch_interval_sec)
+
+        if watch_interval is not None and float(watch_interval) > 0:
+            self.start_config_watcher(float(watch_interval))
+        return None
+
+    def reload_if_configured(self) -> Optional[subprocess.Popen[bytes]]:
+        """Reloads config.json and starts the sidecar if enrollment has completed."""
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc
+            cfg = dict(self._startup_ctx)
+            state_dir = self._resolve_state_dir(cfg)
+            saved_cfg = load_config(state_dir)
+            self._record_config_stat(state_dir)
+            if not self._is_enrolled(saved_cfg):
+                return None
+            return self._start_sidecar_locked(cfg, saved_cfg, state_dir)
+
+    def check_config_and_reload(self) -> Optional[subprocess.Popen[bytes]]:
+        """Lazy mtime-guarded helper to start sidecar once config.json changes."""
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        if not self.config_changed():
+            return None
+        return self.reload_if_configured()
+
     def on_gateway_shutdown(self, _ctx: Optional[Dict[str, Any]] = None) -> None:
-        proc = self._proc
-        self._proc = None
+        with self._lock:
+            self._stopped = True
+            self._watch_stop.set()
+            watch_thread = self._watch_thread
+            self._watch_thread = None
+            proc = self._proc
+            self._proc = None
+        if watch_thread is not None and watch_thread.is_alive() and watch_thread is not threading.current_thread():
+            watch_thread.join(timeout=1.0)
         if proc is None:
             return
         if proc.poll() is None:
@@ -72,7 +205,7 @@ class SidecarLifecycleManager:
 
 def register(registry: Any) -> SidecarLifecycleManager:
     """Registers gateway:startup and gateway:shutdown hooks on Hermes PluginManager."""
-    mgr = SidecarLifecycleManager()
+    mgr = SidecarLifecycleManager(watch_interval_sec=2.0)
     if hasattr(registry, "register_hook"):
         registry.register_hook("gateway:startup", mgr.on_gateway_startup)
         registry.register_hook("gateway:shutdown", mgr.on_gateway_shutdown)

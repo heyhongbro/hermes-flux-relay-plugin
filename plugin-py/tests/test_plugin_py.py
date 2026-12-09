@@ -1,10 +1,12 @@
 import hashlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -19,9 +21,9 @@ from hermes_flux_relay.bootstrap import (  # noqa: E402
     verify_binary_checksum,
     verify_sha256sums_signature,
 )
-from hermes_flux_relay.cli import redact_secrets, run_cli  # noqa: E402
+from hermes_flux_relay.cli import build_parser, redact_secrets, run_cli  # noqa: E402
 from hermes_flux_relay.pkce import build_pkce_pop_message, compute_canonical_pkce_challenge, sign_gateway_pop  # noqa: E402
-from hermes_flux_relay.state import ensure_gateway_identity, load_config, save_config  # noqa: E402
+from hermes_flux_relay.state import ensure_gateway_identity, load_config, save_config, validate_loopback_gateway_addr  # noqa: E402
 
 
 class PluginPyTests(unittest.TestCase):
@@ -279,6 +281,7 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(captured_env.get("HERMES_RELAY_INSTANCE_ID"), ident["instance_id"])
             self.assertEqual(captured_env.get("HERMES_RELAY_GATEWAY_TOKEN"), "sess_gw_secret")
             self.assertEqual(captured_env.get("HERMES_RELAY_CONTROL_PLANE_URL"), "https://cloud.hermesflux.com")
+            self.assertEqual(captured_env.get("HERMES_GATEWAY_ADDR"), "127.0.0.1:9119")
 
             # Mismatched rootPubKeyHex on subsequent up/login is rejected
             def fake_rogue_up(url: str, method: str = "GET", body=None, headers=None):
@@ -318,6 +321,197 @@ class PluginPyTests(unittest.TestCase):
                     stdout=io.StringIO(),
                     http_json=lambda *a, **kw: {"ok": True, "rootPubKeyHex": "not-hex", "popManifestB64": "AQID"},
                 )
+
+    def test_default_gateway_port_9119_and_loopback_guard(self) -> None:
+        old_env = os.environ.pop("HERMES_GATEWAY_ADDR", None)
+        try:
+            parser = build_parser()
+            self.assertEqual(parser.parse_args(["serve"]).gateway_addr, "127.0.0.1:9119")
+            self.assertEqual(parser.parse_args(["up", "--auth-key-stdin"]).gateway_addr, "127.0.0.1:9119")
+            self.assertEqual(parser.parse_args(["login"]).gateway_addr, "127.0.0.1:9119")
+
+            os.environ["HERMES_GATEWAY_ADDR"] = "127.0.0.1:9222"
+            parser_env = build_parser()
+            self.assertEqual(parser_env.parse_args(["serve"]).gateway_addr, "127.0.0.1:9222")
+            self.assertEqual(
+                parser_env.parse_args(["up", "--auth-key-stdin", "--gateway-addr", "[::1]:9333"]).gateway_addr,
+                "[::1]:9333",
+            )
+        finally:
+            if old_env is not None:
+                os.environ["HERMES_GATEWAY_ADDR"] = old_env
+            else:
+                os.environ.pop("HERMES_GATEWAY_ADDR", None)
+
+        self.assertEqual(validate_loopback_gateway_addr("127.0.0.1:9119"), "127.0.0.1:9119")
+        self.assertEqual(validate_loopback_gateway_addr("[::1]:9119"), "[::1]:9119")
+        with self.assertRaises(ValueError):
+            validate_loopback_gateway_addr("10.0.0.5:9119")
+        with self.assertRaises(ValueError):
+            validate_loopback_gateway_addr("0.0.0.0:9119")
+
+    def test_up_auth_key_stdin_ready_for_serve_and_start_mocked_popen(self) -> None:
+        self.assertEqual(
+            redact_secrets("Bearer tok_abc.123 hf_pre_secret_99"),
+            "[REDACTED] [REDACTED]",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "state"
+            fake_bin = Path(tmp) / "sidecar.exe"
+            fake_bin.write_bytes(b"exe")
+
+            def fake_exchange(url: str, method: str = "GET", body=None, headers=None):
+                return {
+                    "ok": True,
+                    "instanceId": body["instance_id"],
+                    "rootPubKeyHex": "aa" * 32,
+                    "popManifestB64": "AQID",
+                    "sessionToken": "sess_up_secret_123",
+                }
+
+            # Without --start: non-blocking, no Popen, outputs gatewayAddr + readyForServe
+            out_no_start = io.StringIO()
+            with mock.patch("subprocess.Popen") as popen_mock:
+                rc = run_cli(
+                    [
+                        "--control-plane",
+                        "https://cloud.hermesflux.com",
+                        "--state-dir",
+                        str(sdir),
+                        "up",
+                        "--auth-key-stdin",
+                    ],
+                    stdin=io.StringIO("hf_pre_secret_nonstart\n"),
+                    stdout=out_no_start,
+                    http_json=fake_exchange,
+                )
+                self.assertEqual(rc, 0)
+                popen_mock.assert_not_called()
+
+            parsed_no_start = json.loads(out_no_start.getvalue())
+            self.assertTrue(parsed_no_start["ok"])
+            self.assertEqual(parsed_no_start["gatewayAddr"], "127.0.0.1:9119")
+            self.assertTrue(parsed_no_start["readyForServe"])
+            self.assertNotIn("hf_pre_secret_nonstart", out_no_start.getvalue())
+            self.assertNotIn("sess_up_secret_123", out_no_start.getvalue())
+
+            # With --start: spawns sidecar via Popen with HERMES_GATEWAY_ADDR=127.0.0.1:9119
+            spawned = []
+
+            class MockProc:
+                def __init__(self, argv, env=None):
+                    self.pid = 4242
+                    self.argv = argv
+                    self.env = env or {}
+                    spawned.append(self)
+
+            out_start = io.StringIO()
+            with mock.patch("subprocess.Popen", side_effect=MockProc) as popen_mock:
+                rc_start = run_cli(
+                    [
+                        "--control-plane",
+                        "https://cloud.hermesflux.com",
+                        "--state-dir",
+                        str(sdir),
+                        "up",
+                        "--auth-key-stdin",
+                        "--start",
+                        "--sidecar-bin",
+                        str(fake_bin),
+                    ],
+                    stdin=io.StringIO("hf_pre_secret_start\n"),
+                    stdout=out_start,
+                    http_json=fake_exchange,
+                )
+                self.assertEqual(rc_start, 0)
+                self.assertEqual(popen_mock.call_count, 1)
+
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(spawned[0].argv, [str(fake_bin)])
+            self.assertEqual(spawned[0].env.get("HERMES_GATEWAY_ADDR"), "127.0.0.1:9119")
+            self.assertEqual(spawned[0].env.get("HERMES_RELAY_POP_MANIFEST_B64"), "AQID")
+            self.assertEqual(spawned[0].env.get("HERMES_RELAY_GATEWAY_TOKEN"), "sess_up_secret_123")
+
+            parsed_start = json.loads(out_start.getvalue())
+            self.assertTrue(parsed_start["readyForServe"])
+            self.assertTrue(parsed_start["started"])
+            self.assertEqual(parsed_start["pid"], 4242)
+            self.assertEqual(parsed_start["gatewayAddr"], "127.0.0.1:9119")
+            self.assertNotIn("hf_pre_secret_start", out_start.getvalue())
+            self.assertNotIn("sess_up_secret_123", out_start.getvalue())
+
+    def test_lifecycle_reload_if_configured_after_up_enrollment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "state"
+            fake_bin = Path(tmp) / "sidecar.exe"
+            fake_bin.write_bytes(b"exe")
+            spawned = []
+
+            class FakeProc:
+                def __init__(self, argv, env=None):
+                    self.argv = argv
+                    self.env = env or {}
+                    self.terminated = False
+                    spawned.append(self)
+
+                def poll(self):
+                    return 0 if self.terminated else None
+
+                def terminate(self):
+                    self.terminated = True
+
+                def wait(self, timeout=None):
+                    return 0
+
+            mgr = SidecarLifecycleManager(popen_fn=FakeProc)
+            # Unenrolled startup without sidecar_bin does not download or spawn
+            self.assertIsNone(mgr.on_gateway_startup({"state_dir": str(sdir)}))
+            self.assertIsNone(mgr.process)
+
+            # Unenrolled startup with sidecar_bin (no instance_id yet) stores ctx and defers spawn
+            self.assertIsNone(mgr.on_gateway_startup({"state_dir": str(sdir), "sidecar_bin": str(fake_bin)}))
+            self.assertFalse(mgr.config_changed())
+            self.assertIsNone(mgr.reload_if_configured())
+            self.assertEqual(len(spawned), 0)
+
+            # Enroll via `up --auth-key-stdin`
+            rc = run_cli(
+                [
+                    "--control-plane",
+                    "https://cloud.hermesflux.com",
+                    "--state-dir",
+                    str(sdir),
+                    "up",
+                    "--instance-id",
+                    "inst_auto_1",
+                    "--auth-key-stdin",
+                ],
+                stdin=io.StringIO("hf_pre_auto_online\n"),
+                stdout=io.StringIO(),
+                http_json=lambda *a, **kw: {
+                    "ok": True,
+                    "instanceId": "inst_auto_1",
+                    "rootPubKeyHex": "aa" * 32,
+                    "popManifestB64": "AQID",
+                    "sessionToken": "sess_auto_1",
+                },
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(mgr.config_changed())
+
+            proc = mgr.check_config_and_reload()
+            self.assertIsNotNone(proc)
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(spawned[0].env.get("HERMES_GATEWAY_ADDR"), "127.0.0.1:9119")
+            self.assertEqual(spawned[0].env.get("HERMES_RELAY_INSTANCE_ID"), "inst_auto_1")
+            self.assertEqual(spawned[0].env.get("HERMES_RELAY_POP_MANIFEST_B64"), "AQID")
+
+            # Idempotent reload does not spawn a second sidecar
+            self.assertIs(mgr.reload_if_configured(), proc)
+            self.assertEqual(len(spawned), 1)
+
+            mgr.on_gateway_shutdown()
+            self.assertTrue(spawned[0].terminated)
 
 
 if __name__ == "__main__":

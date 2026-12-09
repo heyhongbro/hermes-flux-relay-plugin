@@ -7,8 +7,8 @@ import http.server
 import json
 import os
 import re
-import re
 import secrets
+import subprocess
 import sys
 import threading
 import urllib.parse
@@ -22,10 +22,12 @@ from .pkce import compute_canonical_pkce_challenge, sign_gateway_pop
 from .state import (
     DEFAULT_CONTROL_PLANE_URL,
     build_sidecar_env,
+    default_gateway_addr,
     default_state_dir,
     ensure_gateway_identity,
     load_config,
     save_config,
+    validate_loopback_gateway_addr,
 )
 
 _SECRET_PATTERN = re.compile(r"(hf_pre_[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+)")
@@ -157,6 +159,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_login.add_argument("--gw-pub-key-hex", default=None)
     p_login.add_argument("--redirect-uri", default=None)
     p_login.add_argument("--hostname", default=None)
+    p_login.add_argument(
+        "--gateway-addr",
+        default=default_gateway_addr(),
+        help="Local Hermes Gateway loopback address (default: HERMES_GATEWAY_ADDR or 127.0.0.1:9119)",
+    )
     p_login.add_argument("--no-browser", action="store_true")
     p_login.add_argument("--no-wait", action="store_true")
     p_login.add_argument("--timeout", type=int, default=300)
@@ -168,9 +175,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--hostname", default=None)
     p_up.add_argument("--auth-key-stdin", action="store_true")
     p_up.add_argument("--auth-key-file", default=None)
+    p_up.add_argument(
+        "--gateway-addr",
+        default=default_gateway_addr(),
+        help="Local Hermes Gateway loopback address (default: HERMES_GATEWAY_ADDR or 127.0.0.1:9119)",
+    )
+    p_up.add_argument(
+        "--start",
+        action="store_true",
+        help="Immediately start the E2EE Sidecar in the background after enrollment",
+    )
+    p_up.add_argument("--sidecar-bin", default=None)
+    p_up.add_argument("--insecure-ws-test", action="store_true")
 
     p_serve = sub.add_parser("serve", help="Run the E2EE Sidecar daemon using saved enrollment")
-    p_serve.add_argument("--gateway-addr", default="127.0.0.1:18789")
+    p_serve.add_argument(
+        "--gateway-addr",
+        default=default_gateway_addr(),
+        help="Local Hermes Gateway loopback address (default: HERMES_GATEWAY_ADDR or 127.0.0.1:9119)",
+    )
     p_serve.add_argument("--sidecar-bin", default=None)
     p_serve.add_argument("--insecure-ws-test", action="store_true")
 
@@ -191,6 +214,7 @@ def run_cli(
     stdin: TextIO = sys.stdin,
     stdout: TextIO = sys.stdout,
     http_json: Callable[..., Any] = _http_json,
+    popen_fn: Optional[Callable[..., Any]] = None,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -315,8 +339,10 @@ def run_cli(
                     "pop_signature_hex": pop_sig.hex(),
                 },
             )
+            gateway_addr = validate_loopback_gateway_addr(args.gateway_addr)
             _verify_and_pin_root_key(ident, tok_resp.get("rootPubKeyHex"))
             ident["control_plane_url"] = base
+            ident["gateway_addr"] = gateway_addr
             ident["pop_manifest_b64"] = tok_resp["popManifestB64"]
             if tok_resp.get("sessionToken"):
                 ident["session_token"] = tok_resp["sessionToken"]
@@ -328,6 +354,7 @@ def run_cli(
                             "ok": bool(tok_resp.get("ok")),
                             "instanceId": tok_resp.get("instanceId") or instance_id,
                             "controlPlaneUrl": base,
+                            "gatewayAddr": gateway_addr,
                         }
                     )
                 )
@@ -339,6 +366,7 @@ def run_cli(
             cb_server.server_close()
 
     if args.command == "up":
+        gateway_addr = validate_loopback_gateway_addr(args.gateway_addr)
         pre_auth_key = read_auth_key_safe(
             auth_key_stdin=args.auth_key_stdin,
             auth_key_file=args.auth_key_file,
@@ -367,33 +395,52 @@ def run_cli(
         if resp.get("popManifestB64") and resp.get("rootPubKeyHex"):
             _verify_and_pin_root_key(ident, resp.get("rootPubKeyHex"))
             ident["control_plane_url"] = base
+            ident["gateway_addr"] = gateway_addr
             ident["pop_manifest_b64"] = resp["popManifestB64"]
             if resp.get("sessionToken"):
                 ident["session_token"] = resp["sessionToken"]
             save_config(state_dir, ident)
-        stdout.write(
-            redact_secrets(
-                json.dumps({"ok": resp.get("ok"), "instanceId": resp.get("instanceId") or instance_id})
+
+        out_payload: Dict[str, Any] = {
+            "ok": resp.get("ok"),
+            "instanceId": resp.get("instanceId") or instance_id,
+            "gatewayAddr": gateway_addr,
+            "readyForServe": bool(resp.get("ok") or (resp.get("popManifestB64") and resp.get("rootPubKeyHex"))),
+        }
+        if args.start:
+            cfg = load_config(state_dir)
+            env = os.environ.copy()
+            env.update(
+                build_sidecar_env(
+                    cfg,
+                    gateway_addr=gateway_addr,
+                    state_dir=state_dir,
+                    insecure_ws_test=bool(args.insecure_ws_test),
+                )
             )
-            + "\n"
-        )
+            bin_path = resolve_sidecar_binary(explicit_path=args.sidecar_bin)
+            proc = (popen_fn or subprocess.Popen)([str(bin_path)], env=env)
+            out_payload["started"] = True
+            if getattr(proc, "pid", None) is not None:
+                out_payload["pid"] = proc.pid
+
+        stdout.write(redact_secrets(json.dumps(out_payload)) + "\n")
         return 0
 
     if args.command == "serve":
-        import subprocess
-
+        gateway_addr = validate_loopback_gateway_addr(args.gateway_addr)
         cfg = load_config(state_dir)
         env = os.environ.copy()
         env.update(
             build_sidecar_env(
                 cfg,
-                gateway_addr=args.gateway_addr,
+                gateway_addr=gateway_addr,
                 state_dir=state_dir,
                 insecure_ws_test=bool(args.insecure_ws_test),
             )
         )
         bin_path = resolve_sidecar_binary(explicit_path=args.sidecar_bin)
-        proc = subprocess.Popen([str(bin_path)], env=env)
+        proc = (popen_fn or subprocess.Popen)([str(bin_path)], env=env)
         try:
             return proc.wait()
         except KeyboardInterrupt:

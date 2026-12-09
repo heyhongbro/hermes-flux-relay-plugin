@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import secrets
@@ -14,6 +15,45 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 DEFAULT_CONTROL_PLANE_URL = "https://cloud.hermesflux.com"
+DEFAULT_GATEWAY_ADDR = "127.0.0.1:9119"
+
+
+def default_gateway_addr() -> str:
+    override = os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
+    if override:
+        return override
+    return DEFAULT_GATEWAY_ADDR
+
+
+def validate_loopback_gateway_addr(addr: str) -> str:
+    raw = addr.strip()
+    if not raw:
+        raise ValueError("Gateway address cannot be empty")
+    if raw.startswith("["):
+        end = raw.find("]:")
+        if end == -1:
+            raise ValueError(f"Invalid IPv6 gateway address (expected [::1]:port): {addr}")
+        host = raw[1:end]
+        port_str = raw[end + 2 :]
+    else:
+        if raw.count(":") != 1:
+            raise ValueError(f"Invalid gateway address (expected host:port): {addr}")
+        host, port_str = raw.rsplit(":", 1)
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise ValueError(f"Gateway host must be a loopback IP (127.0.0.1 or ::1): {addr}") from exc
+    if not ip.is_loopback:
+        raise ValueError(f"Non-loopback gateway target rejected: {addr}")
+
+    try:
+        port = int(port_str)
+    except ValueError as exc:
+        raise ValueError(f"Invalid gateway port: {addr}") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Gateway port out of range (1..65535): {addr}")
+    return raw
 
 
 def default_state_dir() -> Path:
@@ -114,7 +154,7 @@ def ensure_gateway_identity(
 def build_sidecar_env(
     cfg: Dict[str, Any],
     *,
-    gateway_addr: str = "127.0.0.1:18789",
+    gateway_addr: Optional[str] = None,
     state_dir: Optional[Path] = None,
     insecure_ws_test: bool = False,
 ) -> Dict[str, str]:
@@ -132,6 +172,15 @@ def build_sidecar_env(
             f"Relay gateway not enrolled yet (missing {', '.join(missing)}). Run `hermes-flux-relay login` or `hermes-flux-relay up` first."
         )
 
+    resolved_gateway_addr = validate_loopback_gateway_addr(
+        str(
+            gateway_addr
+            or os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
+            or cfg.get("gateway_addr")
+            or DEFAULT_GATEWAY_ADDR
+        )
+    )
+
     env: Dict[str, str] = {
         "HERMES_RELAY_INSTANCE_ID": str(cfg["instance_id"]),
         "HERMES_RELAY_CONTROL_PLANE_URL": str(cfg["control_plane_url"]),
@@ -139,7 +188,7 @@ def build_sidecar_env(
         "HERMES_RELAY_ROOT_VK_HEX": str(cfg["root_pub_key_hex"]),
         "HERMES_RELAY_ED25519_SEED_HEX": str(cfg["ed25519_seed_hex"]),
         "HERMES_RELAY_X25519_SEED_HEX": str(cfg["x25519_seed_hex"]),
-        "HERMES_GATEWAY_ADDR": str(gateway_addr),
+        "HERMES_GATEWAY_ADDR": resolved_gateway_addr,
     }
     if state_dir is not None:
         env["HERMES_RELAY_STATE_DIR"] = str(state_dir)

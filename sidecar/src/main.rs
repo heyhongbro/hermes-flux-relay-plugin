@@ -16,7 +16,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let instance_id = std::env::var("HERMES_RELAY_INSTANCE_ID")?;
     let gateway_addr: SocketAddr = std::env::var("HERMES_GATEWAY_ADDR")
-        .unwrap_or_else(|_| "127.0.0.1:18789".to_string())
+        .unwrap_or_else(|_| "127.0.0.1:9119".to_string())
         .parse()?;
     let state_dir = std::env::var("HERMES_RELAY_STATE_DIR")
         .unwrap_or_else(|_| ".hermes-relay-state".to_string());
