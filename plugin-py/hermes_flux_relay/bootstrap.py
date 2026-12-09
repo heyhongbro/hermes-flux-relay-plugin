@@ -48,7 +48,7 @@ def detect_platform_triple(
     elif os_raw == "darwin":
         os_tag = "apple-darwin"
     elif os_raw == "linux":
-        os_tag = "unknown-linux-gnu"
+        os_tag = "unknown-linux-musl"
     else:
         raise ValueError(f"Unsupported OS for sidecar binary: {os_raw}")
 

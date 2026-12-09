@@ -21,7 +21,7 @@ from hermes_flux_relay.bootstrap import (  # noqa: E402
     verify_binary_checksum,
     verify_sha256sums_signature,
 )
-from hermes_flux_relay.cli import build_parser, redact_secrets, run_cli  # noqa: E402
+from hermes_flux_relay.cli import build_parser, main, redact_secrets, run_cli  # noqa: E402
 from hermes_flux_relay.pkce import build_pkce_pop_message, compute_canonical_pkce_challenge, sign_gateway_pop  # noqa: E402
 from hermes_flux_relay.state import ensure_gateway_identity, load_config, save_config, validate_loopback_gateway_addr  # noqa: E402
 
@@ -30,7 +30,7 @@ class PluginPyTests(unittest.TestCase):
     def test_platform_detection_and_asset_name(self) -> None:
         self.assertEqual(detect_platform_triple("Windows", "AMD64"), "x86_64-pc-windows-msvc")
         self.assertEqual(detect_platform_triple("Darwin", "arm64"), "aarch64-apple-darwin")
-        self.assertEqual(detect_platform_triple("Linux", "x86_64"), "x86_64-unknown-linux-gnu")
+        self.assertEqual(detect_platform_triple("Linux", "x86_64"), "x86_64-unknown-linux-musl")
         self.assertEqual(
             sidecar_asset_name("x86_64-pc-windows-msvc"),
             "hermes-flux-relay-sidecar-x86_64-pc-windows-msvc.exe",
@@ -41,7 +41,7 @@ class PluginPyTests(unittest.TestCase):
         pk_bytes = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
         binary_data = b"fake-sidecar-elf-binary"
         bin_sha = hashlib.sha256(binary_data).hexdigest()
-        asset = "hermes-flux-relay-sidecar-x86_64-unknown-linux-gnu"
+        asset = "hermes-flux-relay-sidecar-x86_64-unknown-linux-musl"
         sums_bytes = f"{bin_sha}  {asset}\n".encode("utf-8")
         sig_bytes = sk.sign(sums_bytes)
 
@@ -522,7 +522,7 @@ class PluginPyTests(unittest.TestCase):
         sk = Ed25519PrivateKey.generate()
         pk = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
         bin_bytes = b"fake-sidecar-binary"
-        asset = "hermes-flux-relay-sidecar-x86_64-unknown-linux-gnu"
+        asset = "hermes-flux-relay-sidecar-x86_64-unknown-linux-musl"
         sums_bytes = f"{hashlib.sha256(bin_bytes).hexdigest()}  {asset}\n".encode("utf-8")
         sig_bytes = sk.sign(sums_bytes)
 
@@ -555,6 +555,16 @@ class PluginPyTests(unittest.TestCase):
                 self.assertEqual(out.read_bytes(), bin_bytes)
                 self.assertTrue(seen_urls[0].startswith("https://mirror1.codepower.cloud/relay/"))
                 self.assertTrue(any(u.startswith("https://mirror2.example.com/") for u in seen_urls))
+
+    def test_cli_main_formats_clean_errors_without_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stderr = io.StringIO()
+            with mock.patch("sys.stderr", stderr):
+                rc = main(["--state-dir", tmp, "serve"])
+            self.assertEqual(rc, 1)
+            err_out = stderr.getvalue()
+            self.assertTrue(err_out.startswith("Error: Relay gateway not enrolled yet"))
+            self.assertNotIn("Traceback", err_out)
 
 
 if __name__ == "__main__":

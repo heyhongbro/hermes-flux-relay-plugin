@@ -11,6 +11,7 @@ import secrets
 import subprocess
 import sys
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -489,8 +490,16 @@ def run_cli(
     return 1
 
 
-def main() -> int:
-    return run_cli()
+def main(argv: Optional[List[str]] = None) -> int:
+    try:
+        return run_cli(argv)
+    except KeyboardInterrupt:
+        return 130
+    except (ValueError, RuntimeError, FileNotFoundError, urllib.error.URLError, OSError) as exc:
+        if os.environ.get("HERMES_RELAY_DEBUG") == "1":
+            raise
+        sys.stderr.write(f"Error: {redact_secrets(str(exc))}\n")
+        return 1
 
 
 if __name__ == "__main__":

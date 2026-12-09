@@ -15,13 +15,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
-            asset: hermes-flux-relay-sidecar-x86_64-unknown-linux-gnu
+            asset: hermes-flux-relay-sidecar-x86_64-unknown-linux-musl
             bin: hermes-flux-relay-sidecar
-          - target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
-            asset: hermes-flux-relay-sidecar-aarch64-unknown-linux-gnu
+            asset: hermes-flux-relay-sidecar-aarch64-unknown-linux-musl
             bin: hermes-flux-relay-sidecar
           - target: x86_64-apple-darwin
             os: macos-15
@@ -45,10 +45,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: sidecar
+      - name: Install musl toolchain
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build sidecar release binary
         working-directory: sidecar
         env:
           HERMES_RELAY_PINNED_ROOT_VK_HEX: ${{ vars.HERMES_RELAY_PINNED_ROOT_VK_HEX }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo build --release --target ${{ matrix.target }}
       - name: Stage release binary
         shell: bash

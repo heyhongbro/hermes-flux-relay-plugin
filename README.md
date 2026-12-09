@@ -7,10 +7,30 @@
 ```text
 hermes-flux-relay-plugin/
 ├── AGENTS.md           # 本仓工程安全红线与开发纪律
+├── plugin.yaml         # Hermes Agent 原生插件清单
+├── __init__.py         # Hermes 插件 register(ctx) 入口桥接
 ├── protocol/           # 公共协议契约（Protobuf/JSON Schema、Noise IK、CMD_* 帧、黄金测试向量）
-├── plugin-py/          # 薄 Hermes Python 插件壳与 CLI (hermes relay login/up/status/revoke)
+├── plugin-py/          # Python 插件壳与 CLI (hermes-flux-relay login/up/status/serve/revoke)
 └── sidecar/            # 开源 Rust 异步隧道守护进程（Noise IK、Yamux、Loopback-Only 守卫）
 ```
+
+## 安装方式
+
+### 方式一：通过 Hermes Agent 安装（推荐）
+
+```bash
+hermes plugins install heyhongbro/hermes-flux-relay-plugin
+```
+
+### 方式二：独立安装 CLI（`uv` / `pipx`，不污染系统 Python）
+
+```bash
+pipx install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download/hermes_flux_relay-0.1.1-py3-none-any.whl
+# 或使用 uv
+uv tool install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download/hermes_flux_relay-0.1.1-py3-none-any.whl
+```
+
+首次运行时插件会自动识别当前系统与架构（Windows / macOS Intel & Apple Silicon / Linux x86_64 & ARM64 静态 musl），自动下载对应 Rust Sidecar 并使用内置 Ed25519 公钥校验 `SHA256SUMS.sig`。
 
 ## 核心特性
 
