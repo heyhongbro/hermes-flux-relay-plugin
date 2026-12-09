@@ -22,6 +22,20 @@ DEFAULT_MIRRORS = (
 )
 
 
+def resolve_mirrors(
+    explicit_mirrors: Optional[Iterable[str]] = None,
+) -> tuple[str, ...]:
+    if explicit_mirrors is not None:
+        custom = [m.strip().rstrip("/") for m in explicit_mirrors if m and m.strip()]
+        return tuple(custom) if custom else DEFAULT_MIRRORS
+    env_raw = os.environ.get("HERMES_RELAY_MIRRORS", "").strip()
+    if not env_raw:
+        return DEFAULT_MIRRORS
+    custom = [m.strip().rstrip("/") for m in env_raw.split(",") if m.strip()]
+    out = list(dict.fromkeys([*custom, *DEFAULT_MIRRORS]))
+    return tuple(out)
+
+
 def detect_platform_triple(
     sys_name: Optional[str] = None,
     machine_name: Optional[str] = None,
@@ -104,15 +118,16 @@ def _default_fetch(url: str) -> bytes:
 def download_sidecar_with_fallback(
     dest_dir: Path,
     asset_name: Optional[str] = None,
-    mirrors: Iterable[str] = DEFAULT_MIRRORS,
+    mirrors: Optional[Iterable[str]] = None,
     ed25519_pub_bytes: Optional[bytes] = None,
     fetcher: Callable[[str], bytes] = _default_fetch,
 ) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     name = asset_name or sidecar_asset_name()
+    resolved_mirrors = resolve_mirrors(mirrors)
     last_err: Optional[Exception] = None
 
-    for base in mirrors:
+    for base in resolved_mirrors:
         base_clean = base.rstrip("/")
         try:
             sums_bytes = fetcher(f"{base_clean}/SHA256SUMS")

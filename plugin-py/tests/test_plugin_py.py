@@ -513,6 +513,49 @@ class PluginPyTests(unittest.TestCase):
             mgr.on_gateway_shutdown()
             self.assertTrue(spawned[0].terminated)
 
+    def test_bootstrap_env_mirrors_precedence_and_fallback(self) -> None:
+        from hermes_flux_relay.bootstrap import download_sidecar_with_fallback, resolve_mirrors
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        import hashlib
+
+        sk = Ed25519PrivateKey.generate()
+        pk = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        bin_bytes = b"fake-sidecar-binary"
+        asset = "hermes-flux-relay-sidecar-x86_64-unknown-linux-gnu"
+        sums_bytes = f"{hashlib.sha256(bin_bytes).hexdigest()}  {asset}\n".encode("utf-8")
+        sig_bytes = sk.sign(sums_bytes)
+
+        with mock.patch.dict(os.environ, {"HERMES_RELAY_MIRRORS": "https://mirror1.codepower.cloud/relay, https://mirror2.example.com/"}, clear=False):
+            mirrors = resolve_mirrors()
+            self.assertEqual(mirrors[0], "https://mirror1.codepower.cloud/relay")
+            self.assertEqual(mirrors[1], "https://mirror2.example.com")
+
+            seen_urls = []
+
+            def fake_fetch(url: str) -> bytes:
+                seen_urls.append(url)
+                if url.startswith("https://mirror1.codepower.cloud/"):
+                    raise RuntimeError("mirror1 timeout")
+                if url.endswith("/SHA256SUMS"):
+                    return sums_bytes
+                if url.endswith("/SHA256SUMS.sig"):
+                    return sig_bytes
+                if url.endswith(f"/{asset}"):
+                    return bin_bytes
+                raise AssertionError(f"unexpected url: {url}")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out = download_sidecar_with_fallback(
+                    Path(tmp),
+                    asset_name=asset,
+                    ed25519_pub_bytes=pk,
+                    fetcher=fake_fetch,
+                )
+                self.assertEqual(out.read_bytes(), bin_bytes)
+                self.assertTrue(seen_urls[0].startswith("https://mirror1.codepower.cloud/relay/"))
+                self.assertTrue(any(u.startswith("https://mirror2.example.com/") for u in seen_urls))
+
 
 if __name__ == "__main__":
     unittest.main()
