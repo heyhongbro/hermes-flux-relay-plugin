@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 # Default release Ed25519 verifying key (32-byte raw hex; overrideable via env/arg in tests)
 DEFAULT_RELEASE_ED25519_PUB_HEX = (
-    "d2eb993b63143528e70dcdc7eb9ca21010dd769be95250c2c5babfad15d458e2"
+    "6b3ace875d45b6c83bb9eaf47fc0b7f2e870be3894c3ef72c15a83ec589c8d66"
 )
 
 DEFAULT_MIRRORS = (
