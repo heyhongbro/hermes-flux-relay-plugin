@@ -28,12 +28,16 @@ from .plugin_install import (
 )
 from .state import (
     DEFAULT_CONTROL_PLANE_URL,
+    DEFAULT_GATEWAY_ADDR,
     PLUGIN_VERSION,
+    GatewayDiscoveryError,
     build_sidecar_env,
-    default_gateway_addr,
     default_state_dir,
+    discover_gateway_addr,
     ensure_gateway_identity,
     load_config,
+    probe_gateway_install_id,
+    read_local_install_id,
     save_config,
     validate_loopback_gateway_addr,
 )
@@ -169,8 +173,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_login.add_argument("--hostname", default=None)
     p_login.add_argument(
         "--gateway-addr",
-        default=default_gateway_addr(),
-        help="Local Hermes Gateway loopback address (default: HERMES_GATEWAY_ADDR or 127.0.0.1:9119)",
+        default=None,
+        help="Local Hermes Gateway loopback address (auto-discovered via /api/status + install_id when omitted)",
     )
     p_login.add_argument("--no-browser", action="store_true")
     p_login.add_argument("--no-wait", action="store_true")
@@ -185,8 +189,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--auth-key-file", default=None)
     p_up.add_argument(
         "--gateway-addr",
-        default=default_gateway_addr(),
-        help="Local Hermes Gateway loopback address (default: HERMES_GATEWAY_ADDR or 127.0.0.1:9119)",
+        default=None,
+        help="Local Hermes Gateway loopback address (auto-discovered via /api/status + install_id when omitted)",
     )
     p_up.add_argument(
         "--start",
@@ -212,8 +216,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve = sub.add_parser("serve", help="Run the E2EE Sidecar daemon using saved enrollment")
     p_serve.add_argument(
         "--gateway-addr",
-        default=default_gateway_addr(),
-        help="Local Hermes Gateway loopback address (default: HERMES_GATEWAY_ADDR or 127.0.0.1:9119)",
+        default=None,
+        help="Local Hermes Gateway loopback address (auto-discovered via /api/status + install_id when omitted)",
     )
     p_serve.add_argument("--sidecar-bin", default=None)
     p_serve.add_argument("--insecure-ws-test", action="store_true")
@@ -246,6 +250,11 @@ def run_cli(
         triple = detect_platform_triple()
         cfg = load_config(state_dir)
         plugin_dir = resolve_hermes_home() / "plugins" / PLUGIN_DIR_NAME
+        detected_addr: Optional[str] = None
+        try:
+            detected_addr = discover_gateway_addr(saved_cfg=cfg)
+        except (GatewayDiscoveryError, ValueError):
+            detected_addr = None
         stdout.write(
             json.dumps(
                 {
@@ -259,6 +268,7 @@ def run_cli(
                     "instanceId": cfg.get("instance_id"),
                     "controlPlaneUrl": cfg.get("control_plane_url") or base,
                     "gwPubKeyHex": cfg.get("gw_pub_key_hex"),
+                    "detectedGatewayAddr": detected_addr,
                 }
             )
             + "\n"
@@ -282,7 +292,11 @@ def run_cli(
         return 0
 
     if args.command == "login":
-        gateway_addr = validate_loopback_gateway_addr(args.gateway_addr)
+        saved_cfg = load_config(state_dir)
+        gateway_addr = discover_gateway_addr(
+            explicit_addr=args.gateway_addr,
+            saved_cfg=saved_cfg,
+        )
         ident = ensure_gateway_identity(
             state_dir,
             instance_id=args.instance_id,
@@ -368,21 +382,33 @@ def run_cli(
                 bytes.fromhex(gw_pub_hex),
                 challenge,
             )
+            local_install_id = (
+                ident.get("gateway_install_id")
+                or read_local_install_id(saved_cfg=ident)
+                or probe_gateway_install_id(gateway_addr)
+            )
+            tok_body: Dict[str, Any] = {
+                "code": cb_res["code"],
+                "code_verifier": verifier,
+                "redirect_uri": redirect_uri,
+                "instance_id": instance_id,
+                "gw_pub_key_hex": gw_pub_hex,
+                "gw_identity_pub_key_hex": ident["gw_identity_pub_key_hex"],
+                "pop_signature_hex": pop_sig.hex(),
+            }
+            if local_install_id:
+                tok_body["install_id"] = local_install_id
             tok_resp = _call_http_json(
                 http_json,
                 f"{base}/v1/oauth/token",
                 method="POST",
-                body={
-                    "code": cb_res["code"],
-                    "code_verifier": verifier,
-                    "redirect_uri": redirect_uri,
-                    "instance_id": instance_id,
-                    "gw_pub_key_hex": gw_pub_hex,
-                    "gw_identity_pub_key_hex": ident["gw_identity_pub_key_hex"],
-                    "pop_signature_hex": pop_sig.hex(),
-                },
+                body=tok_body,
             )
             _verify_and_pin_root_key(ident, tok_resp.get("rootPubKeyHex"))
+            canonical_id = str(tok_resp.get("instanceId") or instance_id).strip()
+            ident["instance_id"] = canonical_id
+            if local_install_id:
+                ident["gateway_install_id"] = local_install_id
             ident["control_plane_url"] = base
             ident["gateway_addr"] = gateway_addr
             ident["pop_manifest_b64"] = tok_resp["popManifestB64"]
@@ -394,7 +420,7 @@ def run_cli(
                     json.dumps(
                         {
                             "ok": bool(tok_resp.get("ok")),
-                            "instanceId": tok_resp.get("instanceId") or instance_id,
+                            "instanceId": canonical_id,
                             "controlPlaneUrl": base,
                             "gatewayAddr": gateway_addr,
                             "stateDir": str(state_dir),
@@ -409,7 +435,11 @@ def run_cli(
             cb_server.server_close()
 
     if args.command == "up":
-        gateway_addr = validate_loopback_gateway_addr(args.gateway_addr)
+        saved_cfg = load_config(state_dir)
+        gateway_addr = discover_gateway_addr(
+            explicit_addr=args.gateway_addr,
+            saved_cfg=saved_cfg,
+        )
         pre_auth_key = read_auth_key_safe(
             auth_key_stdin=args.auth_key_stdin,
             auth_key_file=args.auth_key_file,
@@ -424,20 +454,32 @@ def run_cli(
         instance_id = args.instance_id or ident["instance_id"]
         gw_pub_hex = args.gw_pub_key_hex or ident["gw_pub_key_hex"]
         gw_id_hex = args.gw_identity_pub_key_hex or ident["gw_identity_pub_key_hex"]
+        local_install_id = (
+            ident.get("gateway_install_id")
+            or read_local_install_id(saved_cfg=ident)
+            or probe_gateway_install_id(gateway_addr)
+        )
+        ex_body: Dict[str, Any] = {
+            "pre_auth_key": pre_auth_key,
+            "instance_id": instance_id,
+            "gw_pub_key_hex": gw_pub_hex,
+            "gw_identity_pub_key_hex": gw_id_hex,
+            "hostname": ident.get("hostname"),
+        }
+        if local_install_id:
+            ex_body["install_id"] = local_install_id
         resp = _call_http_json(
             http_json,
             f"{base}/v1/auth/pre-auth-keys/exchange",
             method="POST",
-            body={
-                "pre_auth_key": pre_auth_key,
-                "instance_id": instance_id,
-                "gw_pub_key_hex": gw_pub_hex,
-                "gw_identity_pub_key_hex": gw_id_hex,
-                "hostname": ident.get("hostname"),
-            },
+            body=ex_body,
         )
+        canonical_id = str(resp.get("instanceId") or instance_id).strip()
         if resp.get("popManifestB64") and resp.get("rootPubKeyHex"):
             _verify_and_pin_root_key(ident, resp.get("rootPubKeyHex"))
+            ident["instance_id"] = canonical_id
+            if local_install_id:
+                ident["gateway_install_id"] = local_install_id
             ident["control_plane_url"] = base
             ident["gateway_addr"] = gateway_addr
             ident["pop_manifest_b64"] = resp["popManifestB64"]
@@ -447,11 +489,15 @@ def run_cli(
 
         out_payload: Dict[str, Any] = {
             "ok": resp.get("ok"),
-            "instanceId": resp.get("instanceId") or instance_id,
+            "instanceId": canonical_id,
             "gatewayAddr": gateway_addr,
             "stateDir": str(state_dir),
             "readyForServe": bool(resp.get("ok") or (resp.get("popManifestB64") and resp.get("rootPubKeyHex"))),
         }
+        if local_install_id:
+            out_payload["installId"] = local_install_id
+        if resp.get("keyEpoch") is not None:
+            out_payload["keyEpoch"] = resp.get("keyEpoch")
         if not args.no_install_plugin:
             hermes_home = resolve_hermes_home()
             if hermes_home.is_dir():
@@ -484,8 +530,18 @@ def run_cli(
         return 0
 
     if args.command == "serve":
-        gateway_addr = validate_loopback_gateway_addr(args.gateway_addr)
         cfg = load_config(state_dir)
+        # Validate enrollment before probing local gateway ports
+        build_sidecar_env(
+            cfg,
+            gateway_addr=validate_loopback_gateway_addr(args.gateway_addr) if args.gateway_addr else DEFAULT_GATEWAY_ADDR,
+            state_dir=state_dir,
+            insecure_ws_test=bool(args.insecure_ws_test),
+        )
+        gateway_addr = discover_gateway_addr(
+            explicit_addr=args.gateway_addr,
+            saved_cfg=cfg,
+        )
         env = os.environ.copy()
         env.update(
             build_sidecar_env(

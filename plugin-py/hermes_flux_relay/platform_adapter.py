@@ -68,11 +68,6 @@ def env_enablement() -> Optional[Dict[str, Any]]:
             seed["gateway_addr"] = validate_loopback_gateway_addr(gw_env)
         except ValueError:
             logger.warning("Ignoring non-loopback HERMES_GATEWAY_ADDR=%r", gw_env)
-    elif enrolled:
-        cfg = load_config(state_dir)
-        seed["gateway_addr"] = str(cfg.get("gateway_addr") or DEFAULT_GATEWAY_ADDR)
-    else:
-        seed["gateway_addr"] = DEFAULT_GATEWAY_ADDR
     return seed
 
 

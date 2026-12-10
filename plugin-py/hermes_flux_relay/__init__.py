@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import threading
@@ -21,12 +22,17 @@ from .platform_adapter import (
 from .state import (
     DEFAULT_GATEWAY_ADDR,
     PLUGIN_VERSION,
+    GatewayDiscoveryError,
     build_sidecar_env,
     config_path,
     default_state_dir,
+    discover_gateway_addr,
     load_config,
+    save_config,
     validate_loopback_gateway_addr,
 )
+
+_logger = logging.getLogger(__name__)
 
 __version__ = PLUGIN_VERSION
 __all__ = ["SidecarLifecycleManager", "register", "__version__"]
@@ -39,8 +45,10 @@ class SidecarLifecycleManager:
         self,
         popen_fn: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
         watch_interval_sec: Optional[float] = None,
+        probe_status_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     ) -> None:
         self._popen_fn = popen_fn
+        self._probe_status_fn = probe_status_fn
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._startup_ctx: Dict[str, Any] = {}
         self._config_exists: bool = False
@@ -63,15 +71,19 @@ class SidecarLifecycleManager:
     def _is_enrolled(saved_cfg: Dict[str, Any]) -> bool:
         return bool(saved_cfg.get("pop_manifest_b64") and saved_cfg.get("instance_id"))
 
-    @staticmethod
-    def _resolve_gateway_addr(cfg: Dict[str, Any], saved_cfg: Dict[str, Any]) -> str:
-        raw = (
-            cfg.get("gateway_addr")
-            or os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
-            or saved_cfg.get("gateway_addr")
-            or DEFAULT_GATEWAY_ADDR
+    def _resolve_gateway_addr(self, cfg: Dict[str, Any], saved_cfg: Dict[str, Any]) -> str:
+        explicit = str(cfg.get("gateway_addr") or "").strip()
+        if explicit:
+            return validate_loopback_gateway_addr(explicit)
+        env_addr = os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
+        if env_addr:
+            return validate_loopback_gateway_addr(env_addr)
+        if cfg.get("sidecar_bin") and cfg.get("instance_id") and not saved_cfg:
+            return DEFAULT_GATEWAY_ADDR
+        return discover_gateway_addr(
+            saved_cfg=saved_cfg,
+            probe_status_fn=self._probe_status_fn,
         )
-        return validate_loopback_gateway_addr(str(raw))
 
     def _record_config_stat(self, state_dir: Path) -> None:
         cfg_file = config_path(state_dir)
@@ -110,6 +122,14 @@ class SidecarLifecycleManager:
         env = os.environ.copy()
         gateway_addr = self._resolve_gateway_addr(cfg, saved_cfg)
         if self._is_enrolled(saved_cfg):
+            if saved_cfg.get("gateway_addr") != gateway_addr:
+                updated_cfg = dict(saved_cfg)
+                updated_cfg["gateway_addr"] = gateway_addr
+                try:
+                    save_config(state_dir, updated_cfg)
+                except OSError:
+                    pass
+                saved_cfg = updated_cfg
             try:
                 env.update(
                     build_sidecar_env(
@@ -147,6 +167,9 @@ class SidecarLifecycleManager:
                         proc = self.check_config_and_reload()
                         if proc is not None:
                             return
+                    except GatewayDiscoveryError as exc:
+                        _logger.warning("Waiting for local Hermes Gateway discovery: %s", exc)
+                        continue
                     except Exception:  # noqa: BLE001
                         continue
 
@@ -166,9 +189,13 @@ class SidecarLifecycleManager:
             saved_cfg = load_config(state_dir)
 
             if self._is_enrolled(saved_cfg) or (cfg.get("sidecar_bin") and cfg.get("instance_id")):
-                return self._start_sidecar_locked(cfg, saved_cfg, state_dir)
-
-            watch_interval = cfg.get("watch_interval_sec", self._watch_interval_sec)
+                try:
+                    return self._start_sidecar_locked(cfg, saved_cfg, state_dir)
+                except GatewayDiscoveryError as exc:
+                    _logger.warning("Delaying sidecar start until local Hermes Gateway is ready: %s", exc)
+                    watch_interval = cfg.get("watch_interval_sec", self._watch_interval_sec) or 2.0
+            else:
+                watch_interval = cfg.get("watch_interval_sec", self._watch_interval_sec)
 
         if watch_interval is not None and float(watch_interval) > 0:
             self.start_config_watcher(float(watch_interval))
@@ -188,10 +215,11 @@ class SidecarLifecycleManager:
             return self._start_sidecar_locked(cfg, saved_cfg, state_dir)
 
     def check_config_and_reload(self) -> Optional[subprocess.Popen[bytes]]:
-        """Lazy mtime-guarded helper to start sidecar once config.json changes."""
+        """Lazy mtime-guarded helper to start sidecar once config.json changes or gateway comes up."""
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
-        if not self.config_changed():
+        state_dir = self._resolve_state_dir(self._startup_ctx)
+        if not self.config_changed() and not self._is_enrolled(load_config(state_dir)):
             return None
         return self.reload_if_configured()
 

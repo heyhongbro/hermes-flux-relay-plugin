@@ -117,6 +117,8 @@ class PluginPyTests(unittest.TestCase):
                     "22" * 32,
                     "--auth-key-file",
                     str(key_file),
+                    "--gateway-addr",
+                    "127.0.0.1:9119",
                     "--no-install-plugin",
                 ],
                 stdout=out_buf,
@@ -137,6 +139,8 @@ class PluginPyTests(unittest.TestCase):
                     "11" * 32,
                     "--gw-identity-pub-key-hex",
                     "22" * 32,
+                    "--gateway-addr",
+                    "127.0.0.1:9119",
                 ]
             )
 
@@ -179,7 +183,8 @@ class PluginPyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fake_bin = Path(tmp) / "sidecar.exe"
             fake_bin.write_bytes(b"exe")
-            proc = mgr.on_gateway_startup({"sidecar_bin": str(fake_bin), "instance_id": "inst_1"})
+            proc = mgr.on_gateway_startup({"sidecar_bin": str(fake_bin), "instance_id": "inst_1", "state_dir": tmp})
+            self.assertIsNotNone(proc)
             self.assertEqual(proc.argv, [str(fake_bin)])
             mgr.on_gateway_shutdown()
             self.assertTrue(proc.terminated)
@@ -290,6 +295,8 @@ class PluginPyTests(unittest.TestCase):
                     "--state-dir",
                     str(sdir),
                     "login",
+                    "--gateway-addr",
+                    "127.0.0.1:9119",
                     "--no-browser",
                     "--timeout",
                     "10",
@@ -336,7 +343,8 @@ class PluginPyTests(unittest.TestCase):
             fake_bin = Path(tmp) / "sidecar.exe"
             fake_bin.write_bytes(b"exe")
             mgr = SidecarLifecycleManager(popen_fn=FakeProc2)
-            mgr.on_gateway_startup({"sidecar_bin": str(fake_bin), "state_dir": str(sdir)})
+            with mock.patch("hermes_flux_relay.state.probe_gateway_status", return_value={"version": "1.0.0", "gateway_running": True}):
+                mgr.on_gateway_startup({"sidecar_bin": str(fake_bin), "state_dir": str(sdir)})
             self.assertEqual(captured_env.get("HERMES_RELAY_INSTANCE_ID"), ident["instance_id"])
             self.assertEqual(captured_env.get("HERMES_RELAY_GATEWAY_TOKEN"), "sess_gw_secret")
             self.assertEqual(captured_env.get("HERMES_RELAY_CONTROL_PLANE_URL"), "https://cloud.hermesflux.com")
@@ -360,6 +368,8 @@ class PluginPyTests(unittest.TestCase):
                         str(sdir),
                         "up",
                         "--auth-key-stdin",
+                        "--gateway-addr",
+                        "127.0.0.1:9119",
                     ],
                     stdin=io.StringIO("hf_pre_test\n"),
                     stdout=io.StringIO(),
@@ -375,6 +385,8 @@ class PluginPyTests(unittest.TestCase):
                         str(sdir),
                         "up",
                         "--auth-key-stdin",
+                        "--gateway-addr",
+                        "127.0.0.1:9119",
                     ],
                     stdin=io.StringIO("hf_pre_test\n"),
                     stdout=io.StringIO(),
@@ -385,15 +397,11 @@ class PluginPyTests(unittest.TestCase):
         old_env = os.environ.pop("HERMES_GATEWAY_ADDR", None)
         try:
             parser = build_parser()
-            self.assertEqual(parser.parse_args(["serve"]).gateway_addr, "127.0.0.1:9119")
-            self.assertEqual(parser.parse_args(["up", "--auth-key-stdin"]).gateway_addr, "127.0.0.1:9119")
-            self.assertEqual(parser.parse_args(["login"]).gateway_addr, "127.0.0.1:9119")
-
-            os.environ["HERMES_GATEWAY_ADDR"] = "127.0.0.1:9222"
-            parser_env = build_parser()
-            self.assertEqual(parser_env.parse_args(["serve"]).gateway_addr, "127.0.0.1:9222")
+            self.assertIsNone(parser.parse_args(["serve"]).gateway_addr)
+            self.assertIsNone(parser.parse_args(["up", "--auth-key-stdin"]).gateway_addr)
+            self.assertIsNone(parser.parse_args(["login"]).gateway_addr)
             self.assertEqual(
-                parser_env.parse_args(["up", "--auth-key-stdin", "--gateway-addr", "[::1]:9333"]).gateway_addr,
+                parser.parse_args(["up", "--auth-key-stdin", "--gateway-addr", "[::1]:9333"]).gateway_addr,
                 "[::1]:9333",
             )
         finally:
@@ -440,6 +448,8 @@ class PluginPyTests(unittest.TestCase):
                             str(sdir),
                             "up",
                             "--auth-key-stdin",
+                            "--gateway-addr",
+                            "127.0.0.1:9119",
                         ],
                         stdin=io.StringIO("hf_pre_secret_nonstart\n"),
                         stdout=out_no_start,
@@ -476,6 +486,8 @@ class PluginPyTests(unittest.TestCase):
                             str(sdir),
                             "up",
                             "--auth-key-stdin",
+                            "--gateway-addr",
+                            "127.0.0.1:9119",
                             "--start",
                             "--sidecar-bin",
                             str(fake_bin),
@@ -546,6 +558,9 @@ class PluginPyTests(unittest.TestCase):
                     "--instance-id",
                     "inst_auto_1",
                     "--auth-key-stdin",
+                    "--gateway-addr",
+                    "127.0.0.1:9119",
+                    "--no-install-plugin",
                 ],
                 stdin=io.StringIO("hf_pre_auto_online\n"),
                 stdout=io.StringIO(),
@@ -560,7 +575,9 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(mgr.config_changed())
 
-            proc = mgr.check_config_and_reload()
+            mgr.check_config_and_reload = mgr.check_config_and_reload
+            with mock.patch("hermes_flux_relay.state.probe_gateway_status", return_value={"version": "1.0.0", "gateway_running": True}):
+                proc = mgr.check_config_and_reload()
             self.assertIsNotNone(proc)
             self.assertEqual(len(spawned), 1)
             self.assertEqual(spawned[0].env.get("HERMES_GATEWAY_ADDR"), "127.0.0.1:9119")
@@ -728,6 +745,8 @@ class PluginPyTests(unittest.TestCase):
                         str(Path(tmp) / "s1"),
                         "up",
                         "--auth-key-stdin",
+                        "--gateway-addr",
+                        "127.0.0.1:9119",
                         "--no-install-plugin",
                     ],
                     stdin=io.StringIO("hf_pre_skip\n"),
@@ -749,6 +768,8 @@ class PluginPyTests(unittest.TestCase):
                                 str(Path(tmp) / "s2"),
                                 "up",
                                 "--auth-key-stdin",
+                                "--gateway-addr",
+                                "127.0.0.1:9119",
                             ],
                             stdin=io.StringIO("hf_pre_auto\n"),
                             stdout=out_auto,
@@ -759,6 +780,193 @@ class PluginPyTests(unittest.TestCase):
             self.assertTrue(auto_payload["pluginInstalled"])
             self.assertTrue(auto_payload["pluginEnabled"])
             self.assertTrue((target / "plugin.yaml").is_file())
+
+    def test_probe_and_verify_gateway_port_discovery_and_cold_boot_retry(self) -> None:
+        from hermes_flux_relay.state import GatewayDiscoveryError, collect_gateway_candidates, discover_gateway_addr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes_home = root / "hermes-home"
+            hermes_home.mkdir()
+            (hermes_home / "install_id").write_text("real_install_123456\n", encoding="utf-8")
+
+            # spawn-ledger has older 9119 (stale/other) + newer 18789 for this home
+            (hermes_home / "spawn-ledger.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "purpose": "serve",
+                            "host": "127.0.0.1",
+                            "port": 9119,
+                            "hermes_home": str(hermes_home),
+                            "registered_at": 100.0,
+                        },
+                        {
+                            "purpose": "serve",
+                            "host": "0.0.0.0",
+                            "port": 18789,
+                            "hermes_home": str(hermes_home),
+                            "registered_at": 200.0,
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            # Fake /proc entry for port 19999
+            proc_root = root / "proc"
+            (proc_root / "12345").mkdir(parents=True)
+            (proc_root / "12345" / "cmdline").write_bytes(
+                b"python3\x00/root/.local/bin/hermes\x00dashboard\x00--port\x0019999\x00"
+            )
+
+            cands = collect_gateway_candidates(
+                hermes_home=hermes_home,
+                saved_cfg={"gateway_addr": "127.0.0.1:9119"},
+                env={"HERMES_DASHBOARD_PORT": "17777"},
+                proc_root=proc_root,
+            )
+            self.assertEqual(cands[0], "127.0.0.1:18789")
+            self.assertIn("127.0.0.1:9119", cands)
+            self.assertIn("127.0.0.1:17777", cands)
+            self.assertIn("127.0.0.1:19999", cands)
+
+            # Wrong install_id on 18789 rejected, matching install_id on 19999 wins
+            def fake_probe(addr: str):
+                if addr == "127.0.0.1:18789":
+                    return {"version": "1.0.0", "install_id": "other_gateway_9999"}
+                if addr == "127.0.0.1:19999":
+                    return {"version": "1.0.0", "install_id": "real_install_123456"}
+                return None
+
+            chosen = discover_gateway_addr(
+                hermes_home=hermes_home,
+                env={},
+                probe_status_fn=fake_probe,
+                proc_root=proc_root,
+            )
+            self.assertEqual(chosen, "127.0.0.1:19999")
+
+            # Explicit HERMES_GATEWAY_ADDR overrides discovery
+            override = discover_gateway_addr(
+                hermes_home=hermes_home,
+                env={"HERMES_GATEWAY_ADDR": "127.0.0.1:15555"},
+                probe_status_fn=lambda _addr: None,
+                proc_root=proc_root,
+            )
+            self.assertEqual(override, "127.0.0.1:15555")
+
+            # Failure raises actionable GatewayDiscoveryError
+            with self.assertRaises(GatewayDiscoveryError) as ctx:
+                discover_gateway_addr(
+                    hermes_home=hermes_home,
+                    env={},
+                    probe_status_fn=lambda _addr: None,
+                    proc_root=proc_root,
+                )
+            self.assertIn("HERMES_GATEWAY_ADDR=127.0.0.1:<port>", str(ctx.exception))
+
+            # SidecarLifecycleManager cold-boot race: delays gracefully and succeeds once gateway responds
+            sdir = root / "state"
+            save_config(
+                sdir,
+                {
+                    "instance_id": "inst_cold_1",
+                    "control_plane_url": "https://cloud.hermesflux.com",
+                    "pop_manifest_b64": "AQID",
+                    "root_pub_key_hex": "aa" * 32,
+                    "ed25519_seed_hex": "11" * 32,
+                    "x25519_seed_hex": "22" * 32,
+                    "gw_pub_key_hex": "33" * 32,
+                    "gateway_install_id": "real_install_123456",
+                },
+            )
+            fake_bin = root / "sidecar.exe"
+            fake_bin.write_bytes(b"exe")
+            probe_state = {"ready": False}
+            spawned_procs = []
+
+            class ColdFakeProc:
+                def __init__(self, argv, env=None):
+                    self.argv = argv
+                    self.env = env or {}
+                    self.terminated = False
+                    spawned_procs.append(self)
+
+                def poll(self):
+                    return 0 if self.terminated else None
+
+                def terminate(self):
+                    self.terminated = True
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def cold_probe(addr: str):
+                if probe_state["ready"] and addr == "127.0.0.1:18789":
+                    return {"version": "1.0.0", "install_id": "real_install_123456"}
+                return None
+
+            mgr = SidecarLifecycleManager(popen_fn=ColdFakeProc, watch_interval_sec=0, probe_status_fn=cold_probe)
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
+                os.environ.pop("HERMES_GATEWAY_ADDR", None)
+                self.assertIsNone(mgr.on_gateway_startup({"state_dir": str(sdir), "sidecar_bin": str(fake_bin)}))
+                self.assertEqual(len(spawned_procs), 0)
+                probe_state["ready"] = True
+                proc = mgr.check_config_and_reload()
+                self.assertIsNotNone(proc)
+                self.assertEqual(len(spawned_procs), 1)
+                self.assertEqual(spawned_procs[0].env.get("HERMES_GATEWAY_ADDR"), "127.0.0.1:18789")
+                mgr.on_gateway_shutdown()
+
+    def test_up_sends_install_id_and_adopts_canonical_instance_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes_home = root / "hermes-home"
+            hermes_home.mkdir()
+            (hermes_home / "install_id").write_text("install_canonical_9876\n", encoding="utf-8")
+            sdir = root / "state"
+            seen_bodies = []
+
+            def fake_exchange(url: str, method: str = "GET", body=None, headers=None):
+                seen_bodies.append(body)
+                return {
+                    "ok": True,
+                    "instanceId": "inst_canonical_existing",
+                    "installId": "install_canonical_9876",
+                    "keyEpoch": 2,
+                    "rootPubKeyHex": "aa" * 32,
+                    "popManifestB64": "AQID",
+                    "sessionToken": "sess_canon_tok",
+                }
+
+            out_buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
+                rc = run_cli(
+                    [
+                        "--control-plane",
+                        "https://cloud.hermesflux.com",
+                        "--state-dir",
+                        str(sdir),
+                        "up",
+                        "--auth-key-stdin",
+                        "--gateway-addr",
+                        "127.0.0.1:18789",
+                        "--no-install-plugin",
+                    ],
+                    stdin=io.StringIO("hf_pre_canon\n"),
+                    stdout=out_buf,
+                    http_json=fake_exchange,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_bodies[0]["install_id"], "install_canonical_9876")
+            payload = json.loads(out_buf.getvalue())
+            self.assertEqual(payload["instanceId"], "inst_canonical_existing")
+            self.assertEqual(payload["installId"], "install_canonical_9876")
+            self.assertEqual(payload["keyEpoch"], 2)
+            saved = load_config(sdir)
+            self.assertEqual(saved["instance_id"], "inst_canonical_existing")
+            self.assertEqual(saved["gateway_install_id"], "install_canonical_9876")
 
 
 if __name__ == "__main__":

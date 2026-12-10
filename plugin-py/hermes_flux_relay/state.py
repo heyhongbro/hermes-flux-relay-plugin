@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import secrets
 import socket
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -20,6 +21,25 @@ PLUGIN_VERSION = "0.1.4"
 DEFAULT_CONTROL_PLANE_URL = "https://cloud.hermesflux.com"
 DEFAULT_GATEWAY_ADDR = "127.0.0.1:9119"
 _INVALID_INSTALL_IDS = frozenset({"unknown", "default", "none", "null"})
+_logger = logging.getLogger(__name__)
+
+
+class GatewayDiscoveryError(RuntimeError):
+    """Raised when no verified local Hermes Gateway instance could be discovered."""
+
+
+def resolve_hermes_home_dir(
+    explicit: Optional[str | Path] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Path:
+    if explicit is not None and str(explicit).strip():
+        return Path(str(explicit).strip()).expanduser()
+    env_map = os.environ if env is None else env
+    override = str(env_map.get("HERMES_HOME") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".hermes"
 
 
 def default_gateway_addr() -> str:
@@ -83,7 +103,203 @@ def default_state_dir() -> Path:
     return legacy_dir
 
 
-def probe_gateway_install_id(gateway_addr: str) -> Optional[str]:
+def _normalize_valid_install_id(raw_id: Any) -> Optional[str]:
+    if not isinstance(raw_id, str):
+        return None
+    norm = raw_id.strip()
+    if len(norm) < 8 or len(norm) > 128 or norm.lower() in _INVALID_INSTALL_IDS:
+        return None
+    return norm
+
+
+def read_local_install_id(
+    *,
+    hermes_home: Optional[str | Path] = None,
+    saved_cfg: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    home = resolve_hermes_home_dir(hermes_home, env=env)
+    id_file = home / "install_id"
+    try:
+        if id_file.is_file():
+            found = _normalize_valid_install_id(id_file.read_text(encoding="utf-8", errors="ignore"))
+            if found:
+                return found
+    except OSError:
+        pass
+    if saved_cfg:
+        return _normalize_valid_install_id(saved_cfg.get("gateway_install_id"))
+    return None
+
+
+def _normalize_loopback_candidate(host: Any, port: Any) -> Optional[str]:
+    try:
+        port_num = int(port)
+    except (TypeError, ValueError):
+        return None
+    if not (1 <= port_num <= 65535):
+        return None
+    raw_host = str(host or "").strip().strip("[]").lower()
+    if raw_host in ("", "0.0.0.0", "localhost"):
+        mapped = "127.0.0.1"
+    elif raw_host in ("::",):
+        mapped = "::1"
+    else:
+        mapped = raw_host
+    try:
+        ip = ipaddress.ip_address(mapped)
+    except ValueError:
+        return None
+    if not ip.is_loopback:
+        return None
+    formatted = f"[{mapped}]:{port_num}" if ip.version == 6 else f"{mapped}:{port_num}"
+    try:
+        return validate_loopback_gateway_addr(formatted)
+    except ValueError:
+        return None
+
+
+def _parse_url_loopback_candidate(raw_url: Any) -> Optional[str]:
+    if not isinstance(raw_url, str) or "://" not in raw_url:
+        return None
+    try:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(raw_url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or not parsed.port:
+            return None
+        return _normalize_loopback_candidate(parsed.hostname, parsed.port)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _scan_proc_gateway_candidates(proc_root: Optional[Path] = None) -> List[str]:
+    root = proc_root if proc_root is not None else Path("/proc")
+    if not root.is_dir():
+        return []
+    found: List[str] = []
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        argv = [arg.decode("utf-8", errors="ignore") for arg in raw.split(b"\0") if arg]
+        if not argv:
+            continue
+        joined = " ".join(argv)
+        if "hermes" not in joined.lower():
+            continue
+        if not any(sub in argv for sub in ("serve", "dashboard")):
+            continue
+        host: Any = "127.0.0.1"
+        port: Any = None
+        i = 0
+        while i < len(argv):
+            tok = argv[i]
+            if tok == "--port" and i + 1 < len(argv):
+                port = argv[i + 1]
+                i += 2
+                continue
+            if tok.startswith("--port="):
+                port = tok.split("=", 1)[1]
+            elif tok == "--host" and i + 1 < len(argv):
+                host = argv[i + 1]
+                i += 2
+                continue
+            elif tok.startswith("--host="):
+                host = tok.split("=", 1)[1]
+            i += 1
+        cand = _normalize_loopback_candidate(host, port)
+        if cand and cand not in found:
+            found.append(cand)
+    return found
+
+
+def collect_gateway_candidates(
+    *,
+    hermes_home: Optional[str | Path] = None,
+    saved_cfg: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    proc_root: Optional[Path] = None,
+) -> List[str]:
+    env_map = os.environ if env is None else env
+    home = resolve_hermes_home_dir(hermes_home, env=env_map)
+    candidates: List[str] = []
+
+    def add(cand: Optional[str]) -> None:
+        if cand and cand not in candidates:
+            candidates.append(cand)
+
+    # 1. Official Hermes spawn-ledger.json records (`serve` / `dashboard`)
+    ledger_path = home / "spawn-ledger.json"
+    if ledger_path.is_file():
+        try:
+            rows = json.loads(ledger_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(rows, list):
+                home_resolved = str(home.resolve())
+                relevant = [
+                    r for r in rows
+                    if isinstance(r, dict) and r.get("purpose") in ("serve", "dashboard")
+                ]
+                relevant.sort(
+                    key=lambda r: (
+                        str(Path(str(r.get("hermes_home") or "")).expanduser()) == str(home)
+                        or str(Path(str(r.get("hermes_home") or "")).expanduser().resolve()) == home_resolved,
+                        float(r.get("registered_at") or 0.0),
+                    ),
+                    reverse=True,
+                )
+                for row in relevant:
+                    add(_normalize_loopback_candidate(row.get("host") or "127.0.0.1", row.get("port")))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    # 2. gateway_state.json listener_base (probe/install_id verifies it is not an unrelated service)
+    state_json_path = home / "gateway_state.json"
+    if state_json_path.is_file():
+        try:
+            st = json.loads(state_json_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(st, dict):
+                add(_parse_url_loopback_candidate(st.get("listener_base")))
+                platforms = st.get("platforms")
+                if isinstance(platforms, dict):
+                    for plat_info in platforms.values():
+                        if isinstance(plat_info, dict):
+                            add(_parse_url_loopback_candidate(plat_info.get("listener_base")))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    # 3. Previously enrolled gateway_addr
+    if saved_cfg and saved_cfg.get("gateway_addr"):
+        try:
+            add(validate_loopback_gateway_addr(str(saved_cfg["gateway_addr"])))
+        except ValueError:
+            pass
+
+    # 4. Explicit dashboard/serve port environment hints
+    for env_key in ("HERMES_DASHBOARD_PORT", "HERMES_SERVE_PORT"):
+        raw_port = str(env_map.get(env_key) or "").strip()
+        if raw_port:
+            add(_normalize_loopback_candidate("127.0.0.1", raw_port))
+
+    # 5. Live process scan on Linux (/proc/<pid>/cmdline)
+    for proc_cand in _scan_proc_gateway_candidates(proc_root=proc_root):
+        add(proc_cand)
+
+    # 6. Legacy default port 9119
+    add(DEFAULT_GATEWAY_ADDR)
+    return candidates
+
+
+def probe_gateway_status(gateway_addr: str, *, timeout: float = 1.0) -> Optional[Dict[str, Any]]:
     validated = validate_loopback_gateway_addr(gateway_addr)
     req = urllib.request.Request(
         f"http://{validated}/api/status",
@@ -92,17 +308,73 @@ def probe_gateway_install_id(gateway_addr: str) -> Optional[str]:
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=1.0) as resp:  # noqa: S310
+        with opener.open(req, timeout=timeout) as resp:  # noqa: S310
+            if getattr(resp, "status", 200) != 200:
+                return None
             payload = json.loads(resp.read().decode("utf-8"))
+            return payload if isinstance(payload, dict) else None
     except Exception:  # noqa: BLE001
         return None
-    raw_id = payload.get("install_id") if isinstance(payload, dict) else None
-    if not isinstance(raw_id, str):
+
+
+def probe_gateway_install_id(gateway_addr: str) -> Optional[str]:
+    payload = probe_gateway_status(gateway_addr)
+    if not payload:
         return None
-    norm = raw_id.strip()
-    if len(norm) < 8 or len(norm) > 128 or norm.lower() in _INVALID_INSTALL_IDS:
-        return None
-    return norm
+    return _normalize_valid_install_id(payload.get("install_id"))
+
+
+def discover_gateway_addr(
+    *,
+    explicit_addr: Optional[str] = None,
+    hermes_home: Optional[str | Path] = None,
+    saved_cfg: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    probe_status_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+    proc_root: Optional[Path] = None,
+) -> str:
+    env_map = os.environ if env is None else env
+    if explicit_addr is not None and str(explicit_addr).strip():
+        return validate_loopback_gateway_addr(str(explicit_addr))
+    env_addr = str(env_map.get("HERMES_GATEWAY_ADDR") or "").strip()
+    if env_addr:
+        return validate_loopback_gateway_addr(env_addr)
+
+    expected_id = read_local_install_id(hermes_home=hermes_home, saved_cfg=saved_cfg, env=env_map)
+    candidates = collect_gateway_candidates(
+        hermes_home=hermes_home,
+        saved_cfg=saved_cfg,
+        env=env_map,
+        proc_root=proc_root,
+    )
+    probe = probe_status_fn or probe_gateway_status
+
+    for cand in candidates:
+        try:
+            payload = probe(cand)
+        except Exception:  # noqa: BLE001
+            payload = None
+        if not isinstance(payload, dict):
+            continue
+        cand_id = _normalize_valid_install_id(payload.get("install_id"))
+        if expected_id:
+            if cand_id == expected_id:
+                return cand
+            _logger.debug(
+                "Skipping candidate %s: install_id mismatch (expected=%s got=%s)",
+                cand,
+                expected_id,
+                cand_id,
+            )
+            continue
+        if cand_id or ("gateway_running" in payload) or ("version" in payload):
+            return cand
+
+    tried = ", ".join(candidates) if candidates else DEFAULT_GATEWAY_ADDR
+    raise GatewayDiscoveryError(
+        f"No verified local Hermes Gateway found (tried: {tried}). "
+        "Ensure Hermes backend (`hermes serve` / `hermes dashboard`) is running or set HERMES_GATEWAY_ADDR=127.0.0.1:<port>."
+    )
 
 
 def derive_stable_instance_id(install_id: str, gw_pub_key_hex: str) -> str:
