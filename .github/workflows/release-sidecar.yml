@@ -48,6 +48,16 @@ jobs:
       - name: Install musl toolchain
         if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Validate pinned TUF root key for tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          HERMES_RELAY_PINNED_ROOT_VK_HEX: ${{ vars.HERMES_RELAY_PINNED_ROOT_VK_HEX }}
+        run: |
+          if ! [[ "${HERMES_RELAY_PINNED_ROOT_VK_HEX:-}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "ERROR: vars.HERMES_RELAY_PINNED_ROOT_VK_HEX must be a 64-hex Ed25519 verifying key for release builds" >&2
+            exit 1
+          fi
       - name: Build sidecar release binary
         working-directory: sidecar
         env:

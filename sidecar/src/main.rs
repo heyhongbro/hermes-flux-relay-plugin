@@ -9,6 +9,27 @@ use hermes_flux_relay_sidecar::tunnel::{
 use hermes_relay_protocol::wire::SignedEnvelope;
 use prost::Message;
 
+fn resolve_root_vk_hex(
+    pinned: Option<&str>,
+    env_vk: Option<&str>,
+) -> Result<String, &'static str> {
+    let pinned_non_empty = pinned.map(str::trim).filter(|s| !s.is_empty());
+    let env_non_empty = env_vk.map(str::trim).filter(|s| !s.is_empty());
+    match pinned_non_empty {
+        Some(p) => {
+            if let Some(ev) = env_non_empty {
+                if !ev.eq_ignore_ascii_case(p) {
+                    return Err("HERMES_RELAY_ROOT_VK_HEX does not match pinned TUF root key");
+                }
+            }
+            Ok(p.to_string())
+        }
+        None => env_non_empty
+            .map(ToString::to_string)
+            .ok_or("HERMES_RELAY_ROOT_VK_HEX is required when no TUF root key is pinned"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -20,17 +41,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .parse()?;
     let state_dir = std::env::var("HERMES_RELAY_STATE_DIR")
         .unwrap_or_else(|_| ".hermes-relay-state".to_string());
-    let root_vk_hex = match option_env!("HERMES_RELAY_PINNED_ROOT_VK_HEX") {
-        Some(pinned) => {
-            if let Ok(env_vk) = std::env::var("HERMES_RELAY_ROOT_VK_HEX") {
-                if !env_vk.trim().eq_ignore_ascii_case(pinned.trim()) {
-                    return Err("HERMES_RELAY_ROOT_VK_HEX does not match pinned TUF root key".into());
-                }
-            }
-            pinned.trim().to_string()
-        }
-        None => std::env::var("HERMES_RELAY_ROOT_VK_HEX")?,
-    };
+    let root_vk_hex = resolve_root_vk_hex(
+        option_env!("HERMES_RELAY_PINNED_ROOT_VK_HEX"),
+        std::env::var("HERMES_RELAY_ROOT_VK_HEX").ok().as_deref(),
+    )?;
     let root_vk_arr: [u8; 32] = hex::decode(root_vk_hex)?
         .try_into()
         .map_err(|_| "expected 32-byte root pubkey")?;
@@ -106,4 +120,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     tokio::signal::ctrl_c().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_root_vk_hex;
+
+    const SAMPLE_VK: &str = "544f352904f8fec9b4f1a633402fbb6240c232050559edea4a6be4cb0757416e";
+
+    #[test]
+    fn empty_or_whitespace_compile_time_pin_falls_back_to_runtime_env() {
+        assert_eq!(
+            resolve_root_vk_hex(Some(""), Some(SAMPLE_VK)).unwrap(),
+            SAMPLE_VK
+        );
+        assert_eq!(
+            resolve_root_vk_hex(Some("   \n"), Some(SAMPLE_VK)).unwrap(),
+            SAMPLE_VK
+        );
+    }
+
+    #[test]
+    fn non_empty_pin_accepts_case_insensitive_match_or_absent_env() {
+        assert_eq!(
+            resolve_root_vk_hex(Some(SAMPLE_VK), Some(&SAMPLE_VK.to_uppercase())).unwrap(),
+            SAMPLE_VK
+        );
+        assert_eq!(
+            resolve_root_vk_hex(Some(SAMPLE_VK), None).unwrap(),
+            SAMPLE_VK
+        );
+    }
+
+    #[test]
+    fn non_empty_pin_rejects_mismatched_runtime_env() {
+        let err = resolve_root_vk_hex(Some(SAMPLE_VK), Some("deadbeef")).unwrap_err();
+        assert_eq!(err, "HERMES_RELAY_ROOT_VK_HEX does not match pinned TUF root key");
+    }
+
+    #[test]
+    fn missing_both_pin_and_runtime_env_fails() {
+        assert!(resolve_root_vk_hex(None, None).is_err());
+        assert!(resolve_root_vk_hex(Some(""), Some("  ")).is_err());
+    }
 }
