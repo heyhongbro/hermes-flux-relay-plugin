@@ -109,7 +109,7 @@ def verify_binary_checksum(binary_path: Path, sums_text: str, asset_name: str) -
 def _default_fetch(url: str) -> bytes:
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "hermes-flux-relay-cli/0.1.0"},
+        headers={"User-Agent": "hermes-flux-relay-cli/0.1.2"},
     )
     with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
         return resp.read()

@@ -1,5 +1,5 @@
 name: hermes-flux-relay
-version: 0.1.0
+version: 0.1.2
 description: Zero-trust E2EE relay tunnel, multi-POP routing, and account pairing plugin for Hermes Gateway
 author: Hermes Flux
 provides_tools: false
