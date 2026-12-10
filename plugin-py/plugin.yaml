@@ -1,7 +1,7 @@
 name: hermes-flux-relay
 label: Hermes Flux Relay
 kind: platform
-version: "0.1.4"
+version: "0.1.5"
 manifest_version: 2
 requires_hermes: ">=0.23.4"
 provides_tools: []

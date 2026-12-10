@@ -659,7 +659,7 @@ class PluginPyTests(unittest.TestCase):
         pkg_yaml = (py_root / "hermes_flux_relay" / "plugin.yaml").read_text(encoding="utf-8")
         self.assertEqual(root_yaml, py_yaml)
         self.assertEqual(root_yaml, pkg_yaml)
-        self.assertIn('version: "0.1.4"', root_yaml)
+        self.assertIn('version: "0.1.5"', root_yaml)
         self.assertNotIn("entry_point:", root_yaml)
 
     def test_install_and_uninstall_plugin_dir_and_up_auto_install(self) -> None:
@@ -716,7 +716,7 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(rc_s, 0)
             st = json.loads(out_status.getvalue())
             self.assertTrue(st["pluginInstalled"])
-            self.assertEqual(st["version"], "0.1.4")
+            self.assertEqual(st["version"], "0.1.5")
 
             out_uninst = io.StringIO()
             with mock.patch("hermes_flux_relay.plugin_install.find_hermes_cli", return_value=str(fake_cli)):

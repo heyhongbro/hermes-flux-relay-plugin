@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hermes-flux-relay"
-version = "0.1.4"
+version = "0.1.5"
 description = "Open-source zero-trust E2EE relay plugin and standalone CLI for Hermes Gateway"
 readme = "README.md"
 license = { text = "Apache-2.0" }

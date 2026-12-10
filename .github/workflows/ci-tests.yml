@@ -1,0 +1,39 @@
+name: CI Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  python-plugin-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install runtime dependency
+        run: pip install --upgrade pip cryptography
+      - name: Run L2 + L3 Python plugin tests
+        working-directory: plugin-py
+        run: python -m unittest discover -s tests -v
+
+  rust-protocol-and-sidecar-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            protocol/rust
+            sidecar
+      - name: Run protocol tests
+        working-directory: protocol/rust
+        run: cargo test
+      - name: Run L2 security & sidecar tests
+        working-directory: sidecar
+        run: cargo test
