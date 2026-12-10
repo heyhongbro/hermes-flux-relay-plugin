@@ -140,11 +140,19 @@ class PluginPyTests(unittest.TestCase):
             )
 
     def test_plugin_lifecycle_hooks(self) -> None:
+        platforms = {}
         hooks = {}
+        unload_cbs = []
 
         class FakeRegistry:
+            def register_platform(self, name: str, **kwargs):
+                platforms[name] = kwargs
+
             def register_hook(self, name: str, fn):
                 hooks[name] = fn
+
+            def on_unload(self, cb):
+                unload_cbs.append(cb)
 
         class FakeProc:
             def __init__(self, argv, env=None):
@@ -163,8 +171,9 @@ class PluginPyTests(unittest.TestCase):
 
         mgr = SidecarLifecycleManager(popen_fn=FakeProc)
         self.assertIsNotNone(register(FakeRegistry()))
-        self.assertIn("gateway:startup", hooks)
-        self.assertIn("gateway:shutdown", hooks)
+        self.assertIn("flux_relay", platforms)
+        self.assertEqual(hooks, {})
+        self.assertEqual(len(unload_cbs), 1)
 
         with tempfile.TemporaryDirectory() as tmp:
             fake_bin = Path(tmp) / "sidecar.exe"
@@ -173,6 +182,55 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(proc.argv, [str(fake_bin)])
             mgr.on_gateway_shutdown()
             self.assertTrue(proc.terminated)
+
+    def test_state_dir_hermes_home_and_stable_install_id_identity(self) -> None:
+        from hermes_flux_relay.state import (
+            PLUGIN_VERSION,
+            default_state_dir,
+            derive_stable_instance_id,
+            probe_gateway_install_id,
+        )
+        from hermes_flux_relay.bootstrap import resolve_sidecar_binary, sidecar_asset_name
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home_dir = Path(tmp) / "home"
+            hermes_dir = Path(tmp) / "hermes-home"
+            home_dir.mkdir()
+            hermes_dir.mkdir()
+
+            with mock.patch("pathlib.Path.home", return_value=home_dir):
+                with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_dir)}, clear=False):
+                    os.environ.pop("HERMES_RELAY_STATE_DIR", None)
+                    self.assertEqual(default_state_dir(), hermes_dir / "relay")
+
+                    # Legacy ~/.hermes-flux-relay/config.json is preserved if present
+                    legacy_cfg = home_dir / ".hermes-flux-relay" / "config.json"
+                    legacy_cfg.parent.mkdir(parents=True)
+                    legacy_cfg.write_text('{"instance_id": "inst_old"}\n', encoding="utf-8")
+                    self.assertEqual(default_state_dir(), legacy_cfg.parent)
+                    legacy_cfg.unlink()
+
+                    # Versioned sidecar binary cache resolves under HERMES_HOME/relay/bin/v<PLUGIN_VERSION>
+                    ver_dir = hermes_dir / "relay" / "bin" / f"v{PLUGIN_VERSION}"
+                    ver_dir.mkdir(parents=True)
+                    cached_bin = ver_dir / sidecar_asset_name()
+                    cached_bin.write_bytes(b"v013")
+                    self.assertEqual(resolve_sidecar_binary(), cached_bin)
+
+            # probe_gateway_install_id rejects non-loopback SSRF addresses
+            with self.assertRaises(ValueError):
+                probe_gateway_install_id("10.0.0.5:9119")
+
+            # Deterministic instance_id binds install_id + gw_pub_key_hex cleanly
+            sdir = Path(tmp) / "probe-state"
+            ident = ensure_gateway_identity(
+                sdir,
+                gateway_addr="127.0.0.1:9119",
+                probe_fn=lambda _addr: "a5d2a25e8178454589c37ca450b8b66f",
+            )
+            expected = derive_stable_instance_id("a5d2a25e8178454589c37ca450b8b66f", ident["gw_pub_key_hex"])
+            self.assertEqual(ident["instance_id"], expected)
+            self.assertEqual(ident["gateway_install_id"], "a5d2a25e8178454589c37ca450b8b66f")
 
     def test_state_auto_identity_and_interactive_login_callback(self) -> None:
         import threading

@@ -12,12 +12,15 @@ from typing import Callable, Iterable, Optional
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from .state import PLUGIN_VERSION
+
 # Default release Ed25519 verifying key (32-byte raw hex; overrideable via env/arg in tests)
 DEFAULT_RELEASE_ED25519_PUB_HEX = (
     "6b3ace875d45b6c83bb9eaf47fc0b7f2e870be3894c3ef72c15a83ec589c8d66"
 )
 
 DEFAULT_MIRRORS = (
+    f"https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v{PLUGIN_VERSION}",
     "https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download",
 )
 
@@ -109,7 +112,7 @@ def verify_binary_checksum(binary_path: Path, sums_text: str, asset_name: str) -
 def _default_fetch(url: str) -> bytes:
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "hermes-flux-relay-cli/0.1.2"},
+        headers={"User-Agent": f"hermes-flux-relay-cli/{PLUGIN_VERSION}"},
     )
     with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
         return resp.read()
@@ -163,7 +166,13 @@ def resolve_sidecar_binary(
             raise FileNotFoundError(f"HERMES_RELAY_SIDECAR_BIN not found: {p}")
         return p
 
-    target_dir = cache_dir or (Path.home() / ".hermes" / "relay" / "bin")
+    if cache_dir is not None:
+        base_dir = Path(cache_dir)
+    else:
+        hermes_home = os.environ.get("HERMES_HOME", "").strip()
+        root = Path(hermes_home) if hermes_home else (Path.home() / ".hermes")
+        base_dir = root / "relay" / "bin"
+    target_dir = base_dir / f"v{PLUGIN_VERSION}"
     cached = target_dir / sidecar_asset_name()
     if cached.exists():
         return cached

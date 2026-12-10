@@ -403,6 +403,71 @@ async fn test_scheduler_assign_bearer_and_manifest_refresh() {
     srv_handle.await.unwrap();
 }
 
+#[tokio::test]
+async fn l2_probe_pop_rtts_and_assign_sends_rtt_vector() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let live_pop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_port = live_pop.local_addr().unwrap().port();
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+
+    let accept_task = tokio::spawn(async move {
+        let _ = live_pop.accept().await;
+    });
+
+    let rtts = hermes_flux_relay_sidecar::tunnel::probe_pop_rtts(
+        &[
+            ("pop-live".to_string(), "127.0.0.1".to_string(), live_port),
+            ("pop-dead".to_string(), "127.0.0.1".to_string(), dead_port),
+            ("pop-excl".to_string(), "127.0.0.1".to_string(), live_port),
+        ],
+        &["pop-excl".to_string()],
+        1200,
+    )
+    .await;
+    let _ = accept_task.await;
+
+    assert!(rtts.contains_key("pop-live"), "expected live POP RTT");
+    assert!(!rtts.contains_key("pop-dead"), "closed port must be omitted");
+    assert!(!rtts.contains_key("pop-excl"), "excluded POP must be omitted");
+
+    let cp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = cp.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.contains("\"rtt_ms_by_pop\""), "missing rtt_ms_by_pop: {req}");
+        assert!(req.contains("\"pop-live\""), "missing pop-live RTT entry: {req}");
+        let body = serde_json::json!({
+            "primaryPop": {"popId": "pop-live"},
+            "popTicketB64": "cG9wLXRpY2tldC0x"
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let (pop_id, _, _) = hermes_flux_relay_sidecar::tunnel::request_pop_assignment_with_rtt(
+        &format!("http://{cp_addr}"),
+        "inst-rtt",
+        Some("tok"),
+        None,
+        &[],
+        Some(&rtts),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pop_id, "pop-live");
+    srv.await.unwrap();
+}
+
 #[test]
 fn l2_tuf_resolves_ip_non_443_as_ws_while_keeping_443_wss() {
     let root_sk = SigningKey::from_bytes(&[0x31u8; 32]);

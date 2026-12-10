@@ -64,6 +64,21 @@ impl TufVerifier {
         self.known_pops.contains(pop_id)
     }
 
+    pub fn pop_endpoints(&self) -> Vec<(String, String, u16)> {
+        let mut eps: Vec<(String, String, u16)> = self
+            .pop_endpoints
+            .iter()
+            .filter_map(|(pop_id, (host, port))| {
+                u16::try_from(*port)
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .map(|p| (pop_id.clone(), host.clone(), p))
+            })
+            .collect();
+        eps.sort_by(|a, b| a.0.cmp(&b.0));
+        eps
+    }
+
     pub fn resolve_pop_ws_url(&self, pop_id: &str) -> Option<String> {
         let (host, port) = self.pop_endpoints.get(pop_id)?;
         let allow_insecure = std::env::var("HERMES_RELAY_INSECURE_WS_TEST").as_deref() == Ok("1");

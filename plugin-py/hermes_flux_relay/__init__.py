@@ -9,14 +9,27 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from .bootstrap import resolve_sidecar_binary
+from .platform_adapter import (
+    PLATFORM_LABEL,
+    PLATFORM_NAME,
+    build_relay_adapter,
+    check_requirements,
+    env_enablement,
+    is_connected_check,
+    validate_config,
+)
 from .state import (
     DEFAULT_GATEWAY_ADDR,
+    PLUGIN_VERSION,
     build_sidecar_env,
     config_path,
     default_state_dir,
     load_config,
     validate_loopback_gateway_addr,
 )
+
+__version__ = PLUGIN_VERSION
+__all__ = ["SidecarLifecycleManager", "register", "__version__"]
 
 
 class SidecarLifecycleManager:
@@ -204,12 +217,23 @@ class SidecarLifecycleManager:
 
 
 def register(registry: Any) -> SidecarLifecycleManager:
-    """Registers gateway:startup and gateway:shutdown hooks on Hermes PluginManager."""
+    """Registers official Hermes Gateway platform adapter and unload cleanup."""
     mgr = SidecarLifecycleManager(watch_interval_sec=2.0)
-    if hasattr(registry, "register_hook"):
-        registry.register_hook("gateway:startup", mgr.on_gateway_startup)
-        registry.register_hook("gateway:shutdown", mgr.on_gateway_shutdown)
-    elif hasattr(registry, "on"):
-        registry.on("gateway:startup", mgr.on_gateway_startup)
-        registry.on("gateway:shutdown", mgr.on_gateway_shutdown)
+    if hasattr(registry, "register_platform"):
+        registry.register_platform(
+            name=PLATFORM_NAME,
+            label=PLATFORM_LABEL,
+            adapter_factory=lambda cfg: build_relay_adapter(cfg, mgr),
+            check_fn=check_requirements,
+            validate_config=validate_config,
+            is_connected=lambda cfg: is_connected_check(cfg, mgr),
+            env_enablement_fn=env_enablement,
+            platform_hint=(
+                "Hermes Flux Relay is a transparent E2EE tunnel transport carrying JSON-RPC/WS "
+                "traffic to remote Hermes Flux clients."
+            ),
+            emoji="🔐",
+        )
+    if hasattr(registry, "on_unload"):
+        registry.on_unload(mgr.on_gateway_shutdown)
     return mgr

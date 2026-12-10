@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
 import secrets
 import socket
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+PLUGIN_VERSION = "0.1.3"
 DEFAULT_CONTROL_PLANE_URL = "https://cloud.hermesflux.com"
 DEFAULT_GATEWAY_ADDR = "127.0.0.1:9119"
+_INVALID_INSTALL_IDS = frozenset({"unknown", "default", "none", "null"})
 
 
 def default_gateway_addr() -> str:
@@ -60,7 +64,50 @@ def default_state_dir() -> Path:
     override = os.environ.get("HERMES_RELAY_STATE_DIR", "").strip()
     if override:
         return Path(override)
-    return Path.home() / ".hermes-flux-relay"
+    legacy_dir = Path.home() / ".hermes-flux-relay"
+    hermes_home_env = os.environ.get("HERMES_HOME", "").strip()
+    hermes_dir = Path(hermes_home_env) if hermes_home_env else (Path.home() / ".hermes")
+    hermes_relay_dir = hermes_dir / "relay"
+
+    # Prevent split-brain between systemd ($HERMES_HOME/relay) and interactive SSH CLI
+    if hermes_home_env:
+        if config_path(hermes_relay_dir).exists() or not config_path(legacy_dir).exists():
+            return hermes_relay_dir
+        return legacy_dir
+    if config_path(hermes_relay_dir).exists():
+        return hermes_relay_dir
+    if config_path(legacy_dir).exists():
+        return legacy_dir
+    if hermes_dir.is_dir():
+        return hermes_relay_dir
+    return legacy_dir
+
+
+def probe_gateway_install_id(gateway_addr: str) -> Optional[str]:
+    validated = validate_loopback_gateway_addr(gateway_addr)
+    req = urllib.request.Request(
+        f"http://{validated}/api/status",
+        headers={"Accept": "application/json", "User-Agent": f"hermes-flux-relay-cli/{PLUGIN_VERSION}"},
+        method="GET",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=1.0) as resp:  # noqa: S310
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    raw_id = payload.get("install_id") if isinstance(payload, dict) else None
+    if not isinstance(raw_id, str):
+        return None
+    norm = raw_id.strip()
+    if len(norm) < 8 or len(norm) > 128 or norm.lower() in _INVALID_INSTALL_IDS:
+        return None
+    return norm
+
+
+def derive_stable_instance_id(install_id: str, gw_pub_key_hex: str) -> str:
+    digest = hashlib.sha256(f"hermes-flux-relay:v1:{install_id}:{gw_pub_key_hex.lower()}".encode("utf-8")).hexdigest()
+    return f"inst_{digest[:12]}"
 
 
 def config_path(state_dir: Path) -> Path:
@@ -110,17 +157,11 @@ def ensure_gateway_identity(
     *,
     instance_id: Optional[str] = None,
     hostname: Optional[str] = None,
+    gateway_addr: Optional[str] = None,
+    probe_fn: Optional[Callable[[str], Optional[str]]] = None,
 ) -> Dict[str, Any]:
     cfg = load_config(state_dir)
     changed = False
-
-    if instance_id:
-        if cfg.get("instance_id") != instance_id:
-            cfg["instance_id"] = instance_id
-            changed = True
-    elif not cfg.get("instance_id"):
-        cfg["instance_id"] = f"inst_{secrets.token_hex(6)}"
-        changed = True
 
     if not cfg.get("ed25519_seed_hex"):
         cfg["ed25519_seed_hex"] = secrets.token_bytes(32).hex()
@@ -130,20 +171,33 @@ def ensure_gateway_identity(
         cfg["x25519_seed_hex"] = secrets.token_bytes(32).hex()
         changed = True
 
-    if hostname:
-        if cfg.get("hostname") != hostname:
-            cfg["hostname"] = hostname
-            changed = True
-    elif not cfg.get("hostname"):
-        cfg["hostname"] = socket.gethostname() or "hermes-gateway"
-        changed = True
-
     pubs = derive_public_keys(cfg["ed25519_seed_hex"], cfg["x25519_seed_hex"])
     if cfg.get("gw_identity_pub_key_hex") != pubs["gw_identity_pub_key_hex"]:
         cfg["gw_identity_pub_key_hex"] = pubs["gw_identity_pub_key_hex"]
         changed = True
     if cfg.get("gw_pub_key_hex") != pubs["gw_pub_key_hex"]:
         cfg["gw_pub_key_hex"] = pubs["gw_pub_key_hex"]
+        changed = True
+
+    if instance_id:
+        if cfg.get("instance_id") != instance_id:
+            cfg["instance_id"] = instance_id
+            changed = True
+    elif not cfg.get("instance_id"):
+        install_id = (probe_fn or probe_gateway_install_id)(gateway_addr) if gateway_addr else None
+        if install_id:
+            cfg["gateway_install_id"] = install_id
+            cfg["instance_id"] = derive_stable_instance_id(install_id, pubs["gw_pub_key_hex"])
+        else:
+            cfg["instance_id"] = f"inst_{secrets.token_hex(6)}"
+        changed = True
+
+    if hostname:
+        if cfg.get("hostname") != hostname:
+            cfg["hostname"] = hostname
+            changed = True
+    elif not cfg.get("hostname"):
+        cfg["hostname"] = socket.gethostname() or "hermes-gateway"
         changed = True
 
     if changed:

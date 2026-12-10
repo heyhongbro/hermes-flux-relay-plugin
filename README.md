@@ -25,9 +25,9 @@ hermes plugins install heyhongbro/hermes-flux-relay-plugin
 ### 方式二：独立安装 CLI（`uv` / `pipx`，不污染系统 Python）
 
 ```bash
-pipx install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download/hermes_flux_relay-0.1.2-py3-none-any.whl
+pipx install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download/hermes_flux_relay-0.1.3-py3-none-any.whl
 # 或使用 uv
-uv tool install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download/hermes_flux_relay-0.1.2-py3-none-any.whl
+uv tool install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download/hermes_flux_relay-0.1.3-py3-none-any.whl
 ```
 
 首次运行时插件会自动识别当前系统与架构（Windows / macOS Intel & Apple Silicon / Linux x86_64 & ARM64 静态 musl），自动下载对应 Rust Sidecar 并使用内置 Ed25519 公钥校验 `SHA256SUMS.sig`。

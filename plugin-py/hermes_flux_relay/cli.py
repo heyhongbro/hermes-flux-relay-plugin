@@ -22,6 +22,7 @@ from .bootstrap import detect_platform_triple, resolve_sidecar_binary, sidecar_a
 from .pkce import compute_canonical_pkce_challenge, sign_gateway_pop
 from .state import (
     DEFAULT_CONTROL_PLANE_URL,
+    PLUGIN_VERSION,
     build_sidecar_env,
     default_gateway_addr,
     default_state_dir,
@@ -69,7 +70,7 @@ def _http_json(
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req_headers = {
         "Accept": "application/json",
-        "User-Agent": "hermes-flux-relay-cli/0.1.2",
+        "User-Agent": f"hermes-flux-relay-cli/{PLUGIN_VERSION}",
     }
     if data is not None:
         req_headers["Content-Type"] = "application/json"
@@ -242,10 +243,12 @@ def run_cli(
         return 0
 
     if args.command == "login":
+        gateway_addr = validate_loopback_gateway_addr(args.gateway_addr)
         ident = ensure_gateway_identity(
             state_dir,
             instance_id=args.instance_id,
             hostname=args.hostname,
+            gateway_addr=gateway_addr,
         )
         instance_id = args.instance_id or ident["instance_id"]
         gw_pub_hex = args.gw_pub_key_hex or ident["gw_pub_key_hex"]
@@ -340,7 +343,6 @@ def run_cli(
                     "pop_signature_hex": pop_sig.hex(),
                 },
             )
-            gateway_addr = validate_loopback_gateway_addr(args.gateway_addr)
             _verify_and_pin_root_key(ident, tok_resp.get("rootPubKeyHex"))
             ident["control_plane_url"] = base
             ident["gateway_addr"] = gateway_addr
@@ -356,6 +358,7 @@ def run_cli(
                             "instanceId": tok_resp.get("instanceId") or instance_id,
                             "controlPlaneUrl": base,
                             "gatewayAddr": gateway_addr,
+                            "stateDir": str(state_dir),
                         }
                     )
                 )
@@ -377,6 +380,7 @@ def run_cli(
             state_dir,
             instance_id=args.instance_id,
             hostname=args.hostname,
+            gateway_addr=gateway_addr,
         )
         instance_id = args.instance_id or ident["instance_id"]
         gw_pub_hex = args.gw_pub_key_hex or ident["gw_pub_key_hex"]
@@ -406,6 +410,7 @@ def run_cli(
             "ok": resp.get("ok"),
             "instanceId": resp.get("instanceId") or instance_id,
             "gatewayAddr": gateway_addr,
+            "stateDir": str(state_dir),
             "readyForServe": bool(resp.get("ok") or (resp.get("popManifestB64") and resp.get("rootPubKeyHex"))),
         }
         if args.start:
