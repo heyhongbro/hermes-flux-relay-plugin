@@ -117,6 +117,7 @@ class PluginPyTests(unittest.TestCase):
                     "22" * 32,
                     "--auth-key-file",
                     str(key_file),
+                    "--no-install-plugin",
                 ],
                 stdout=out_buf,
                 http_json=fake_http,
@@ -429,22 +430,23 @@ class PluginPyTests(unittest.TestCase):
 
             # Without --start: non-blocking, no Popen, outputs gatewayAddr + readyForServe
             out_no_start = io.StringIO()
-            with mock.patch("subprocess.Popen") as popen_mock:
-                rc = run_cli(
-                    [
-                        "--control-plane",
-                        "https://cloud.hermesflux.com",
-                        "--state-dir",
-                        str(sdir),
-                        "up",
-                        "--auth-key-stdin",
-                    ],
-                    stdin=io.StringIO("hf_pre_secret_nonstart\n"),
-                    stdout=out_no_start,
-                    http_json=fake_exchange,
-                )
-                self.assertEqual(rc, 0)
-                popen_mock.assert_not_called()
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(Path(tmp) / "no-hermes")}, clear=False):
+                with mock.patch("subprocess.Popen") as popen_mock:
+                    rc = run_cli(
+                        [
+                            "--control-plane",
+                            "https://cloud.hermesflux.com",
+                            "--state-dir",
+                            str(sdir),
+                            "up",
+                            "--auth-key-stdin",
+                        ],
+                        stdin=io.StringIO("hf_pre_secret_nonstart\n"),
+                        stdout=out_no_start,
+                        http_json=fake_exchange,
+                    )
+                    self.assertEqual(rc, 0)
+                    popen_mock.assert_not_called()
 
             parsed_no_start = json.loads(out_no_start.getvalue())
             self.assertTrue(parsed_no_start["ok"])
@@ -464,25 +466,26 @@ class PluginPyTests(unittest.TestCase):
                     spawned.append(self)
 
             out_start = io.StringIO()
-            with mock.patch("subprocess.Popen", side_effect=MockProc) as popen_mock:
-                rc_start = run_cli(
-                    [
-                        "--control-plane",
-                        "https://cloud.hermesflux.com",
-                        "--state-dir",
-                        str(sdir),
-                        "up",
-                        "--auth-key-stdin",
-                        "--start",
-                        "--sidecar-bin",
-                        str(fake_bin),
-                    ],
-                    stdin=io.StringIO("hf_pre_secret_start\n"),
-                    stdout=out_start,
-                    http_json=fake_exchange,
-                )
-                self.assertEqual(rc_start, 0)
-                self.assertEqual(popen_mock.call_count, 1)
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(Path(tmp) / "no-hermes")}, clear=False):
+                with mock.patch("subprocess.Popen", side_effect=MockProc) as popen_mock:
+                    rc_start = run_cli(
+                        [
+                            "--control-plane",
+                            "https://cloud.hermesflux.com",
+                            "--state-dir",
+                            str(sdir),
+                            "up",
+                            "--auth-key-stdin",
+                            "--start",
+                            "--sidecar-bin",
+                            str(fake_bin),
+                        ],
+                        stdin=io.StringIO("hf_pre_secret_start\n"),
+                        stdout=out_start,
+                        http_json=fake_exchange,
+                    )
+                    self.assertEqual(rc_start, 0)
+                    self.assertEqual(popen_mock.call_count, 1)
 
             self.assertEqual(len(spawned), 1)
             self.assertEqual(spawned[0].argv, [str(fake_bin)])
@@ -623,6 +626,139 @@ class PluginPyTests(unittest.TestCase):
             err_out = stderr.getvalue()
             self.assertTrue(err_out.startswith("Error: Relay gateway not enrolled yet"))
             self.assertNotIn("Traceback", err_out)
+
+    def test_pyproject_entrypoint_and_plugin_yaml_parity(self) -> None:
+        import tomllib
+
+        repo_root = Path(__file__).resolve().parents[2]
+        py_root = repo_root / "plugin-py"
+        data = tomllib.loads((py_root / "pyproject.toml").read_text(encoding="utf-8"))
+        eps = data["project"]["entry-points"]["hermes_agent.plugins"]
+        self.assertEqual(eps["hermes-flux-relay"], "hermes_flux_relay:register")
+        self.assertIn("plugin.yaml", data["tool"]["setuptools"]["package-data"]["hermes_flux_relay"])
+
+        root_yaml = (repo_root / "plugin.yaml").read_text(encoding="utf-8")
+        py_yaml = (py_root / "plugin.yaml").read_text(encoding="utf-8")
+        pkg_yaml = (py_root / "hermes_flux_relay" / "plugin.yaml").read_text(encoding="utf-8")
+        self.assertEqual(root_yaml, py_yaml)
+        self.assertEqual(root_yaml, pkg_yaml)
+        self.assertIn('version: "0.1.4"', root_yaml)
+        self.assertNotIn("entry_point:", root_yaml)
+
+    def test_install_and_uninstall_plugin_dir_and_up_auto_install(self) -> None:
+        import importlib.util
+        import types
+        from hermes_flux_relay.plugin_install import install_plugin_dir, uninstall_plugin_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hermes_home = Path(tmp) / "hermes-home"
+            hermes_home.mkdir()
+            fake_cli = Path(tmp) / "hermes"
+            fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            calls = []
+
+            def fake_run(cmd, env=None, capture_output=True, text=True, timeout=30):
+                calls.append((list(cmd), dict(env or {})))
+                return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+            res = install_plugin_dir(
+                hermes_home=hermes_home,
+                enable=True,
+                hermes_bin=str(fake_cli),
+                run_fn=fake_run,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["pluginEnabled"])
+            target = hermes_home / "plugins" / "hermes-flux-relay"
+            self.assertTrue((target / "plugin.yaml").is_file())
+            self.assertTrue((target / "__init__.py").is_file())
+            self.assertTrue((target / "hermes_flux_relay" / "platform_adapter.py").is_file())
+            self.assertEqual(calls[0][0], [str(fake_cli), "plugins", "enable", "hermes-flux-relay"])
+            self.assertEqual(calls[0][1]["HERMES_HOME"], str(hermes_home))
+
+            # Importing installed directory plugin exposes register()
+            spec = importlib.util.spec_from_file_location(
+                "hermes_flux_relay_dir_plugin_test",
+                str(target / "__init__.py"),
+                submodule_search_locations=[str(target)],
+            )
+            mod = importlib.util.module_from_spec(spec)
+            assert spec is not None and spec.loader is not None
+            sys.modules[spec.name] = mod
+            try:
+                spec.loader.exec_module(mod)
+                self.assertTrue(callable(getattr(mod, "register", None)))
+            finally:
+                sys.modules.pop(spec.name, None)
+
+            # cli status + install-plugin + uninstall-plugin
+            out_status = io.StringIO()
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
+                rc_s = run_cli(["--state-dir", str(Path(tmp) / "s"), "status"], stdout=out_status)
+            self.assertEqual(rc_s, 0)
+            st = json.loads(out_status.getvalue())
+            self.assertTrue(st["pluginInstalled"])
+            self.assertEqual(st["version"], "0.1.4")
+
+            out_uninst = io.StringIO()
+            with mock.patch("hermes_flux_relay.plugin_install.find_hermes_cli", return_value=str(fake_cli)):
+                with mock.patch("hermes_flux_relay.plugin_install.subprocess.run", side_effect=fake_run):
+                    rc_u = run_cli(["uninstall-plugin", "--hermes-home", str(hermes_home)], stdout=out_uninst)
+            self.assertEqual(rc_u, 0)
+            self.assertFalse(target.exists())
+
+            # `up` auto-installs plugin when HERMES_HOME exists, skips with --no-install-plugin
+            def fake_exchange(url: str, method: str = "GET", body=None, headers=None):
+                return {
+                    "ok": True,
+                    "instanceId": body["instance_id"],
+                    "rootPubKeyHex": "aa" * 32,
+                    "popManifestB64": "AQID",
+                    "sessionToken": "sess_auto_plugin",
+                }
+
+            out_skip = io.StringIO()
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
+                rc_skip = run_cli(
+                    [
+                        "--control-plane",
+                        "https://cloud.hermesflux.com",
+                        "--state-dir",
+                        str(Path(tmp) / "s1"),
+                        "up",
+                        "--auth-key-stdin",
+                        "--no-install-plugin",
+                    ],
+                    stdin=io.StringIO("hf_pre_skip\n"),
+                    stdout=out_skip,
+                    http_json=fake_exchange,
+                )
+            self.assertEqual(rc_skip, 0)
+            self.assertFalse(target.exists())
+
+            out_auto = io.StringIO()
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
+                with mock.patch("hermes_flux_relay.plugin_install.find_hermes_cli", return_value=str(fake_cli)):
+                    with mock.patch("hermes_flux_relay.plugin_install.subprocess.run", side_effect=fake_run):
+                        rc_auto = run_cli(
+                            [
+                                "--control-plane",
+                                "https://cloud.hermesflux.com",
+                                "--state-dir",
+                                str(Path(tmp) / "s2"),
+                                "up",
+                                "--auth-key-stdin",
+                            ],
+                            stdin=io.StringIO("hf_pre_auto\n"),
+                            stdout=out_auto,
+                            http_json=fake_exchange,
+                        )
+            self.assertEqual(rc_auto, 0)
+            auto_payload = json.loads(out_auto.getvalue())
+            self.assertTrue(auto_payload["pluginInstalled"])
+            self.assertTrue(auto_payload["pluginEnabled"])
+            self.assertTrue((target / "plugin.yaml").is_file())
 
 
 if __name__ == "__main__":

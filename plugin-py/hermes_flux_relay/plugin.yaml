@@ -1,0 +1,30 @@
+name: hermes-flux-relay
+label: Hermes Flux Relay
+kind: platform
+version: "0.1.4"
+manifest_version: 2
+requires_hermes: ">=0.23.4"
+provides_tools: []
+provides_hooks: []
+python_dependencies:
+  - "cryptography>=42.0.0"
+description: "Open-source zero-trust E2EE relay plugin and Rust sidecar manager for Hermes Gateway."
+author: heyhongbro
+homepage: https://github.com/heyhongbro/hermes-flux-relay-plugin
+optional_env:
+  - name: HERMES_RELAY_CONTROL_PLANE
+    description: "Control plane base URL (defaults to https://cloud.hermesflux.com)"
+    prompt: "Relay Control Plane URL"
+    password: false
+  - name: HERMES_RELAY_MIRRORS
+    description: "Comma-separated mirror base URLs for downloading the Rust sidecar binary"
+    prompt: "Sidecar Mirror URLs"
+    password: false
+  - name: HERMES_GATEWAY_ADDR
+    description: "Local Hermes Gateway loopback address (default 127.0.0.1:9119)"
+    prompt: "Local Gateway Address"
+    password: false
+  - name: HERMES_RELAY_STATE_DIR
+    description: "Relay identity state directory override"
+    prompt: "Relay State Directory"
+    password: false

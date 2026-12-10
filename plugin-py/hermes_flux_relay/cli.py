@@ -20,6 +20,12 @@ from typing import Any, Callable, Dict, List, Optional, TextIO
 
 from .bootstrap import detect_platform_triple, resolve_sidecar_binary, sidecar_asset_name
 from .pkce import compute_canonical_pkce_challenge, sign_gateway_pop
+from .plugin_install import (
+    PLUGIN_DIR_NAME,
+    install_plugin_dir,
+    resolve_hermes_home,
+    uninstall_plugin_dir,
+)
 from .state import (
     DEFAULT_CONTROL_PLANE_URL,
     PLUGIN_VERSION,
@@ -187,8 +193,21 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Immediately start the E2EE Sidecar in the background after enrollment",
     )
+    p_up.add_argument(
+        "--no-install-plugin",
+        action="store_true",
+        help="Skip automatic Hermes directory plugin registration under $HERMES_HOME/plugins",
+    )
     p_up.add_argument("--sidecar-bin", default=None)
     p_up.add_argument("--insecure-ws-test", action="store_true")
+
+    p_inst = sub.add_parser("install-plugin", help="Install Hermes Gateway directory plugin shell")
+    p_inst.add_argument("--hermes-home", default=None)
+    p_inst.add_argument("--no-enable", action="store_true")
+
+    p_uninst = sub.add_parser("uninstall-plugin", help="Remove Hermes Gateway directory plugin shell")
+    p_uninst.add_argument("--hermes-home", default=None)
+    p_uninst.add_argument("--no-disable", action="store_true")
 
     p_serve = sub.add_parser("serve", help="Run the E2EE Sidecar daemon using saved enrollment")
     p_serve.add_argument(
@@ -226,12 +245,16 @@ def run_cli(
     if args.command == "status":
         triple = detect_platform_triple()
         cfg = load_config(state_dir)
+        plugin_dir = resolve_hermes_home() / "plugins" / PLUGIN_DIR_NAME
         stdout.write(
             json.dumps(
                 {
+                    "version": PLUGIN_VERSION,
                     "platform": triple,
                     "asset": sidecar_asset_name(triple),
                     "stateDir": str(state_dir),
+                    "pluginDir": str(plugin_dir),
+                    "pluginInstalled": (plugin_dir / "plugin.yaml").is_file(),
                     "configured": bool(cfg.get("pop_manifest_b64") and cfg.get("instance_id")),
                     "instanceId": cfg.get("instance_id"),
                     "controlPlaneUrl": cfg.get("control_plane_url") or base,
@@ -240,6 +263,22 @@ def run_cli(
             )
             + "\n"
         )
+        return 0
+
+    if args.command == "install-plugin":
+        res = install_plugin_dir(
+            hermes_home=args.hermes_home,
+            enable=not args.no_enable,
+        )
+        stdout.write(redact_secrets(json.dumps(res)) + "\n")
+        return 0
+
+    if args.command == "uninstall-plugin":
+        res = uninstall_plugin_dir(
+            hermes_home=args.hermes_home,
+            disable=not args.no_disable,
+        )
+        stdout.write(redact_secrets(json.dumps(res)) + "\n")
         return 0
 
     if args.command == "login":
@@ -413,6 +452,17 @@ def run_cli(
             "stateDir": str(state_dir),
             "readyForServe": bool(resp.get("ok") or (resp.get("popManifestB64") and resp.get("rootPubKeyHex"))),
         }
+        if not args.no_install_plugin:
+            hermes_home = resolve_hermes_home()
+            if hermes_home.is_dir():
+                try:
+                    plugin_res = install_plugin_dir(hermes_home=hermes_home, enable=True)
+                    out_payload["pluginInstalled"] = True
+                    out_payload["pluginDir"] = plugin_res["pluginDir"]
+                    out_payload["pluginEnabled"] = bool(plugin_res.get("pluginEnabled"))
+                except Exception as exc:  # noqa: BLE001
+                    out_payload["pluginInstalled"] = False
+                    out_payload["pluginError"] = redact_secrets(str(exc))
         if args.start:
             cfg = load_config(state_dir)
             env = os.environ.copy()

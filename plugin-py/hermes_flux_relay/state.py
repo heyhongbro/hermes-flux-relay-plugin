@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-PLUGIN_VERSION = "0.1.3"
+PLUGIN_VERSION = "0.1.4"
 DEFAULT_CONTROL_PLANE_URL = "https://cloud.hermesflux.com"
 DEFAULT_GATEWAY_ADDR = "127.0.0.1:9119"
 _INVALID_INSTALL_IDS = frozenset({"unknown", "default", "none", "null"})
