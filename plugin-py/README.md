@@ -4,14 +4,14 @@
 
 ## 核心职责
 
-- `plugin.yaml`：Hermes `PluginManager` 清单文件；
-- `__init__.py`：注册 `gateway:startup` / `gateway:shutdown` 钩子自动拉起与优雅回收 `sidecar` 子进程；
-- `cli.py`：提供用户级命令（独立 CLI 入口为 `hermes-flux-relay`）：
-  - `hermes-flux-relay login`（输出控制面 `/pair` 链接，自动完成本地回环回调、PKCE 锁公钥绑定与 Ed25519 PoP 换票落盘）
-  - `hermes-flux-relay up`（支持 `--auth-key-stdin` / `--auth-key-file`，无交互启动/入网）
-  - `hermes-flux-relay serve`（读取 `~/.hermes-flux-relay/config.json` 拉起 Rust `sidecar`）
-  - `hermes-flux-relay status`（展示平台、Sidecar 产物名与本地配置状态）
-  - `hermes-flux-relay devices` / `hermes-flux-relay revoke --device-id <id>`（列出并吊销授权客户端设备）
+- `plugin.yaml`：Hermes `PluginManager` 清单文件（`kind: platform`）；
+- `__init__.py`：通过 `ctx.register_platform`、`ctx.register_cli_command("relay", ...)` 与 `ctx.on_unload` 注册平台适配器、`hermes relay` 子命令与卸载清理；
+- `cli.py`：提供用户级命令（`hermes relay ...` 与独立 CLI `hermes-flux-relay ...` 共用）：
+  - `hermes relay login` / `hermes-flux-relay login`（输出控制面 `/pair` 链接，自动完成本地回环回调、PKCE 锁公钥绑定与 Ed25519 PoP 换票落盘）
+  - `hermes relay up` / `hermes-flux-relay up`（支持 `--auth-key-stdin` / `--auth-key-file`，无交互启动/入网）
+  - `hermes relay serve` / `hermes-flux-relay serve`（读取 `$HERMES_HOME/relay/config.json` 或旧版 `~/.hermes-flux-relay/config.json` 拉起 Rust `sidecar`）
+  - `hermes relay status` / `hermes-flux-relay status`（展示平台、Sidecar 产物名与本地配置状态）
+  - `hermes relay devices` / `hermes relay revoke --device-id <id>`（列出并吊销授权客户端设备）
 - 二进制自举校验器：首次安装按平台下载预编译静态 `sidecar`（支持镜像回退及 PyPI Platform Wheels），**通过内置 Ed25519 发布公钥强制验证 `SHA256SUMS.sig`**（可选附加 Cosign 审计证明），校验不通过立即阻断。
 
 ## 安装与使用
@@ -41,4 +41,4 @@ hermes-flux-relay serve --gateway-addr 127.0.0.1:9119 --sidecar-bin /path/to/her
 ```
 
 ### 3. 接入 Hermes Gateway 插件目录
-将 `plugin.yaml` 与 `hermes_flux_relay/` 放入 Hermes Gateway 插件目录（或安装该包后由插件目录软链指向），并在网关启动钩子中加载 `hermes_flux_relay:register`，即可在 `gateway:startup` / `gateway:shutdown` 时自动托管 `sidecar`。
+将 `plugin.yaml`、`__init__.py` 与 `hermes_flux_relay/` 放入 `$HERMES_HOME/plugins/hermes-flux-relay`（或通过 `hermes plugins install heyhongbro/hermes-flux-relay-plugin --enable` / `hermes-flux-relay install-plugin` 自动部署），Hermes Gateway 会在加载 `flux_relay` 平台适配器时自动托管并监控 `sidecar` 子进程，并在卸载时优雅回收。

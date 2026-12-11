@@ -12,7 +12,7 @@ description: "Open-source zero-trust E2EE relay plugin and Rust sidecar manager 
 author: heyhongbro
 homepage: https://github.com/heyhongbro/hermes-flux-relay-plugin
 optional_env:
-  - name: HERMES_RELAY_CONTROL_PLANE
+  - name: HERMES_RELAY_CONTROL_PLANE_URL
     description: "Control plane base URL (defaults to https://cloud.hermesflux.com)"
     prompt: "Relay Control Plane URL"
     password: false

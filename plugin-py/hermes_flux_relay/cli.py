@@ -157,14 +157,26 @@ def _start_loopback_callback_server() -> tuple[http.server.HTTPServer, Dict[str,
     return server, result, done
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="hermes-flux-relay", description="Hermes Flux Relay CLI")
+def _default_control_plane_url() -> str:
+    return (
+        os.environ.get("HERMES_RELAY_CONTROL_PLANE_URL", "").strip()
+        or os.environ.get("HERMES_RELAY_CONTROL_PLANE", "").strip()
+        or DEFAULT_CONTROL_PLANE_URL
+    )
+
+
+def configure_cli_parser(
+    parser: argparse.ArgumentParser,
+    *,
+    subcommand_dest: str = "command",
+    required: bool = True,
+) -> argparse.ArgumentParser:
     parser.add_argument(
         "--control-plane",
-        default=os.environ.get("HERMES_RELAY_CONTROL_PLANE_URL", DEFAULT_CONTROL_PLANE_URL),
+        default=_default_control_plane_url(),
     )
     parser.add_argument("--state-dir", default=None)
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest=subcommand_dest, required=required)
 
     p_login = sub.add_parser("login", help="Start PKCE device pairing")
     p_login.add_argument("--instance-id", default=None)
@@ -233,20 +245,43 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_cli(
-    argv: Optional[List[str]] = None,
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="hermes-flux-relay", description="Hermes Flux Relay CLI")
+    return configure_cli_parser(parser, subcommand_dest="command", required=True)
+
+
+def setup_hermes_cli_parser(subparser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    configure_cli_parser(subparser, subcommand_dest="relay_command", required=False)
+    subparser.set_defaults(_relay_parser=subparser)
+    return subparser
+
+
+def _dispatch_args(
+    args: argparse.Namespace,
     *,
-    stdin: TextIO = sys.stdin,
-    stdout: TextIO = sys.stdout,
+    stdin: Optional[TextIO] = None,
+    stdout: Optional[TextIO] = None,
     http_json: Callable[..., Any] = _http_json,
     popen_fn: Optional[Callable[..., Any]] = None,
 ) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    base = args.control_plane.rstrip("/")
-    state_dir = Path(args.state_dir) if args.state_dir else default_state_dir()
+    in_stream = sys.stdin if stdin is None else stdin
+    out_stream = sys.stdout if stdout is None else stdout
+    if hasattr(args, "relay_command") or getattr(args, "_relay_parser", None) is not None:
+        command = getattr(args, "relay_command", None)
+    else:
+        command = getattr(args, "command", None)
+    if not command:
+        relay_parser = getattr(args, "_relay_parser", None)
+        if relay_parser is not None:
+            relay_parser.print_help(out_stream)
+        return 0
 
-    if args.command == "status":
+    control_plane_raw = getattr(args, "control_plane", None) or _default_control_plane_url()
+    base = str(control_plane_raw).rstrip("/")
+    state_dir_raw = getattr(args, "state_dir", None)
+    state_dir = Path(state_dir_raw) if state_dir_raw else default_state_dir()
+
+    if command == "status":
         triple = detect_platform_triple()
         cfg = load_config(state_dir)
         plugin_dir = resolve_hermes_home() / "plugins" / PLUGIN_DIR_NAME
@@ -255,7 +290,7 @@ def run_cli(
             detected_addr = discover_gateway_addr(saved_cfg=cfg)
         except (GatewayDiscoveryError, ValueError):
             detected_addr = None
-        stdout.write(
+        out_stream.write(
             json.dumps(
                 {
                     "version": PLUGIN_VERSION,
@@ -275,23 +310,23 @@ def run_cli(
         )
         return 0
 
-    if args.command == "install-plugin":
+    if command == "install-plugin":
         res = install_plugin_dir(
             hermes_home=args.hermes_home,
             enable=not args.no_enable,
         )
-        stdout.write(redact_secrets(json.dumps(res)) + "\n")
+        out_stream.write(redact_secrets(json.dumps(res)) + "\n")
         return 0
 
-    if args.command == "uninstall-plugin":
+    if command == "uninstall-plugin":
         res = uninstall_plugin_dir(
             hermes_home=args.hermes_home,
             disable=not args.no_disable,
         )
-        stdout.write(redact_secrets(json.dumps(res)) + "\n")
+        out_stream.write(redact_secrets(json.dumps(res)) + "\n")
         return 0
 
-    if args.command == "login":
+    if command == "login":
         saved_cfg = load_config(state_dir)
         gateway_addr = discover_gateway_addr(
             explicit_addr=args.gateway_addr,
@@ -327,7 +362,7 @@ def run_cli(
             )
             verify_url = resp.get("verifyUrl") or ""
             full_url = f"{base}{verify_url}" if str(verify_url).startswith("/") else verify_url
-            stdout.write(
+            out_stream.write(
                 json.dumps(
                     {
                         "verifyUrl": verify_url,
@@ -415,7 +450,7 @@ def run_cli(
             if tok_resp.get("sessionToken"):
                 ident["session_token"] = tok_resp["sessionToken"]
             save_config(state_dir, ident)
-            stdout.write(
+            out_stream.write(
                 redact_secrets(
                     json.dumps(
                         {
@@ -434,7 +469,7 @@ def run_cli(
             cb_server.shutdown()
             cb_server.server_close()
 
-    if args.command == "up":
+    if command == "up":
         saved_cfg = load_config(state_dir)
         gateway_addr = discover_gateway_addr(
             explicit_addr=args.gateway_addr,
@@ -443,7 +478,7 @@ def run_cli(
         pre_auth_key = read_auth_key_safe(
             auth_key_stdin=args.auth_key_stdin,
             auth_key_file=args.auth_key_file,
-            stdin=stdin,
+            stdin=in_stream,
         )
         ident = ensure_gateway_identity(
             state_dir,
@@ -526,10 +561,10 @@ def run_cli(
             if getattr(proc, "pid", None) is not None:
                 out_payload["pid"] = proc.pid
 
-        stdout.write(redact_secrets(json.dumps(out_payload)) + "\n")
+        out_stream.write(redact_secrets(json.dumps(out_payload)) + "\n")
         return 0
 
-    if args.command == "serve":
+    if command == "serve":
         cfg = load_config(state_dir)
         # Validate enrollment before probing local gateway ports
         build_sidecar_env(
@@ -559,7 +594,7 @@ def run_cli(
             proc.terminate()
             return proc.wait(timeout=5)
 
-    if args.command == "devices":
+    if command == "devices":
         cfg = load_config(state_dir)
         instance_id = args.instance_id or cfg.get("instance_id")
         if not instance_id:
@@ -575,10 +610,10 @@ def run_cli(
             method="GET",
             headers=headers,
         )
-        stdout.write(json.dumps(resp) + "\n")
+        out_stream.write(json.dumps(resp) + "\n")
         return 0
 
-    if args.command == "revoke":
+    if command == "revoke":
         cfg = load_config(state_dir)
         instance_id = args.instance_id or cfg.get("instance_id")
         if not instance_id:
@@ -595,15 +630,33 @@ def run_cli(
             body={},
             headers=headers,
         )
-        stdout.write(json.dumps(resp) + "\n")
+        out_stream.write(json.dumps(resp) + "\n")
         return 0
 
     return 1
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def run_cli(
+    argv: Optional[List[str]] = None,
+    *,
+    stdin: Optional[TextIO] = None,
+    stdout: Optional[TextIO] = None,
+    http_json: Callable[..., Any] = _http_json,
+    popen_fn: Optional[Callable[..., Any]] = None,
+) -> int:
+    args = build_parser().parse_args(argv)
+    return _dispatch_args(
+        args,
+        stdin=stdin,
+        stdout=stdout,
+        http_json=http_json,
+        popen_fn=popen_fn,
+    )
+
+
+def _run_safely(fn: Callable[[], int]) -> int:
     try:
-        return run_cli(argv)
+        return fn()
     except KeyboardInterrupt:
         return 130
     except (ValueError, RuntimeError, FileNotFoundError, urllib.error.URLError, OSError) as exc:
@@ -611,6 +664,29 @@ def main(argv: Optional[List[str]] = None) -> int:
             raise
         sys.stderr.write(f"Error: {redact_secrets(str(exc))}\n")
         return 1
+
+
+def handle_hermes_cli_args(
+    args: argparse.Namespace,
+    *,
+    stdin: Optional[TextIO] = None,
+    stdout: Optional[TextIO] = None,
+    http_json: Callable[..., Any] = _http_json,
+    popen_fn: Optional[Callable[..., Any]] = None,
+) -> int:
+    return _run_safely(
+        lambda: _dispatch_args(
+            args,
+            stdin=stdin,
+            stdout=stdout,
+            http_json=http_json,
+            popen_fn=popen_fn,
+        )
+    )
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    return _run_safely(lambda: run_cli(argv))
 
 
 if __name__ == "__main__":

@@ -19,15 +19,31 @@ hermes-flux-relay-plugin/
 ### 方式一：通过 Hermes Agent 安装（推荐）
 
 ```bash
-hermes plugins install heyhongbro/hermes-flux-relay-plugin
+hermes plugins install heyhongbro/hermes-flux-relay-plugin --enable
+# 如需在提交或升级前校验插件契约与依赖：
+hermes plugins validate ~/.hermes/plugins/hermes-flux-relay --install-deps
 ```
+
+如需在官方 `nousresearch/hermes-agent:latest` 容器中一键跑通 `validate`、`install`、`hermes relay` 子命令与真实 Rust Sidecar 全链路（含崩溃自愈）：
+
+```bash
+cargo build --manifest-path sidecar/Cargo.toml --bin hermes-flux-relay-sidecar
+docker run --rm --entrypoint bash \
+  -v "$PWD:/plugin:ro" \
+  -v "$PWD/sidecar/target/debug:/sidecar:ro" \
+  -e HERMES_HOME=/tmp/hermes-home \
+  nousresearch/hermes-agent:latest \
+  -lc "python3 /plugin/scripts/verify_hermes_host.py --plugin-dir /plugin --sidecar-bin /sidecar/hermes-flux-relay-sidecar --require-hermes-host"
+```
+
+安装并启用后，可通过原生子命令 `hermes relay <login|up|status|devices|revoke>` 管理配对与状态（与独立 CLI `hermes-flux-relay` 共用同一命令树）。
 
 ### 方式二：独立安装 CLI（`uv` / `pipx`，不污染系统 Python）
 
 ```bash
-pipx install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download/hermes_flux_relay-0.1.3-py3-none-any.whl
+pipx install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download/hermes_flux_relay-0.1.5-py3-none-any.whl
 # 或使用 uv
-uv tool install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download/hermes_flux_relay-0.1.3-py3-none-any.whl
+uv tool install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download/hermes_flux_relay-0.1.5-py3-none-any.whl
 ```
 
 首次运行时插件会自动识别当前系统与架构（Windows / macOS Intel & Apple Silicon / Linux x86_64 & ARM64 静态 musl），自动下载对应 Rust Sidecar 并使用内置 Ed25519 公钥校验 `SHA256SUMS.sig`。

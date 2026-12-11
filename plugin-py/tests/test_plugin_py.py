@@ -661,6 +661,99 @@ class PluginPyTests(unittest.TestCase):
         self.assertEqual(root_yaml, pkg_yaml)
         self.assertIn('version: "0.1.5"', root_yaml)
         self.assertNotIn("entry_point:", root_yaml)
+        self.assertIn("name: HERMES_RELAY_CONTROL_PLANE_URL", root_yaml)
+        self.assertNotIn("name: HERMES_RELAY_CONTROL_PLANE\n", root_yaml)
+        self.assertNotIn("name: HERMES_RELAY_CONTROL_PLANE\r\n", root_yaml)
+
+    def test_control_plane_env_precedence_and_native_hermes_cli_command(self) -> None:
+        import argparse
+        import importlib.util
+
+        old_url = os.environ.pop("HERMES_RELAY_CONTROL_PLANE_URL", None)
+        old_legacy = os.environ.pop("HERMES_RELAY_CONTROL_PLANE", None)
+        try:
+            with mock.patch.dict(os.environ, {"HERMES_RELAY_CONTROL_PLANE": "https://legacy.example"}, clear=False):
+                self.assertEqual(build_parser().parse_args(["status"]).control_plane, "https://legacy.example")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HERMES_RELAY_CONTROL_PLANE": "https://legacy.example",
+                    "HERMES_RELAY_CONTROL_PLANE_URL": "https://canonical.example",
+                },
+                clear=False,
+            ):
+                self.assertEqual(build_parser().parse_args(["status"]).control_plane, "https://canonical.example")
+        finally:
+            if old_url is not None:
+                os.environ["HERMES_RELAY_CONTROL_PLANE_URL"] = old_url
+            else:
+                os.environ.pop("HERMES_RELAY_CONTROL_PLANE_URL", None)
+            if old_legacy is not None:
+                os.environ["HERMES_RELAY_CONTROL_PLANE"] = old_legacy
+            else:
+                os.environ.pop("HERMES_RELAY_CONTROL_PLANE", None)
+
+        repo_root = Path(__file__).resolve().parents[2]
+        spec = importlib.util.spec_from_file_location(
+            "hermes_flux_relay_repo_root_test",
+            str(repo_root / "__init__.py"),
+            submodule_search_locations=[str(repo_root)],
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+            self.assertTrue(callable(getattr(mod, "register", None)))
+            self.assertTrue(hasattr(mod, "SidecarLifecycleManager"))
+
+            platforms = {}
+            cli_cmds = {}
+
+            class FullRegistry:
+                def register_platform(self, **kwargs):
+                    platforms[kwargs["name"]] = kwargs
+
+                def register_cli_command(self, **kwargs):
+                    cli_cmds[kwargs["name"]] = kwargs
+
+                def on_unload(self, _cb):
+                    pass
+
+            mgr = mod.register(FullRegistry())
+            try:
+                self.assertIn("flux_relay", platforms)
+                self.assertIn("dashboard_description", platforms["flux_relay"])
+                self.assertIn("docs_url", platforms["flux_relay"])
+                self.assertIn("install_hint", platforms["flux_relay"])
+                self.assertIn("relay", cli_cmds)
+
+                top = argparse.ArgumentParser(prog="hermes")
+                top_subs = top.add_subparsers(dest="command", required=True)
+                relay_sub = top_subs.add_parser("relay", help=cli_cmds["relay"]["help"])
+                cli_cmds["relay"]["setup_fn"](relay_sub)
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    parsed = top.parse_args(["relay", "--state-dir", tmp, "status"])
+                    self.assertEqual(parsed.command, "relay")
+                    self.assertEqual(parsed.relay_command, "status")
+                    out_buf = io.StringIO()
+                    with mock.patch("sys.stdout", out_buf):
+                        rc = cli_cmds["relay"]["handler_fn"](parsed)
+                    self.assertEqual(rc, 0)
+                    payload = json.loads(out_buf.getvalue())
+                    self.assertEqual(payload["version"], "0.1.5")
+
+                    parsed_help = top.parse_args(["relay"])
+                    help_buf = io.StringIO()
+                    with mock.patch("sys.stdout", help_buf):
+                        rc_help = cli_cmds["relay"]["handler_fn"](parsed_help)
+                    self.assertEqual(rc_help, 0)
+                    self.assertIn("login", help_buf.getvalue())
+            finally:
+                mgr.on_gateway_shutdown()
+        finally:
+            sys.modules.pop(spec.name, None)
 
     def test_install_and_uninstall_plugin_dir_and_up_auto_install(self) -> None:
         import importlib.util

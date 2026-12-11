@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from .bootstrap import resolve_sidecar_binary
+from .cli import handle_hermes_cli_args, setup_hermes_cli_parser
 from .platform_adapter import (
     PLATFORM_LABEL,
     PLATFORM_NAME,
@@ -56,12 +57,24 @@ class SidecarLifecycleManager:
         self._watch_interval_sec = watch_interval_sec
         self._watch_stop = threading.Event()
         self._watch_thread: Optional[threading.Thread] = None
+        self._started: bool = False
         self._stopped: bool = False
         self._lock = threading.Lock()
 
     @property
     def process(self) -> Optional[subprocess.Popen[bytes]]:
         return self._proc
+
+    @property
+    def started(self) -> bool:
+        return self._started
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
+
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
 
     @staticmethod
     def _resolve_state_dir(cfg: Dict[str, Any]) -> Path:
@@ -147,11 +160,10 @@ class SidecarLifecycleManager:
         # Never pass auth tokens or pre-auth keys via command-line argv
         self._proc = self._popen_fn([str(bin_path)], env=env)
         self._record_config_stat(state_dir)
-        self._watch_stop.set()
         return self._proc
 
     def start_config_watcher(self, interval_sec: float = 2.0) -> None:
-        """Starts a background daemon watcher that brings sidecar online once enrolled."""
+        """Starts a background daemon watcher that brings sidecar online and restarts on crash."""
         if interval_sec <= 0:
             return
         with self._lock:
@@ -162,24 +174,43 @@ class SidecarLifecycleManager:
             self._watch_stop.clear()
 
             def _watch_loop() -> None:
-                while not self._watch_stop.wait(interval_sec):
+                consecutive_failures = 0
+                while True:
+                    wait_sec = min(interval_sec * (2 ** min(consecutive_failures, 4)), 30.0)
+                    if self._watch_stop.wait(wait_sec):
+                        return
+                    if self.is_running():
+                        consecutive_failures = 0
+                        continue
+                    with self._lock:
+                        prev_proc = self._proc
+                        prev_rc = prev_proc.poll() if prev_proc is not None else None
+                    if prev_proc is not None and prev_rc is not None:
+                        _logger.warning(
+                            "Sidecar exited unexpectedly (code=%s); attempting restart",
+                            prev_rc,
+                        )
                     try:
                         proc = self.check_config_and_reload()
                         if proc is not None:
-                            return
+                            consecutive_failures = 0
                     except GatewayDiscoveryError as exc:
+                        consecutive_failures += 1
                         _logger.warning("Waiting for local Hermes Gateway discovery: %s", exc)
-                        continue
-                    except Exception:  # noqa: BLE001
-                        continue
+                    except Exception as exc:  # noqa: BLE001
+                        consecutive_failures += 1
+                        _logger.warning("Sidecar watcher check failed: %s", exc)
 
             t = threading.Thread(target=_watch_loop, name="hermes-flux-relay-config-watch", daemon=True)
             self._watch_thread = t
             t.start()
 
     def on_gateway_startup(self, ctx: Optional[Dict[str, Any]] = None) -> Optional[subprocess.Popen[bytes]]:
+        watch_interval: Optional[float] = None
+        proc: Optional[subprocess.Popen[bytes]] = None
         with self._lock:
             self._stopped = False
+            self._started = True
             if self._proc is not None and self._proc.poll() is None:
                 return self._proc
             cfg = dict(ctx or {})
@@ -188,22 +219,26 @@ class SidecarLifecycleManager:
             self._record_config_stat(state_dir)
             saved_cfg = load_config(state_dir)
 
+            raw_watch = cfg["watch_interval_sec"] if "watch_interval_sec" in cfg else self._watch_interval_sec
             if self._is_enrolled(saved_cfg) or (cfg.get("sidecar_bin") and cfg.get("instance_id")):
                 try:
-                    return self._start_sidecar_locked(cfg, saved_cfg, state_dir)
+                    proc = self._start_sidecar_locked(cfg, saved_cfg, state_dir)
+                    watch_interval = float(raw_watch) if raw_watch is not None else None
                 except GatewayDiscoveryError as exc:
                     _logger.warning("Delaying sidecar start until local Hermes Gateway is ready: %s", exc)
-                    watch_interval = cfg.get("watch_interval_sec", self._watch_interval_sec) or 2.0
+                    watch_interval = float(raw_watch) if raw_watch is not None else 2.0
             else:
-                watch_interval = cfg.get("watch_interval_sec", self._watch_interval_sec)
+                watch_interval = float(raw_watch) if raw_watch is not None else None
 
-        if watch_interval is not None and float(watch_interval) > 0:
-            self.start_config_watcher(float(watch_interval))
-        return None
+        if watch_interval is not None and watch_interval > 0:
+            self.start_config_watcher(watch_interval)
+        return proc
 
     def reload_if_configured(self) -> Optional[subprocess.Popen[bytes]]:
         """Reloads config.json and starts the sidecar if enrollment has completed."""
         with self._lock:
+            if self._stopped:
+                return None
             if self._proc is not None and self._proc.poll() is None:
                 return self._proc
             cfg = dict(self._startup_ctx)
@@ -226,6 +261,7 @@ class SidecarLifecycleManager:
     def on_gateway_shutdown(self, _ctx: Optional[Dict[str, Any]] = None) -> None:
         with self._lock:
             self._stopped = True
+            self._started = False
             self._watch_stop.set()
             watch_thread = self._watch_thread
             self._watch_thread = None
@@ -245,7 +281,7 @@ class SidecarLifecycleManager:
 
 
 def register(registry: Any) -> SidecarLifecycleManager:
-    """Registers official Hermes Gateway platform adapter and unload cleanup."""
+    """Registers official Hermes Gateway platform adapter, CLI command, and unload cleanup."""
     mgr = SidecarLifecycleManager(watch_interval_sec=2.0)
     if hasattr(registry, "register_platform"):
         registry.register_platform(
@@ -256,11 +292,23 @@ def register(registry: Any) -> SidecarLifecycleManager:
             validate_config=validate_config,
             is_connected=lambda cfg: is_connected_check(cfg, mgr),
             env_enablement_fn=env_enablement,
+            dashboard_description=(
+                "Zero-trust E2EE relay tunnel (Noise IK + Rust sidecar) for remote Hermes Flux clients."
+            ),
+            docs_url="https://github.com/heyhongbro/hermes-flux-relay-plugin",
+            install_hint="Run `hermes relay login` or `hermes relay up --auth-key-stdin` to enroll this gateway.",
             platform_hint=(
                 "Hermes Flux Relay is a transparent E2EE tunnel transport carrying JSON-RPC/WS "
                 "traffic to remote Hermes Flux clients."
             ),
             emoji="🔐",
+        )
+    if hasattr(registry, "register_cli_command"):
+        registry.register_cli_command(
+            name="relay",
+            help="Manage Hermes Flux zero-trust E2EE relay",
+            setup_fn=setup_hermes_cli_parser,
+            handler_fn=handle_hermes_cli_args,
         )
     if hasattr(registry, "on_unload"):
         registry.on_unload(mgr.on_gateway_shutdown)

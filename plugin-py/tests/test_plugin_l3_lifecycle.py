@@ -25,6 +25,8 @@ from hermes_flux_relay.platform_adapter import (  # noqa: E402
     PLATFORM_NAME,
     build_relay_adapter,
     env_enablement,
+    is_connected_check,
+    validate_config,
 )
 from hermes_flux_relay.state import PLUGIN_VERSION, load_config  # noqa: E402
 
@@ -327,6 +329,7 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                         self.assertTrue(ok)
                         self.assertTrue(adapter.connected)
                         self.assertEqual(len(spawned), 1)
+                        self.assertEqual(spawned[0].cmd, [str(fake_bin)])
                         self.assertEqual(spawned[0].env["HERMES_GATEWAY_ADDR"], gw_addr)
                         self.assertEqual(spawned[0].env["HERMES_RELAY_INSTANCE_ID"], "inst_adapter_l3")
                         res = await adapter.send("chat_1", "hi")
@@ -351,6 +354,185 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                     self.assertTrue(callable(registered["env_enablement_fn"]))
                 finally:
                     reg_mgr.on_gateway_shutdown()
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_l3_sidecar_crash_liveness_and_watchdog_auto_restart(self) -> None:
+        import time
+
+        install_id = "gw_watchdog_l3"
+
+        class WatchdogGatewayHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/api/status":
+                    body = json.dumps({"overall": "ok", "install_id": install_id}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002, ARG002
+                return
+
+        gw_srv, gw_addr = _start_loopback_http_server(WatchdogGatewayHandler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                state_dir = tmp_path / "state"
+                state_dir.mkdir()
+                fake_bin = tmp_path / "hermes-flux-relay-sidecar"
+                fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                (state_dir / "config.json").write_text(
+                    json.dumps(
+                        {
+                            "instance_id": "inst_watchdog_l3",
+                            "gateway_install_id": install_id,
+                            "control_plane_url": "http://127.0.0.1:4100",
+                            "gateway_addr": gw_addr,
+                            "pop_manifest_b64": "AQID",
+                            "root_pub_key_hex": "11" * 32,
+                            "ed25519_seed_hex": "22" * 32,
+                            "x25519_seed_hex": "33" * 32,
+                            "gw_identity_pub_key_hex": "44" * 32,
+                            "gw_pub_key_hex": "55" * 32,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                spawned = []
+                respawn_started = threading.Event()
+                allow_respawn = threading.Event()
+                spawn_event = threading.Event()
+
+                class CrashableProc:
+                    def __init__(self, cmd, env):
+                        self.cmd = list(cmd)
+                        self.env = dict(env or {})
+                        self._rc = None
+                        self.terminated = False
+
+                    def poll(self):
+                        return self._rc
+
+                    def crash(self, rc: int = 1):
+                        self._rc = rc
+
+                    def terminate(self):
+                        self.terminated = True
+                        self._rc = 0
+
+                    def wait(self, timeout=None):  # noqa: ARG002
+                        self._rc = 0
+                        return 0
+
+                    def kill(self):
+                        self._rc = -9
+
+                def fake_popen(cmd, env=None):
+                    if len(spawned) >= 1:
+                        respawn_started.set()
+                        allow_respawn.wait(timeout=3.0)
+                    p = CrashableProc(cmd, env)
+                    spawned.append(p)
+                    if len(spawned) >= 2:
+                        spawn_event.set()
+                    return p
+
+                mgr = SidecarLifecycleManager(popen_fn=fake_popen, watch_interval_sec=0.05)
+
+                gateway_mod = types.ModuleType("gateway")
+                gateway_cfg_mod = types.ModuleType("gateway.config")
+                gateway_plat_mod = types.ModuleType("gateway.platforms")
+                gateway_base_mod = types.ModuleType("gateway.platforms.base")
+
+                class StubPlatform:
+                    def __init__(self, value: str) -> None:
+                        self.value = value
+
+                class StubSendResult:
+                    def __init__(self, success: bool, error: str = "") -> None:
+                        self.success = success
+                        self.error = error
+
+                class StubBasePlatformAdapter:
+                    def __init__(self, config=None, platform=None) -> None:
+                        self.config = config
+                        self.platform = platform
+                        self.connected = False
+
+                    def _mark_connected(self) -> None:
+                        self.connected = True
+
+                    def _mark_disconnected(self) -> None:
+                        self.connected = False
+
+                gateway_cfg_mod.Platform = StubPlatform
+                gateway_base_mod.BasePlatformAdapter = StubBasePlatformAdapter
+                gateway_base_mod.SendResult = StubSendResult
+
+                stub_cfg = types.SimpleNamespace(
+                    extra={
+                        "state_dir": str(state_dir),
+                        "sidecar_bin": str(fake_bin),
+                        "watch_interval_sec": 0.05,
+                    }
+                )
+                unenrolled_dir = tmp_path / "unenrolled"
+                unenrolled_dir.mkdir()
+                unenrolled_cfg = types.SimpleNamespace(
+                    extra={
+                        "state_dir": str(unenrolled_dir),
+                        "sidecar_bin": str(fake_bin),
+                        "watch_interval_sec": 0,
+                    }
+                )
+
+                with mock.patch.dict(
+                    sys.modules,
+                    {
+                        "gateway": gateway_mod,
+                        "gateway.config": gateway_cfg_mod,
+                        "gateway.platforms": gateway_plat_mod,
+                        "gateway.platforms.base": gateway_base_mod,
+                    },
+                ):
+                    # Unenrolled connect enters standby without marking connected
+                    standby_mgr = SidecarLifecycleManager(popen_fn=fake_popen, watch_interval_sec=0)
+                    standby_adapter = build_relay_adapter(unenrolled_cfg, standby_mgr)
+                    self.assertTrue(asyncio.run(standby_adapter.connect()))
+                    self.assertFalse(standby_adapter.connected)
+                    self.assertFalse(is_connected_check(unenrolled_cfg, standby_mgr))
+
+                    # Enrolled connect starts sidecar and truthfully reports liveness
+                    adapter = build_relay_adapter(stub_cfg, mgr)
+                    self.assertTrue(asyncio.run(adapter.connect()))
+                    self.assertTrue(adapter.connected)
+                    self.assertTrue(is_connected_check(stub_cfg, mgr))
+                    self.assertEqual(len(spawned), 1)
+
+                    # Crash sidecar: is_connected_check must NOT fall back to validate_config
+                    self.assertTrue(validate_config(stub_cfg))
+                    spawned[0].crash(1)
+                    self.assertTrue(respawn_started.wait(timeout=3.0), "watchdog did not detect crash")
+                    self.assertFalse(is_connected_check(stub_cfg, mgr))
+                    allow_respawn.set()
+
+                    # Watchdog respawns sidecar automatically
+                    self.assertTrue(spawn_event.wait(timeout=3.0), "watchdog did not restart crashed sidecar")
+                    deadline = time.monotonic() + 2.0
+                    while not is_connected_check(stub_cfg, mgr) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(is_connected_check(stub_cfg, mgr))
+
+                    asyncio.run(adapter.disconnect())
+                    self.assertFalse(adapter.connected)
+                    self.assertFalse(is_connected_check(stub_cfg, mgr))
+                    self.assertTrue(spawned[-1].terminated)
         finally:
             gw_srv.shutdown()
             gw_srv.server_close()

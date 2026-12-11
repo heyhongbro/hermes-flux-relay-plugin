@@ -49,6 +49,8 @@ def validate_config(config: Any) -> bool:
 
 
 def is_connected_check(config: Any, mgr: Optional[Any] = None) -> bool:
+    if mgr is not None and (getattr(mgr, "started", False) or getattr(mgr, "stopped", False)):
+        return bool(mgr.is_running())
     if mgr is not None and mgr.process is not None and mgr.process.poll() is None:
         return True
     return validate_config(config)
@@ -83,10 +85,11 @@ def build_relay_adapter(config: Any, mgr: Any) -> Any:
 
         async def connect(self, *, is_reconnect: bool = False) -> bool:  # noqa: ARG002
             startup_ctx: Dict[str, Any] = {}
-            if self._extra.get("state_dir"):
-                startup_ctx["state_dir"] = str(self._extra["state_dir"])
-            if self._extra.get("gateway_addr"):
-                startup_ctx["gateway_addr"] = str(self._extra["gateway_addr"])
+            for key in ("state_dir", "gateway_addr", "sidecar_bin", "cache_dir"):
+                if self._extra.get(key):
+                    startup_ctx[key] = str(self._extra[key])
+            if "insecure_ws_test" in self._extra:
+                startup_ctx["insecure_ws_test"] = bool(self._extra["insecure_ws_test"])
             watch_val = self._extra.get("watch_interval_sec")
             if watch_val is not None:
                 startup_ctx["watch_interval_sec"] = float(watch_val)
@@ -94,12 +97,18 @@ def build_relay_adapter(config: Any, mgr: Any) -> Any:
                 startup_ctx["watch_interval_sec"] = 2.0
 
             proc = await asyncio.to_thread(mgr.on_gateway_startup, startup_ctx)
-            self._mark_connected()
-            logger.info(
-                "Hermes Flux Relay platform adapter connected (sidecar_running=%s, state_dir=%s)",
-                proc is not None,
-                startup_ctx.get("state_dir") or default_state_dir(),
-            )
+            if proc is not None:
+                self._mark_connected()
+                logger.info(
+                    "Hermes Flux Relay platform adapter connected (sidecar_running=True, state_dir=%s)",
+                    startup_ctx.get("state_dir") or default_state_dir(),
+                )
+            else:
+                self._mark_disconnected()
+                logger.info(
+                    "Hermes Flux Relay platform adapter in standby (awaiting enrollment or gateway discovery, state_dir=%s)",
+                    startup_ctx.get("state_dir") or default_state_dir(),
+                )
             return True
 
         async def disconnect(self) -> None:

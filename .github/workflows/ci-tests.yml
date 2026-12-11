@@ -5,35 +5,113 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '0 3 * * *'
   workflow_dispatch:
 
 jobs:
-  python-plugin-tests:
+  l1-protocol-vectors:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install runtime dependency
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install cryptography for Python L1 verifier
         run: pip install --upgrade pip cryptography
+      - name: Run Python L1 golden vector verifier
+        run: python protocol/verify/verify_python.py
+      - name: Run TypeScript/Node L1 golden vector verifier
+        run: node --test protocol/verify/verify_ts.mjs
+
+  python-plugin-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+        python-version: ['3.11', '3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install runtime and build dependencies
+        run: pip install --upgrade pip build cryptography
       - name: Run L2 + L3 Python plugin tests
         working-directory: plugin-py
         run: python -m unittest discover -s tests -v
+      - name: Verify wheel build and hermes_agent.plugins entry-point
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+        run: |
+          python -m build --outdir dist-py plugin-py
+          python -m venv /tmp/wheel-check
+          /tmp/wheel-check/bin/pip install --upgrade pip
+          /tmp/wheel-check/bin/pip install dist-py/*.whl
+          /tmp/wheel-check/bin/python - <<'PY'
+          import importlib.metadata as md
+          eps = md.entry_points(group="hermes_agent.plugins")
+          names = [ep.name for ep in eps]
+          assert "hermes-flux-relay" in names, f"Missing entry-point: {names}"
+          fn = next(ep for ep in eps if ep.name == "hermes-flux-relay").load()
+          assert callable(fn)
+          print("Verified entry-point hermes_agent.plugins:", names)
+          PY
 
   rust-protocol-and-sidecar-tests:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             protocol/rust
             sidecar
+      - name: Run clippy on protocol and sidecar
+        run: |
+          cargo clippy --manifest-path protocol/rust/Cargo.toml --all-targets
+          cargo clippy --manifest-path sidecar/Cargo.toml --all-targets
       - name: Run protocol tests
         working-directory: protocol/rust
         run: cargo test
       - name: Run L2 security & sidecar tests
         working-directory: sidecar
         run: cargo test
+      - name: Build Linux sidecar binary for Hermes container E2E
+        working-directory: sidecar
+        run: cargo build --bin hermes-flux-relay-sidecar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-linux-debug
+          path: sidecar/target/debug/hermes-flux-relay-sidecar
+          retention-days: 1
+
+  hermes-container-e2e:
+    needs: [rust-protocol-and-sidecar-tests]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        hermes-tag: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["latest", "main"]' || '["latest"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sidecar-linux-debug
+          path: .ci-sidecar
+      - name: Run full host + real-sidecar verification inside official Hermes Agent Docker image
+        run: |
+          chmod +x .ci-sidecar/hermes-flux-relay-sidecar
+          docker run --rm \
+            --entrypoint bash \
+            -v "$PWD:/plugin:ro" \
+            -v "$PWD/.ci-sidecar:/sidecar:ro" \
+            -e HERMES_HOME=/tmp/hermes-home \
+            "nousresearch/hermes-agent:${{ matrix.hermes-tag }}" \
+            -lc "python3 /plugin/scripts/verify_hermes_host.py --plugin-dir /plugin --sidecar-bin /sidecar/hermes-flux-relay-sidecar --require-hermes-host"
