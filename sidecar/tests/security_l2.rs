@@ -1047,8 +1047,23 @@ async fn l2_probe_ipv6_loopback_pop_and_spoofed_connect_req_stays_idle() {
     let gw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_addr = gw.local_addr().unwrap();
     let gw_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         loop {
-            let Ok((_s, _)) = gw.accept().await else { break };
+            let Ok((mut s, _)) = gw.accept().await else { break };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let b = "{\"auth_required\":false}";
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                            b.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
         }
     });
 
