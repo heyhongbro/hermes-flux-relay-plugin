@@ -56,6 +56,35 @@ def _load_plugin_yaml_bytes() -> bytes:
     raise FileNotFoundError("Cannot locate plugin.yaml inside hermes_flux_relay package")
 
 
+def _run_hermes_cli(
+    runner: Callable[..., Any],
+    cmd: list[str],
+    env: Dict[str, str],
+    *,
+    allow_encoding: bool,
+) -> Any:
+    if allow_encoding:
+        try:
+            return runner(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+        except TypeError:
+            pass
+    return runner(
+        cmd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
 def install_plugin_dir(
     *,
     hermes_home: Optional[str | Path] = None,
@@ -99,12 +128,13 @@ def install_plugin_dir(
         try:
             env = os.environ.copy()
             env["HERMES_HOME"] = str(home)
-            res = runner(
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            res = _run_hermes_cli(
+                runner,
                 [cli, "plugins", "enable", PLUGIN_DIR_NAME],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=30,
+                env,
+                allow_encoding=run_fn is None,
             )
             if getattr(res, "returncode", 1) == 0:
                 enabled = True
@@ -146,12 +176,13 @@ def uninstall_plugin_dir(
         try:
             env = os.environ.copy()
             env["HERMES_HOME"] = str(home)
-            res = runner(
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            res = _run_hermes_cli(
+                runner,
                 [cli, "plugins", "disable", PLUGIN_DIR_NAME],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=30,
+                env,
+                allow_encoding=run_fn is None,
             )
             if getattr(res, "returncode", 1) == 0:
                 disabled = True

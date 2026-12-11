@@ -422,6 +422,8 @@ def _run_cmd(
         input=input_text,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
     if res.returncode != 0:
@@ -555,6 +557,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             env["HERMES_HOME"] = str(hermes_home)
             env["HERMES_RELAY_CONTROL_PLANE_URL"] = f"http://{cp_addr}"
             env["HERMES_RELAY_INSECURE_WS_TEST"] = "1"
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
             env.pop("HERMES_GATEWAY_ADDR", None)
             env.pop("HERMES_RELAY_STATE_DIR", None)
 
@@ -782,9 +786,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                         assert plat_info["is_connected"](stub_cfg) is False
                         assert mgr.process is None
 
+                        # Verify on_unload callback cleans up a running sidecar
+                        assert asyncio.run(adapter.connect()) is True
+                        _wait_until(
+                            lambda: mgr.is_running() and ws_pop.auth_hello_count >= 3,
+                            timeout=10.0,
+                            label="reconnect before on_unload check + third WS AuthHello",
+                        )
+                        pid3 = mgr.process.pid  # type: ignore[union-attr]
+                        unload_cbs[0]()
+                        assert plat_info["is_connected"](stub_cfg) is False
+                        assert mgr.process is None
+
                         summary["checks"]["realSidecarLifecycle"] = {
                             "pid1": pid1,
                             "pid2AfterCrashRespawn": pid2,
+                            "pid3StoppedByOnUnload": pid3,
                             "assignCalls": len(state.assign_calls),
                             "gwStatusProbes": state.gw_status_probes,
                             "wsAuthHelloCount": ws_pop.auth_hello_count,
