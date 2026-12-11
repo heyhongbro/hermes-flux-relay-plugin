@@ -20,6 +20,8 @@ DEFAULT_RELEASE_ED25519_PUB_HEX = (
 )
 
 DEFAULT_MIRRORS = (
+    f"https://www.hermesflux.com/releases/relay/v{PLUGIN_VERSION}",
+    "https://www.hermesflux.com/releases/relay/latest",
     f"https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v{PLUGIN_VERSION}",
     "https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download",
 )

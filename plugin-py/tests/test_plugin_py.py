@@ -592,7 +592,13 @@ class PluginPyTests(unittest.TestCase):
             self.assertTrue(spawned[0].terminated)
 
     def test_bootstrap_env_mirrors_precedence_and_fallback(self) -> None:
-        from hermes_flux_relay.bootstrap import download_sidecar_with_fallback, resolve_mirrors
+        from hermes_flux_relay.bootstrap import (
+            DEFAULT_MIRRORS,
+            download_sidecar_with_fallback,
+            resolve_mirrors,
+        )
+        self.assertTrue(DEFAULT_MIRRORS[0].startswith("https://www.hermesflux.com/releases/relay/"))
+        self.assertTrue(any(m.startswith("https://github.com/heyhongbro/hermes-flux-relay-plugin/") for m in DEFAULT_MIRRORS))
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
         import hashlib
