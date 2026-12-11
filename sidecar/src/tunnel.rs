@@ -44,6 +44,21 @@ fn next_random_u64() -> u64 {
     OsRng.next_u64()
 }
 
+pub fn is_tunnel_active(
+    has_active_streams: bool,
+    last_data_activity_ms: u64,
+    now_ms_val: u64,
+) -> bool {
+    has_active_streams
+        || (last_data_activity_ms > 0 && now_ms_val.saturating_sub(last_data_activity_ms) < 30_000)
+}
+
+pub fn probe_ws_url(host: &str, port: u16, use_tls: bool) -> String {
+    let url_host = crate::tuf::format_url_host(host);
+    let scheme = if use_tls { "wss" } else { "ws" };
+    format!("{scheme}://{url_host}:{port}/")
+}
+
 pub fn effective_heartbeat_timings(base_hb_ms: u64, base_bh_ms: u64, is_active: bool) -> (u64, u64) {
     if base_hb_ms == 0 {
         return (0, base_bh_ms);
@@ -426,8 +441,11 @@ pub async fn start_sidecar_with_heartbeat(
                     matches!(st, ClientSessionState::Active { streams, .. } if streams.active_count() > 0)
                 })
             };
-            let is_active = has_streams
-                || now_ms().saturating_sub(last_data_activity_ms.load(Ordering::Relaxed)) < 30_000;
+            let is_active = is_tunnel_active(
+                has_streams,
+                last_data_activity_ms.load(Ordering::Relaxed),
+                now_ms(),
+            );
             let (eff_hb_ms, eff_bh_ms) =
                 effective_heartbeat_timings(heartbeat_interval_ms, blackhole_timeout_ms, is_active);
             if is_active && !was_active {
@@ -1136,18 +1154,7 @@ pub async fn start_sidecar_supervisor(
         .ok_or_else(|| format!("untrusted initial POP from scheduler: {current_pop_id}"))?;
 
     let mut current_handle = start_sidecar_with_heartbeat(
-        SidecarConfig {
-            instance_id: cfg.instance_id.clone(),
-            pop_ws_url: first_ws_url,
-            pop_ticket: current_ticket.clone(),
-            gateway_addr: cfg.gateway_addr,
-            identity: Arc::clone(&cfg.identity),
-            state_store: Arc::clone(&cfg.state_store),
-            root_verifying_key: cfg.root_verifying_key,
-            initial_manifest: Some(active_manifest.clone()),
-            control_plane_url: Some(cfg.control_plane_url.clone()),
-            gateway_token: cfg.gateway_token.clone(),
-        },
+        build_supervisor_sidecar_config(&cfg, first_ws_url, current_ticket.clone(), &active_manifest),
         cfg.heartbeat_interval_ms,
         cfg.blackhole_timeout_ms,
     )
@@ -1192,18 +1199,7 @@ pub async fn start_sidecar_supervisor(
                             try_apply_refreshed_manifest(&mut tuf, &cfg.state_store, &mut active_manifest, fresh_manifest);
                             if let Some(assigned_ws) = tuf.resolve_pop_ws_url(&assigned_pop) {
                                 if let Some((new_handle, new_events)) = connect_and_wait_authenticated(
-                                    SidecarConfig {
-                                        instance_id: cfg.instance_id.clone(),
-                                        pop_ws_url: assigned_ws,
-                                        pop_ticket: next_ticket,
-                                        gateway_addr: cfg.gateway_addr,
-                                        identity: Arc::clone(&cfg.identity),
-                                        state_store: Arc::clone(&cfg.state_store),
-                                        root_verifying_key: cfg.root_verifying_key,
-                                        initial_manifest: Some(active_manifest.clone()),
-                                        control_plane_url: Some(cfg.control_plane_url.clone()),
-                                        gateway_token: cfg.gateway_token.clone(),
-                                    },
+                                    build_supervisor_sidecar_config(&cfg, assigned_ws, next_ticket, &active_manifest),
                                     cfg.heartbeat_interval_ms,
                                     cfg.blackhole_timeout_ms,
                                 )
@@ -1283,18 +1279,7 @@ pub async fn start_sidecar_supervisor(
                         if assigned_pop != current_pop_id {
                             if let Some(assigned_ws) = tuf.resolve_pop_ws_url(&assigned_pop) {
                                 if let Some((new_handle, new_events)) = connect_and_wait_authenticated(
-                                    SidecarConfig {
-                                        instance_id: cfg.instance_id.clone(),
-                                        pop_ws_url: assigned_ws,
-                                        pop_ticket: next_ticket,
-                                        gateway_addr: cfg.gateway_addr,
-                                        identity: Arc::clone(&cfg.identity),
-                                        state_store: Arc::clone(&cfg.state_store),
-                                        root_verifying_key: cfg.root_verifying_key,
-                                        initial_manifest: Some(active_manifest.clone()),
-                                        control_plane_url: Some(cfg.control_plane_url.clone()),
-                                        gateway_token: cfg.gateway_token.clone(),
-                                    },
+                                    build_supervisor_sidecar_config(&cfg, assigned_ws, next_ticket, &active_manifest),
                                     cfg.heartbeat_interval_ms,
                                     cfg.blackhole_timeout_ms,
                                 )
@@ -1376,18 +1361,7 @@ pub async fn start_sidecar_supervisor(
                                 continue;
                             };
                             if let Some((new_handle, new_events)) = connect_and_wait_authenticated(
-                                SidecarConfig {
-                                    instance_id: cfg.instance_id.clone(),
-                                    pop_ws_url: assigned_ws,
-                                    pop_ticket: next_ticket,
-                                    gateway_addr: cfg.gateway_addr,
-                                    identity: Arc::clone(&cfg.identity),
-                                    state_store: Arc::clone(&cfg.state_store),
-                                    root_verifying_key: cfg.root_verifying_key,
-                                    initial_manifest: Some(active_manifest.clone()),
-                                    control_plane_url: Some(cfg.control_plane_url.clone()),
-                                    gateway_token: cfg.gateway_token.clone(),
-                                },
+                                build_supervisor_sidecar_config(&cfg, assigned_ws, next_ticket, &active_manifest),
                                 cfg.heartbeat_interval_ms,
                                 cfg.blackhole_timeout_ms,
                             )
@@ -1445,18 +1419,7 @@ pub async fn start_sidecar_supervisor(
                                 );
                                 if let Some(next_ws_url) = tuf.resolve_pop_ws_url(&next_pop_id) {
                                     if let Some((new_handle, new_events)) = connect_and_wait_authenticated(
-                                        SidecarConfig {
-                                            instance_id: cfg.instance_id.clone(),
-                                            pop_ws_url: next_ws_url,
-                                            pop_ticket: next_ticket,
-                                            gateway_addr: cfg.gateway_addr,
-                                            identity: Arc::clone(&cfg.identity),
-                                            state_store: Arc::clone(&cfg.state_store),
-                                            root_verifying_key: cfg.root_verifying_key,
-                                            initial_manifest: Some(active_manifest.clone()),
-                                            control_plane_url: Some(cfg.control_plane_url.clone()),
-                                            gateway_token: cfg.gateway_token.clone(),
-                                        },
+                                        build_supervisor_sidecar_config(&cfg, next_ws_url, next_ticket, &active_manifest),
                                         cfg.heartbeat_interval_ms,
                                         cfg.blackhole_timeout_ms,
                                     )
@@ -1495,6 +1458,26 @@ pub async fn start_sidecar_supervisor(
     Ok(SidecarSupervisorHandle {
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
     })
+}
+
+fn build_supervisor_sidecar_config(
+    cfg: &SidecarSupervisorConfig,
+    pop_ws_url: String,
+    pop_ticket: Vec<u8>,
+    active_manifest: &SignedEnvelope,
+) -> SidecarConfig {
+    SidecarConfig {
+        instance_id: cfg.instance_id.clone(),
+        pop_ws_url,
+        pop_ticket,
+        gateway_addr: cfg.gateway_addr,
+        identity: Arc::clone(&cfg.identity),
+        state_store: Arc::clone(&cfg.state_store),
+        root_verifying_key: cfg.root_verifying_key,
+        initial_manifest: Some(active_manifest.clone()),
+        control_plane_url: Some(cfg.control_plane_url.clone()),
+        gateway_token: cfg.gateway_token.clone(),
+    }
 }
 
 async fn connect_and_wait_authenticated(
@@ -1765,8 +1748,10 @@ async fn probe_single_pop_sample(
 ) -> Option<u32> {
     use rustls::pki_types::ServerName;
 
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    let url = probe_ws_url(bare_host, port, use_tls);
     tokio::time::timeout(sample_budget, async {
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare_host, port))
             .await
             .ok()?
             .take(4)
@@ -1780,24 +1765,22 @@ async fn probe_single_pop_sample(
                     return None;
                 };
                 let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
-                let Ok(server_name) = ServerName::try_from(host.to_string()) else {
+                let Ok(server_name) = ServerName::try_from(bare_host.to_string()) else {
                     return None;
                 };
                 let Ok(tls) = connector.connect(server_name, tcp).await else {
                     continue;
                 };
-                let url = format!("wss://{host}:{port}/");
                 let t0 = std::time::Instant::now();
-                let Ok((mut ws, _)) = tokio_tungstenite::client_async(url, tls).await else {
+                let Ok((mut ws, _)) = tokio_tungstenite::client_async(url.as_str(), tls).await else {
                     continue;
                 };
                 let ms = t0.elapsed().as_millis().clamp(1, 10_000) as u32;
                 let _ = ws.close(None).await;
                 return Some(ms);
             } else {
-                let url = format!("ws://{host}:{port}/");
                 let t0 = std::time::Instant::now();
-                let Ok((mut ws, _)) = tokio_tungstenite::client_async(url, tcp).await else {
+                let Ok((mut ws, _)) = tokio_tungstenite::client_async(url.as_str(), tcp).await else {
                     continue;
                 };
                 let ms = t0.elapsed().as_millis().clamp(1, 10_000) as u32;

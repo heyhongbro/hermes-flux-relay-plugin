@@ -32,6 +32,14 @@ pub enum TufError {
     UntrustedTargetPop(String),
 }
 
+pub fn format_url_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
 pub struct TufVerifier {
     root_pub_key: VerifyingKey,
     expected_instance_id: String,
@@ -86,11 +94,7 @@ impl TufVerifier {
             .or_else(|| ws_url.strip_prefix("ws://"))
             .map(|rest| rest.split('/').next().unwrap_or(rest))?;
         for (pop_id, (host, port)) in &self.pop_endpoints {
-            let formatted_host = if host.contains(':') && !host.starts_with('[') {
-                format!("[{host}]")
-            } else {
-                host.clone()
-            };
+            let formatted_host = format_url_host(host);
             let matches_host_port = authority == format!("{formatted_host}:{port}")
                 || (*port == 443 && authority == formatted_host.as_str());
             if matches_host_port {
@@ -124,11 +128,7 @@ impl TufVerifier {
         } else {
             "wss"
         };
-        let formatted_host = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]")
-        } else {
-            host.clone()
-        };
+        let formatted_host = format_url_host(host);
         Some(format!("{scheme}://{formatted_host}:{port}"))
     }
 

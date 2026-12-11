@@ -776,10 +776,10 @@ async fn l2_heartbeat_pingpong_tracks_rolling_median_rtt() {
 fn l2_adaptive_heartbeat_jitter_and_spki_pin_builders() {
     use hermes_flux_relay_sidecar::identity::{AntiRollbackState, SidecarIdentity};
     use hermes_flux_relay_sidecar::tunnel::{
-        build_tls_client_config, effective_heartbeat_timings, migration_jitter_delay_ms,
-        next_jittered_backoff_ms, next_jittered_max_session_secs, verify_spki_pin_against_der,
-        ACTIVE_BLACKHOLE_TIMEOUT_MS, ACTIVE_HEARTBEAT_MS, DEFAULT_IDLE_BLACKHOLE_TIMEOUT_MS,
-        DEFAULT_IDLE_HEARTBEAT_MS,
+        build_tls_client_config, effective_heartbeat_timings, is_tunnel_active,
+        migration_jitter_delay_ms, next_jittered_backoff_ms, next_jittered_max_session_secs,
+        probe_ws_url, verify_spki_pin_against_der, ACTIVE_BLACKHOLE_TIMEOUT_MS,
+        ACTIVE_HEARTBEAT_MS, DEFAULT_IDLE_BLACKHOLE_TIMEOUT_MS, DEFAULT_IDLE_HEARTBEAT_MS,
     };
     use hermes_flux_relay_sidecar::tuf::TufVerifier;
     use hermes_relay_protocol::spki::encode_spki_pin_sha256;
@@ -796,6 +796,16 @@ fn l2_adaptive_heartbeat_jitter_and_spki_pin_builders() {
     );
     assert_eq!(effective_heartbeat_timings(200, 1000, true), (200, 1000));
     assert_eq!(effective_heartbeat_timings(0, 0, true), (0, 0));
+
+    assert!(!is_tunnel_active(false, 0, 1_700_000_000_000));
+    assert!(is_tunnel_active(true, 0, 1_700_000_000_000));
+    assert!(is_tunnel_active(false, 1_700_000_000_000, 1_700_000_029_999));
+    assert!(!is_tunnel_active(false, 1_700_000_000_000, 1_700_000_030_000));
+
+    assert_eq!(probe_ws_url("::1", 443, true), "wss://[::1]:443/");
+    assert_eq!(probe_ws_url("::1", 9443, false), "ws://[::1]:9443/");
+    assert_eq!(probe_ws_url("[::1]", 443, true), "wss://[::1]:443/");
+    assert_eq!(probe_ws_url("pop.example.com", 443, true), "wss://pop.example.com:443/");
 
     assert_eq!(migration_jitter_delay_ms(0, 25), 0);
     for _ in 0..20 {
@@ -990,5 +1000,152 @@ async fn l2_failover_authack_failure_triggers_backoff_without_busy_spin() {
     assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 3);
     assert!(elapsed >= std::time::Duration::from_millis(700), "AuthAck failover failure must back off >= 700ms, elapsed {elapsed:?}");
     sup.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn l2_probe_ipv6_loopback_pop_and_spoofed_connect_req_stays_idle() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use ed25519_dalek::SigningKey;
+    use futures_util::{SinkExt, StreamExt};
+    use hermes_flux_relay_sidecar::identity::{SidecarIdentity, SidecarStateStore};
+    use hermes_flux_relay_sidecar::tunnel::{
+        probe_pop_rtts_with_pins, start_sidecar_with_heartbeat, SidecarConfig,
+        DEFAULT_IDLE_BLACKHOLE_TIMEOUT_MS, DEFAULT_IDLE_HEARTBEAT_MS,
+    };
+    use hermes_relay_protocol::wire::{
+        tunnel_frame::Body, AuthAck, ConnectReq, TunnelFrame,
+    };
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    // 1. Live IPv6 WS101 probe test (binds [::1]:0 when host IPv6 loopback is enabled)
+    if let Ok(v6_pop) = tokio::net::TcpListener::bind("[::1]:0").await {
+        let v6_port = v6_pop.local_addr().unwrap().port();
+        let v6_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = v6_pop.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        while let Some(Ok(_)) = ws.next().await {}
+                    }
+                });
+            }
+        });
+        let rtts = probe_pop_rtts_with_pins(
+            &[("pop-v6".into(), "::1".into(), v6_port)],
+            &HashMap::new(),
+            &[],
+            2000,
+        )
+        .await;
+        assert!(rtts.contains_key("pop-v6"), "IPv6 [::1] WS101 probe must succeed and measure RTT");
+        v6_srv.abort();
+    }
+
+    // 2. Spoofed/unauthorized ConnectReq must return ConnectAck(ok=false) and NOT pin 3s active heartbeats
+    let gw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        loop {
+            let Ok((_s, _)) = gw.accept().await else { break };
+        }
+    });
+
+    let pop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pop_addr = pop.local_addr().unwrap();
+    let pop_task = tokio::spawn(async move {
+        let (stream, _) = pop.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut tx, mut rx) = ws.split();
+        let first = rx.next().await.unwrap().unwrap();
+        let WsMessage::Binary(_) = first else { panic!("expected AuthHello"); };
+        tx.send(WsMessage::Binary(
+            TunnelFrame {
+                version: 1,
+                client_id: String::new(),
+                transport_epoch: 0,
+                body: Some(Body::AuthAck(AuthAck {
+                    ok: true,
+                    pop_id: "pop-idle-test".into(),
+                    error_code: String::new(),
+                })),
+            }
+            .encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+
+        // Send unauthenticated ConnectReq -> sidecar must reject and NOT flip to 3s active heartbeats
+        tx.send(WsMessage::Binary(
+            TunnelFrame {
+                version: 1,
+                client_id: "spoof-cli-1".into(),
+                transport_epoch: 0,
+                body: Some(Body::ConnectReq(ConnectReq {
+                    instance_id: "inst_spoof_hb".into(),
+                    client_pub_key: vec![0x99; 32],
+                    tunnel_kind: "client_admin".into(),
+                })),
+            }
+            .encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+
+        let mut got_reject = false;
+        let mut got_early_ping = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(3600);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, rx.next()).await {
+                Ok(Some(Ok(WsMessage::Binary(raw)))) => {
+                    let tf = TunnelFrame::decode(raw.as_slice()).unwrap();
+                    match tf.body {
+                        Some(Body::ConnectAck(ack)) if !ack.ok => got_reject = true,
+                        Some(Body::PingPong(pp)) if !pp.is_pong => got_early_ping = true,
+                        _ => {}
+                    }
+                }
+                _ => break,
+            }
+        }
+        (got_reject, got_early_ping)
+    });
+
+    let root_sk = SigningKey::from_bytes(&[0x67u8; 32]);
+    let tmp_dir = std::env::temp_dir().join(format!("hermes-l2-spoof-hb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let handle = start_sidecar_with_heartbeat(
+        SidecarConfig {
+            instance_id: "inst_spoof_hb".into(),
+            pop_ws_url: format!("ws://{pop_addr}"),
+            pop_ticket: b"ticket".to_vec(),
+            gateway_addr: gw_addr,
+            identity: Arc::new(SidecarIdentity::generate()),
+            state_store: Arc::new(SidecarStateStore::new(&tmp_dir).unwrap()),
+            root_verifying_key: root_sk.verifying_key(),
+            initial_manifest: None,
+            control_plane_url: None,
+            gateway_token: None,
+        },
+        DEFAULT_IDLE_HEARTBEAT_MS,
+        DEFAULT_IDLE_BLACKHOLE_TIMEOUT_MS,
+    )
+    .await
+    .unwrap();
+
+    let (got_reject, got_early_ping) = tokio::time::timeout(std::time::Duration::from_secs(6), pop_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(got_reject, "spoofed ConnectReq must receive ConnectAck(ok=false)");
+    assert!(!got_early_ping, "spoofed ConnectReq must not trigger 3s active heartbeats");
+
+    handle.shutdown();
+    gw_task.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
