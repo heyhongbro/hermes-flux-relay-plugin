@@ -158,11 +158,12 @@ jobs:
           $venv = Join-Path $env:RUNNER_TEMP "hermes-venv"
           git clone --depth 1 https://github.com/NousResearch/hermes-agent.git $hermesRepo
           uv venv $venv --python 3.12
-          uv pip install --python (Join-Path $venv "Scripts\python.exe") -e $hermesRepo
+          uv pip install --python (Join-Path $venv "Scripts\python.exe") -e $hermesRepo "cryptography>=42.0.0"
       - name: Run full host + real-sidecar verification on Windows
         shell: pwsh
         run: |
           $venv = Join-Path $env:RUNNER_TEMP "hermes-venv"
+          $env:VIRTUAL_ENV = $venv
           $env:PATH = "$(Join-Path $venv 'Scripts');$env:PATH"
           $env:PYTHONUTF8 = "1"
           $env:PYTHONIOENCODING = "utf-8"
