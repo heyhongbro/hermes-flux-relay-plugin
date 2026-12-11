@@ -16,6 +16,13 @@ _DIRECTORY_INIT_PY = '''"""Hermes Agent directory plugin entrypoint for hermes-f
 
 from __future__ import annotations
 
+import sys
+
+_PKG_NAME = f"{__package__ or __name__}.hermes_flux_relay"
+_PKG_PREFIX = f"{_PKG_NAME}."
+for _mod_name in [k for k in list(sys.modules) if k == _PKG_NAME or k.startswith(_PKG_PREFIX)]:
+    sys.modules.pop(_mod_name, None)
+
 from .hermes_flux_relay import SidecarLifecycleManager, register
 
 __all__ = ["register", "SidecarLifecycleManager"]

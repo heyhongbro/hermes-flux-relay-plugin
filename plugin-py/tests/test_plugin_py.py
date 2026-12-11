@@ -1132,6 +1132,80 @@ class PluginPyTests(unittest.TestCase):
                 {"name": "flux_relay", "validate_config": lambda _cfg: True, "docs_url": "https://example.invalid"},
             )
 
+    def test_root_and_dir_plugin_entrypoints_isolate_and_refresh_on_hot_reload(self) -> None:
+        import importlib.util
+        import types
+        from hermes_flux_relay.plugin_install import install_plugin_dir
+
+        repo_root = Path(__file__).resolve().parents[2]
+        stale_sentinel = object()
+        fake_stale_pkg = types.ModuleType("hermes_flux_relay")
+        fake_stale_pkg.register = stale_sentinel  # type: ignore[attr-defined]
+        fake_stale_pkg.SidecarLifecycleManager = object  # type: ignore[attr-defined]
+
+        mod_name = "hermes_flux_relay_hot_reload_root_test"
+        sub_prefix = f"{mod_name}._hermes_flux_relay"
+        orig_global = sys.modules.get("hermes_flux_relay")
+        sys.modules["hermes_flux_relay"] = fake_stale_pkg
+        try:
+            def _load_root():
+                spec = importlib.util.spec_from_file_location(
+                    mod_name,
+                    str(repo_root / "__init__.py"),
+                    submodule_search_locations=[str(repo_root)],
+                )
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+
+            mod1 = _load_root()
+            self.assertIsNot(mod1.register, stale_sentinel)
+            self.assertIs(sys.modules.get("hermes_flux_relay"), fake_stale_pkg)
+            loaded_pkg_1 = sys.modules[sub_prefix]
+
+            mod2 = _load_root()
+            self.assertIsNot(mod2.register, stale_sentinel)
+            loaded_pkg_2 = sys.modules[sub_prefix]
+            self.assertIsNot(loaded_pkg_2, loaded_pkg_1)
+        finally:
+            if orig_global is not None:
+                sys.modules["hermes_flux_relay"] = orig_global
+            else:
+                sys.modules.pop("hermes_flux_relay", None)
+            for key in [k for k in list(sys.modules) if k == mod_name or k.startswith(f"{mod_name}.")]:
+                sys.modules.pop(key, None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hermes_home = Path(tmp) / "hermes-home"
+            hermes_home.mkdir()
+            install_plugin_dir(hermes_home=hermes_home, enable=False)
+            target = hermes_home / "plugins" / "hermes-flux-relay"
+            dir_mod_name = "hermes_flux_relay_hot_reload_dir_test"
+            dir_sub_name = f"{dir_mod_name}.hermes_flux_relay"
+            try:
+                def _load_dir():
+                    spec = importlib.util.spec_from_file_location(
+                        dir_mod_name,
+                        str(target / "__init__.py"),
+                        submodule_search_locations=[str(target)],
+                    )
+                    assert spec is not None and spec.loader is not None
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[dir_mod_name] = mod
+                    spec.loader.exec_module(mod)
+                    return mod
+
+                _load_dir()
+                dir_pkg_1 = sys.modules[dir_sub_name]
+                _load_dir()
+                dir_pkg_2 = sys.modules[dir_sub_name]
+                self.assertIsNot(dir_pkg_2, dir_pkg_1)
+            finally:
+                for key in [k for k in list(sys.modules) if k == dir_mod_name or k.startswith(f"{dir_mod_name}.")]:
+                    sys.modules.pop(key, None)
+
 
 if __name__ == "__main__":
     unittest.main()
