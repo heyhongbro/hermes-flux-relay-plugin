@@ -157,8 +157,10 @@ jobs:
           $hermesRepo = Join-Path $env:RUNNER_TEMP "hermes-agent"
           $venv = Join-Path $env:RUNNER_TEMP "hermes-venv"
           git clone --depth 1 https://github.com/NousResearch/hermes-agent.git $hermesRepo
-          uv venv $venv --python 3.14
-          uv pip install --python (Join-Path $venv "Scripts\python.exe") -e $hermesRepo "cryptography>=42.0.0"
+          $env:UV_PROJECT_ENVIRONMENT = $venv
+          $env:VIRTUAL_ENV = $venv
+          uv sync --project $hermesRepo --frozen --no-dev --python 3.14
+          & (Join-Path $venv "Scripts\python.exe") -c "import cryptography, ruamel.yaml, gateway.config; print('HERMES WINDOWS ENV OK')"
       - name: Run full host + real-sidecar verification on Windows
         shell: pwsh
         run: |
