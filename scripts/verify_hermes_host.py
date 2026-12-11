@@ -453,10 +453,16 @@ def _ensure_real_hermes_platform_stubs_or_imports(
 ) -> tuple[bool, Any]:
     """Ensures gateway.platforms.base / gateway.config exist (real in host mode, stubbed otherwise)."""
     if require_hermes_host:
+        import gateway.config as gateway_cfg  # type: ignore[import-not-found]
         from gateway.config import Platform  # type: ignore[import-not-found]
         from gateway.platforms.base import BasePlatformAdapter  # type: ignore[import-not-found]
 
-        return True, (Platform, BasePlatformAdapter, hermes_home)
+        gw_cfg = None
+        loader = getattr(gateway_cfg, "load_gateway_config", None)
+        if callable(loader):
+            gw_cfg = loader()
+
+        return True, (Platform, BasePlatformAdapter, gw_cfg)
 
     if "gateway.platforms.base" not in sys.modules:
         gateway_mod = types.ModuleType("gateway")
@@ -495,7 +501,7 @@ def _ensure_real_hermes_platform_stubs_or_imports(
     from gateway.config import Platform  # type: ignore[import-not-found]
     from gateway.platforms.base import BasePlatformAdapter  # type: ignore[import-not-found]
 
-    return False, (Platform, BasePlatformAdapter, hermes_home)
+    return False, (Platform, BasePlatformAdapter, None)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -613,6 +619,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 dev_json = json.loads(dev_res.stdout)
                 rev_res = _run_cmd([hermes_bin, "relay", "revoke", "--device-id", "dev_smoke_1"], env=env)
                 rev_json = json.loads(rev_res.stdout)
+                gw_after_res = _run_cmd([hermes_bin, "gateway", "status"], env=env)
+                summary["checks"]["gatewayStatusAfterEnroll"] = gw_after_res.stdout.strip()
                 entry_py = hermes_home / "plugins" / "hermes-flux-relay" / "__init__.py"
             else:
                 import io
@@ -675,7 +683,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     require_hermes_host=bool(args.require_hermes_host),
                     hermes_home=hermes_home,
                 )
-                Platform, BasePlatformAdapter, _ = host_types
+                Platform, BasePlatformAdapter, gw_cfg = host_types
+                if gw_cfg is not None and hasattr(gw_cfg, "platforms"):
+                    summary["checks"]["realGatewayPlatforms"] = [
+                        str(getattr(k, "value", k)) for k in getattr(gw_cfg, "platforms", {}).keys()
+                    ]
 
                 plugin_mod = _load_plugin_module(entry_py)
                 platforms_reg: Dict[str, Dict[str, Any]] = {}
