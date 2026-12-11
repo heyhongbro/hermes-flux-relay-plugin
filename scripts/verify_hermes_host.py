@@ -424,7 +424,7 @@ def _run_cmd(
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=120,
+        timeout=300,
     )
     if res.returncode != 0:
         raise RuntimeError(

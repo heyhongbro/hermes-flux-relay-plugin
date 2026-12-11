@@ -62,17 +62,19 @@ def _run_hermes_cli(
     env: Dict[str, str],
     *,
     allow_encoding: bool,
+    timeout_sec: int = 240,
 ) -> Any:
     if allow_encoding:
         try:
             return runner(
                 cmd,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=30,
+                timeout=timeout_sec,
             )
         except TypeError:
             pass
@@ -81,7 +83,7 @@ def _run_hermes_cli(
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=timeout_sec,
     )
 
 
