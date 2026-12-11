@@ -902,7 +902,7 @@ async fn l2_failover_authack_failure_triggers_backoff_without_busy_spin() {
                 let Ok(ws) = tokio_tungstenite::accept_async(stream).await else { return };
                 let (mut tx, mut rx) = ws.split();
                 if let Some(Ok(WsMessage::Binary(_))) = rx.next().await {
-                    let ok = cnt >= 2;
+                    let ok = cnt >= 3;
                     let ack = TunnelFrame {
                         version: 1,
                         client_id: String::new(),
@@ -940,7 +940,10 @@ async fn l2_failover_authack_failure_triggers_backoff_without_busy_spin() {
     });
 
     let root_sk = SigningKey::from_bytes(&[0x66u8; 32]);
-    let now = 1_700_000_000_000u64;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     let m = PopManifest {
         manifest_version: 1,
         issued_at_ms: now - 1000,
@@ -976,14 +979,14 @@ async fn l2_failover_authack_failure_triggers_backoff_without_busy_spin() {
     .unwrap();
 
     for _ in 0..80 {
-        if attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+        if attempts.load(std::sync::atomic::Ordering::SeqCst) >= 3 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let elapsed = t_start.elapsed();
-    assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2);
-    assert!(elapsed >= std::time::Duration::from_millis(650), "AuthAck failure must back off >= 650ms, elapsed {elapsed:?}");
+    assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+    assert!(elapsed >= std::time::Duration::from_millis(700), "AuthAck failover failure must back off >= 700ms, elapsed {elapsed:?}");
     sup.shutdown();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
