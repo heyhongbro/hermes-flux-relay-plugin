@@ -483,13 +483,13 @@ def _ensure_real_hermes_platform_stubs_or_imports(
             def __init__(self, config: Any = None, platform: Any = None) -> None:
                 self.config = config
                 self.platform = platform
-                self.connected = False
+                self._running = False
 
             def _mark_connected(self) -> None:
-                self.connected = True
+                self._running = True
 
             def _mark_disconnected(self) -> None:
-                self.connected = False
+                self._running = False
 
         gateway_cfg_mod.Platform = StubPlatform  # type: ignore[attr-defined]
         gateway_base_mod.BasePlatformAdapter = StubBasePlatformAdapter  # type: ignore[attr-defined]
@@ -732,7 +732,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
                     if sidecar_bin is not None:
                         assert asyncio.run(adapter.connect()) is True
-                        assert adapter.connected is True
+                        assert bool(getattr(adapter, "_running", False)) is True
                         assert plat_info["is_connected"](stub_cfg) is True
 
                         _wait_until(
@@ -778,7 +778,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         assert plat_info["is_connected"](stub_cfg) is True
 
                         asyncio.run(adapter.disconnect())
-                        assert adapter.connected is False
+                        assert bool(getattr(adapter, "_running", False)) is False
                         assert plat_info["is_connected"](stub_cfg) is False
                         assert mgr.process is None
 
