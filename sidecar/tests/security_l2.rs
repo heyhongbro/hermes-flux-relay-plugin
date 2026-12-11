@@ -866,6 +866,8 @@ fn l2_adaptive_heartbeat_jitter_and_spki_pin_builders() {
 
 #[tokio::test]
 async fn l2_failover_authack_failure_triggers_backoff_without_busy_spin() {
+    use std::sync::Arc;
+
     use ed25519_dalek::SigningKey;
     use futures_util::{SinkExt, StreamExt};
     use hermes_flux_relay_sidecar::identity::{SidecarIdentity, SidecarStateStore};
