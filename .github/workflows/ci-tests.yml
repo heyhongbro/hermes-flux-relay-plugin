@@ -150,14 +150,14 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-          python-version: '3.12'
+          python-version: '3.14'
       - name: Install native Windows hermes-agent in isolated venv outside repo
         shell: pwsh
         run: |
           $hermesRepo = Join-Path $env:RUNNER_TEMP "hermes-agent"
           $venv = Join-Path $env:RUNNER_TEMP "hermes-venv"
           git clone --depth 1 https://github.com/NousResearch/hermes-agent.git $hermesRepo
-          uv venv $venv --python 3.12
+          uv venv $venv --python 3.14
           uv pip install --python (Join-Path $venv "Scripts\python.exe") -e $hermesRepo "cryptography>=42.0.0"
       - name: Run full host + real-sidecar verification on Windows
         shell: pwsh
