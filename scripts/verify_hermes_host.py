@@ -564,9 +564,30 @@ def main(argv: Optional[List[str]] = None) -> int:
                     assert not val_parsed.get("warnings"), f"plugins validate emitted warnings: {val_parsed.get('warnings')}"
                 summary["checks"]["pluginsValidate"] = val_parsed
 
-                _run_cmd([hermes_bin, "plugins", "install", str(plugin_dir), "--enable"], env=env)
+                py_pkg_root = str(plugin_dir / "plugin-py")
+                if py_pkg_root not in sys.path:
+                    sys.path.insert(0, py_pkg_root)
+                from hermes_flux_relay.plugin_install import install_plugin_dir  # noqa: E402
+
+                inst_res = install_plugin_dir(
+                    hermes_home=hermes_home,
+                    enable=True,
+                    hermes_bin=hermes_bin,
+                )
+                assert inst_res["ok"] is True, f"install_plugin_dir failed: {inst_res}"
+                assert inst_res["pluginEnabled"] is True, f"hermes plugins enable failed: {inst_res}"
                 installed_dir = hermes_home / "plugins" / "hermes-flux-relay"
                 assert (installed_dir / "plugin.yaml").is_file(), "installed plugin.yaml missing"
+
+                val_inst_res = _run_cmd(
+                    [hermes_bin, "plugins", "validate", str(installed_dir), "--json"],
+                    env=env,
+                )
+                val_inst_parsed = json.loads(val_inst_res.stdout) if val_inst_res.stdout.strip().startswith("{") else {"raw": val_inst_res.stdout.strip()}
+                if isinstance(val_inst_parsed, dict) and "ok" in val_inst_parsed:
+                    assert val_inst_parsed["ok"] is True, f"installed plugins validate not ok: {val_inst_parsed}"
+                    assert not val_inst_parsed.get("warnings"), f"installed plugins validate emitted warnings: {val_inst_parsed.get('warnings')}"
+                summary["checks"]["installedPluginsValidate"] = val_inst_parsed
 
                 help_res = _run_cmd([hermes_bin, "relay", "--help"], env=env)
                 for subcmd in ("login", "up", "status", "devices", "revoke"):
