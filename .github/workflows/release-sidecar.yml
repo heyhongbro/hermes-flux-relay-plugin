@@ -131,3 +131,12 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*
+      - name: Trigger website deploy hook
+        env:
+          WEBSITE_DEPLOY_HOOK: ${{ secrets.WEBSITE_DEPLOY_HOOK || '' }}
+        run: |
+          if [ -z "$WEBSITE_DEPLOY_HOOK" ]; then
+            echo "WEBSITE_DEPLOY_HOOK secret not configured; skipping website deploy trigger."
+            exit 0
+          fi
+          curl -fsSL -X POST "$WEBSITE_DEPLOY_HOOK"
