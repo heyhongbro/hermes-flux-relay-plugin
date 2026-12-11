@@ -40,7 +40,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install runtime and build dependencies
-        run: pip install --upgrade pip build cryptography
+        run: python -m pip install --upgrade pip build cryptography
       - name: Run L2 + L3 Python plugin tests
         working-directory: plugin-py
         run: python -m unittest discover -s tests -v
@@ -112,6 +112,25 @@ jobs:
             --entrypoint bash \
             -v "$PWD:/plugin:ro" \
             -v "$PWD/.ci-sidecar:/sidecar:ro" \
-            -e HERMES_HOME=/tmp/hermes-home \
             "nousresearch/hermes-agent:${{ matrix.hermes-tag }}" \
-            -lc "python3 /plugin/scripts/verify_hermes_host.py --plugin-dir /plugin --sidecar-bin /sidecar/hermes-flux-relay-sidecar --require-hermes-host"
+            -lc '
+              set -euo pipefail
+              id
+              HERMES_BIN="$(command -v hermes)"
+              echo "hermes_bin=$HERMES_BIN"
+              HERMES_PY=""
+              for cand in /opt/hermes/venv/bin/python /opt/hermes/.venv/bin/python; do
+                if [ -x "$cand" ]; then HERMES_PY="$cand"; break; fi
+              done
+              if [ -z "$HERMES_PY" ]; then
+                SHEBANG="$(head -n 1 "$HERMES_BIN" | sed "s/^#!//")"
+                HERMES_PY="${SHEBANG%% *}"
+              fi
+              echo "hermes_py=$HERMES_PY"
+              CMD="\"$HERMES_PY\" /plugin/scripts/verify_hermes_host.py --plugin-dir /plugin --sidecar-bin /sidecar/hermes-flux-relay-sidecar --require-hermes-host"
+              if [ "$(id -u)" = "0" ] && id -u hermes >/dev/null 2>&1; then
+                exec su -s /bin/bash hermes -c "$CMD"
+              else
+                exec bash -lc "$CMD"
+              fi
+            '

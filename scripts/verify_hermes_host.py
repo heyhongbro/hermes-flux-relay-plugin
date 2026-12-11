@@ -16,6 +16,7 @@ import http.server
 import importlib.util
 import json
 import os
+import secrets
 import shutil
 import socket
 import struct
@@ -244,13 +245,13 @@ class MockWsPopServer:
 
 
 class FixtureState:
-    def __init__(self, pop_port: int) -> None:
+    def __init__(self, pop_port: int, pop_ticket: bytes) -> None:
         self.install_id = "gw_host_verify_001"
         self.canonical_instance_id = "inst_host_verify_001"
-        self.pre_auth_key = "hf_pre_host_verify_secret_999"
-        self.session_token = "sess_host_verify_secret_888"
+        self.pre_auth_key = f"hf_pre_{secrets.token_hex(8)}"
+        self.session_token = f"sess_{secrets.token_hex(8)}"
         self.pop_id = "pop-local-1"
-        self.pop_ticket = b"pop_ticket_verify_001"
+        self.pop_ticket = pop_ticket
         self.root_sk = Ed25519PrivateKey.generate()
         self.root_vk_hex = (
             self.root_sk.public_key()
@@ -269,8 +270,8 @@ class FixtureState:
         self.revoked_devices: List[str] = []
 
 
-def _start_fixtures(pop_port: int) -> tuple[http.server.ThreadingHTTPServer, str, http.server.ThreadingHTTPServer, str, FixtureState]:
-    state = FixtureState(pop_port)
+def _start_fixtures(pop_port: int, pop_ticket: bytes) -> tuple[http.server.ThreadingHTTPServer, str, http.server.ThreadingHTTPServer, str, FixtureState]:
+    state = FixtureState(pop_port, pop_ticket)
 
     class GatewayHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -455,26 +456,6 @@ def _ensure_real_hermes_platform_stubs_or_imports(
         from gateway.config import Platform  # type: ignore[import-not-found]
         from gateway.platforms.base import BasePlatformAdapter  # type: ignore[import-not-found]
 
-        # Best-effort trigger real PluginManager so Platform("flux_relay") registers cleanly.
-        try:
-            from hermes_cli import plugins as hermes_plugins  # type: ignore[import-not-found]
-
-            for attr in ("get_plugin_manager", "PluginManager"):
-                factory = getattr(hermes_plugins, attr, None)
-                if callable(factory):
-                    pm = factory()
-                    for loader_name in ("load_all", "load_plugins", "discover_and_load", "load"):
-                        loader = getattr(pm, loader_name, None)
-                        if callable(loader):
-                            try:
-                                loader()
-                            except TypeError:
-                                continue
-                            break
-                    break
-        except Exception as exc:  # noqa: BLE001
-            print(f"[verify_hermes_host] Note: PluginManager preload skipped ({exc})", file=sys.stderr)
-
         return True, (Platform, BasePlatformAdapter, hermes_home)
 
     if "gateway.platforms.base" not in sys.modules:
@@ -538,8 +519,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.require_hermes_host and not hermes_bin:
         raise RuntimeError("--require-hermes-host set, but `hermes` CLI is not on PATH")
 
-    ws_pop = MockWsPopServer(pop_id="pop-local-1", expected_ticket=b"pop_ticket_verify_001")
-    gw_srv, gw_addr, cp_srv, cp_addr, state = _start_fixtures(ws_pop.port)
+    pop_ticket = secrets.token_bytes(16)
+    ws_pop = MockWsPopServer(pop_id="pop-local-1", expected_ticket=pop_ticket)
+    gw_srv, gw_addr, cp_srv, cp_addr, state = _start_fixtures(ws_pop.port, pop_ticket)
     summary: Dict[str, Any] = {
         "ok": False,
         "requireHermesHost": bool(args.require_hermes_host),
@@ -576,7 +558,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     [hermes_bin, "plugins", "validate", str(plugin_dir), "--install-deps", "--json"],
                     env=env,
                 )
-                summary["checks"]["pluginsValidate"] = json.loads(val_res.stdout) if val_res.stdout.strip().startswith("{") else val_res.stdout.strip()
+                val_parsed = json.loads(val_res.stdout) if val_res.stdout.strip().startswith("{") else {"raw": val_res.stdout.strip()}
+                if isinstance(val_parsed, dict) and "ok" in val_parsed:
+                    assert val_parsed["ok"] is True, f"plugins validate not ok: {val_parsed}"
+                    assert not val_parsed.get("warnings"), f"plugins validate emitted warnings: {val_parsed.get('warnings')}"
+                summary["checks"]["pluginsValidate"] = val_parsed
 
                 _run_cmd([hermes_bin, "plugins", "install", str(plugin_dir), "--enable"], env=env)
                 installed_dir = hermes_home / "plugins" / "hermes-flux-relay"
