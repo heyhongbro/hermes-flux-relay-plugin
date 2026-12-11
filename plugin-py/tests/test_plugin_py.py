@@ -1061,6 +1061,77 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(saved["instance_id"], "inst_canonical_existing")
             self.assertEqual(saved["gateway_install_id"], "install_canonical_9876")
 
+    def test_register_platform_compat_drops_unsupported_optional_metadata_on_older_hermes(self) -> None:
+        from hermes_flux_relay import _register_platform_compat, register
+
+        captured: dict = {}
+
+        def legacy_platform_entry(
+            *,
+            name,
+            label,
+            adapter_factory,
+            check_fn,
+            validate_config=None,
+            is_connected=None,
+            env_enablement_fn=None,
+            install_hint="",
+            platform_hint="",
+            emoji="",
+        ):
+            captured.update(
+                {
+                    "name": name,
+                    "label": label,
+                    "adapter_factory": adapter_factory,
+                    "check_fn": check_fn,
+                    "validate_config": validate_config,
+                    "is_connected": is_connected,
+                    "env_enablement_fn": env_enablement_fn,
+                    "install_hint": install_hint,
+                    "platform_hint": platform_hint,
+                    "emoji": emoji,
+                }
+            )
+
+        class LegacyHostRegistry:
+            def __init__(self) -> None:
+                self.cli_calls = []
+                self.unload_cbs = []
+
+            def register_platform(self, **kwargs) -> None:
+                legacy_platform_entry(**kwargs)
+
+            def register_cli_command(self, **kwargs) -> None:
+                self.cli_calls.append(kwargs)
+
+            def on_unload(self, cb) -> None:
+                self.unload_cbs.append(cb)
+
+        reg = LegacyHostRegistry()
+        mgr = register(reg)
+        self.assertEqual(captured["name"], "flux_relay")
+        self.assertTrue(captured["install_hint"])
+        self.assertTrue(captured["platform_hint"])
+        self.assertEqual(captured["emoji"], "🔐")
+        self.assertTrue(callable(captured["is_connected"]))
+        self.assertTrue(callable(captured["env_enablement_fn"]))
+        self.assertEqual(len(reg.cli_calls), 1)
+        self.assertEqual(reg.cli_calls[0]["name"], "relay")
+        self.assertEqual(len(reg.unload_cbs), 1)
+        mgr.on_gateway_shutdown()
+
+        # Core/unrelated TypeErrors must not be swallowed.
+        class BrokenCoreRegistry:
+            def register_platform(self, **kwargs) -> None:
+                raise TypeError("legacy_platform_entry() got an unexpected keyword argument 'validate_config'")
+
+        with self.assertRaises(TypeError):
+            _register_platform_compat(
+                BrokenCoreRegistry(),
+                {"name": "flux_relay", "validate_config": lambda _cfg: True, "docs_url": "https://example.invalid"},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

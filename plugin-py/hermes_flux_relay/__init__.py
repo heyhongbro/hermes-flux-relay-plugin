@@ -280,28 +280,63 @@ class SidecarLifecycleManager:
                 proc.wait(timeout=2)
 
 
+_OPTIONAL_PLATFORM_METADATA_KEYS = (
+    "dashboard_description",
+    "docs_url",
+    "platform_hint",
+    "emoji",
+)
+
+
+def _register_platform_compat(registry: Any, kwargs: Dict[str, Any]) -> None:
+    """Calls ``register_platform`` while shedding optional display kwargs rejected by older hosts."""
+    pending = dict(kwargs)
+    while True:
+        try:
+            registry.register_platform(**pending)
+            return
+        except TypeError as exc:
+            msg = str(exc)
+            if "unexpected keyword argument" not in msg:
+                raise
+            bad_key = next(
+                (
+                    key
+                    for key in _OPTIONAL_PLATFORM_METADATA_KEYS
+                    if key in pending and (f"'{key}'" in msg or f'"{key}"' in msg)
+                ),
+                None,
+            )
+            if bad_key is None:
+                raise
+            pending.pop(bad_key)
+
+
 def register(registry: Any) -> SidecarLifecycleManager:
     """Registers official Hermes Gateway platform adapter, CLI command, and unload cleanup."""
     mgr = SidecarLifecycleManager(watch_interval_sec=2.0)
     if hasattr(registry, "register_platform"):
-        registry.register_platform(
-            name=PLATFORM_NAME,
-            label=PLATFORM_LABEL,
-            adapter_factory=lambda cfg: build_relay_adapter(cfg, mgr),
-            check_fn=check_requirements,
-            validate_config=validate_config,
-            is_connected=lambda cfg: is_connected_check(cfg, mgr),
-            env_enablement_fn=env_enablement,
-            dashboard_description=(
-                "Zero-trust E2EE relay tunnel (Noise IK + Rust sidecar) for remote Hermes Flux clients."
-            ),
-            docs_url="https://github.com/heyhongbro/hermes-flux-relay-plugin",
-            install_hint="Run `hermes relay login` or `hermes relay up --auth-key-stdin` to enroll this gateway.",
-            platform_hint=(
-                "Hermes Flux Relay is a transparent E2EE tunnel transport carrying JSON-RPC/WS "
-                "traffic to remote Hermes Flux clients."
-            ),
-            emoji="🔐",
+        _register_platform_compat(
+            registry,
+            {
+                "name": PLATFORM_NAME,
+                "label": PLATFORM_LABEL,
+                "adapter_factory": lambda cfg: build_relay_adapter(cfg, mgr),
+                "check_fn": check_requirements,
+                "validate_config": validate_config,
+                "is_connected": lambda cfg: is_connected_check(cfg, mgr),
+                "env_enablement_fn": env_enablement,
+                "dashboard_description": (
+                    "Zero-trust E2EE relay tunnel (Noise IK + Rust sidecar) for remote Hermes Flux clients."
+                ),
+                "docs_url": "https://github.com/heyhongbro/hermes-flux-relay-plugin",
+                "install_hint": "Run `hermes relay login` or `hermes relay up --auth-key-stdin` to enroll this gateway.",
+                "platform_hint": (
+                    "Hermes Flux Relay is a transparent E2EE tunnel transport carrying JSON-RPC/WS "
+                    "traffic to remote Hermes Flux clients."
+                ),
+                "emoji": "🔐",
+            },
         )
     if hasattr(registry, "register_cli_command"):
         registry.register_cli_command(
