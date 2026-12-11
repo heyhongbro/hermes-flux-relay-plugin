@@ -830,6 +830,135 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
             gw_srv.shutdown()
             gw_srv.server_close()
 
+    def test_l3_preferred_pop_and_region_propagate_through_cli_up_and_serve(self) -> None:
+        class GatewayHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/api/status":
+                    body = json.dumps({"overall": "ok", "install_id": "gw_pref_l3"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002, ARG002
+                return
+
+        class ControlPlaneHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length) if length > 0 else b"{}"
+                if self.path == "/v1/auth/pre-auth-keys/exchange":
+                    body = json.dumps(
+                        {
+                            "ok": True,
+                            "instanceId": "inst_pref_l3",
+                            "popManifestB64": "AQID",
+                            "rootPubKeyHex": "11" * 32,
+                            "sessionToken": "gw_tok_pref_l3",
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002, ARG002
+                return
+
+        gw_srv, gw_addr = _start_loopback_http_server(GatewayHandler)
+        cp_srv, cp_addr = _start_loopback_http_server(ControlPlaneHandler)
+        spawned_envs: list[dict[str, str]] = []
+
+        class StubProc:
+            def __init__(self, cmd, env=None) -> None:  # noqa: ARG002
+                self.pid = 4242
+                spawned_envs.append(dict(env or {}))
+
+            def wait(self, timeout=None):  # noqa: ARG002
+                return 0
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                hermes_home = tmp_path / "hermes-home"
+                hermes_home.mkdir()
+                state_dir = tmp_path / "relay-state"
+                fake_bin = tmp_path / "hermes-flux-relay-sidecar"
+                fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(tmp_path),
+                        "USERPROFILE": str(tmp_path),
+                        "HERMES_HOME": str(hermes_home),
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("HERMES_RELAY_PREFERRED_POP", None)
+                    os.environ.pop("HERMES_RELAY_PREFERRED_REGION", None)
+
+                    out_up = io.StringIO()
+                    rc_up = run_cli(
+                        [
+                            "--control-plane",
+                            f"http://{cp_addr}",
+                            "--state-dir",
+                            str(state_dir),
+                            "up",
+                            "--gateway-addr",
+                            gw_addr,
+                            "--auth-key-stdin",
+                            "--no-install-plugin",
+                            "--start",
+                            "--sidecar-bin",
+                            str(fake_bin),
+                            "--preferred-pop",
+                            "pop-cn-1",
+                            "--preferred-region",
+                            "cn",
+                        ],
+                        stdin=io.StringIO("hf_pre_pref_l3\n"),
+                        stdout=out_up,
+                        popen_fn=StubProc,
+                    )
+                    self.assertEqual(rc_up, 0)
+                    res_up = json.loads(out_up.getvalue())
+                    self.assertTrue(res_up["started"])
+                    self.assertEqual(spawned_envs[-1].get("HERMES_RELAY_PREFERRED_POP"), "pop-cn-1")
+                    self.assertEqual(spawned_envs[-1].get("HERMES_RELAY_PREFERRED_REGION"), "cn")
+
+                    rc_serve = run_cli(
+                        [
+                            "--state-dir",
+                            str(state_dir),
+                            "serve",
+                            "--gateway-addr",
+                            gw_addr,
+                            "--sidecar-bin",
+                            str(fake_bin),
+                            "--preferred-pop",
+                            "pop-cn-2",
+                            "--preferred-region",
+                            "ap",
+                        ],
+                        popen_fn=StubProc,
+                    )
+                    self.assertEqual(rc_serve, 0)
+                    self.assertEqual(spawned_envs[-1].get("HERMES_RELAY_PREFERRED_POP"), "pop-cn-2")
+                    self.assertEqual(spawned_envs[-1].get("HERMES_RELAY_PREFERRED_REGION"), "ap")
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+            cp_srv.shutdown()
+            cp_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

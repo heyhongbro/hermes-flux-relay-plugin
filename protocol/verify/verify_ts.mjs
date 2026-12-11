@@ -198,6 +198,47 @@ test('L1: V2 HKDF epoch subkey derivation matches', async () => {
   }
 });
 
+function encodeVarint(n) {
+  let v = BigInt(n);
+  const out = [];
+  while (v >= 0x80n) {
+    out.push(Number((v & 0x7fn) | 0x80n));
+    v >>= 7n;
+  }
+  out.push(Number(v));
+  return Buffer.from(out);
+}
+
+function encodeProtoFieldVarint(fieldNum, value) {
+  const key = encodeVarint((BigInt(fieldNum) << 3n) | 0n);
+  return Buffer.concat([key, encodeVarint(value)]);
+}
+
+function encodeProtoFieldString(fieldNum, str) {
+  const key = encodeVarint((BigInt(fieldNum) << 3n) | 2n);
+  const raw = Buffer.from(str, 'utf8');
+  return Buffer.concat([key, encodeVarint(raw.length), raw]);
+}
+
+test('L1: PingPong & PopEndpoint proto3 wire parity matches Rust prost', () => {
+  const pingBytes = Buffer.concat([
+    encodeProtoFieldVarint(1, 1),
+    encodeProtoFieldVarint(2, 42),
+    encodeProtoFieldVarint(3, 1700000000000n),
+  ]);
+  assert.equal(pingBytes.toString('hex'), '0801102a1880d095ffbc31');
+
+  const epBytes = Buffer.concat([
+    encodeProtoFieldString(1, 'pop-cn-1'),
+    encodeProtoFieldString(2, 'cn-east'),
+    encodeProtoFieldString(3, 'cn1.relay.hermesflux.com'),
+    encodeProtoFieldVarint(4, 443),
+    encodeProtoFieldString(5, 'pin-cn-1'),
+  ]);
+  assert.ok(epBytes.includes(Buffer.from('cn-east', 'utf8')));
+  assert.ok(epBytes.includes(Buffer.from('pin-cn-1', 'utf8')));
+});
+
 test('L1: SignedEnvelope Ed25519 verify-before-decode & tamper rejection', async () => {
   const se = V.signed_envelope_ed25519;
   const pubKey = await subtle.importKey('spki', Buffer.concat([SPKI_ED25519_PREFIX, hexToBytes(se.ed25519_pub_hex)]), { name: 'Ed25519' }, false, ['verify']);

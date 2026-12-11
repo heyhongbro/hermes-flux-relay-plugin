@@ -9,9 +9,11 @@ use hermes_relay_protocol::{
     prologue::{encode_prologue, PrologueFields},
     wire::{
         decode_length_prefixed, encode_length_prefixed, substream_frame, tunnel_frame,
-        ControlCommand, HttpReqHead, PopManifest, SignedEnvelope, SubstreamFrame, TunnelFrame,
+        CmdMigratePop, ControlCommand, DelegatedSigningKey, HttpReqHead, PingPong, PopEndpoint,
+        PopManifest, SignedEnvelope, SubstreamFrame, TunnelFrame,
     },
-    DOMAIN_CONTROL_CMD, DOMAIN_POP_MANIFEST, MAX_NOISE_PLAINTEXT_LEN,
+    DOMAIN_CONTROL_CMD, DOMAIN_POP_MANIFEST, MAX_NOISE_PLAINTEXT_LEN, WS_CLOSE_AUTH_FAILED,
+    WS_CLOSE_CREDIT_VIOLATION, WS_CLOSE_DEVICE_REVOKED, WS_CLOSE_SESSION_DISPLACED,
 };
 use prost::Message;
 use serde::Deserialize;
@@ -304,4 +306,84 @@ fn l1_golden_vectors_and_negative_guards() {
     };
     let framed = encode_length_prefixed(&sf).unwrap();
     assert_eq!(decode_length_prefixed::<SubstreamFrame>(&framed).unwrap(), sf);
+}
+
+#[test]
+fn l1_pop_manifest_region_pin_pingpong_and_close_codes_parity() {
+    let close_codes = [
+        WS_CLOSE_AUTH_FAILED,
+        WS_CLOSE_DEVICE_REVOKED,
+        WS_CLOSE_SESSION_DISPLACED,
+        WS_CLOSE_CREDIT_VIOLATION,
+    ];
+    for (idx, &code) in close_codes.iter().enumerate() {
+        assert!((4000..=4999).contains(&code), "close code {code} must be in 4000..=4999");
+        assert!(
+            close_codes[idx + 1..].iter().all(|&other| other != code),
+            "duplicate WS close code {code}"
+        );
+    }
+
+    let ping = PingPong {
+        is_pong: true,
+        nonce: 42,
+        timestamp_ms: 1_700_000_000_000,
+    };
+    let ping_bytes = ping.encode_to_vec();
+    assert_eq!(
+        hex::encode(&ping_bytes),
+        "0801102a1880d095ffbc31",
+        "canonical proto3 wire encoding mismatch for PingPong"
+    );
+    assert_eq!(PingPong::decode(ping_bytes.as_slice()).unwrap(), ping);
+
+    let endpoint = PopEndpoint {
+        pop_id: "pop-cn-1".into(),
+        region_id: "cn-east".into(),
+        wss_host: "cn1.relay.hermesflux.com".into(),
+        port: 443,
+        spki_pin_sha256: "pin-cn-1".into(),
+    };
+    let manifest_sk = ed25519_dalek::SigningKey::from_bytes(&[0x55u8; 32]);
+    let manifest = PopManifest {
+        manifest_version: 7,
+        issued_at_ms: 1_700_000_000_000,
+        expires_at_ms: 1_800_000_000_000,
+        pops: vec![endpoint.clone()],
+        cmd_signing_keys: vec![DelegatedSigningKey {
+            key_id: "kms-1".into(),
+            ed25519_pub_key: vec![0x66u8; 32],
+            not_before_ms: 1_699_000_000_000,
+            expires_at_ms: 1_850_000_000_000,
+        }],
+    };
+    let manifest_env = sign_envelope(
+        &manifest_sk,
+        "root-1",
+        DOMAIN_POP_MANIFEST,
+        manifest.encode_to_vec(),
+    );
+    let decoded_manifest: PopManifest =
+        verify_and_decode(&manifest_sk.verifying_key(), DOMAIN_POP_MANIFEST, &manifest_env).unwrap();
+    assert_eq!(decoded_manifest.pops, vec![endpoint]);
+
+    let cmd = ControlCommand {
+        instance_id: "inst_cn".into(),
+        gw_pub_key: vec![0x77u8; 32],
+        cmd_epoch: 9,
+        issued_at_ms: 1_700_000_000_000,
+        expires_at_ms: 1_700_000_060_000,
+        command: Some(command_type_alias(CmdMigratePop {
+            target_pop_id: "pop-cn-1".into(),
+            deadline_sec: 15,
+            jitter_max_ms: 8500,
+            reason: "rebalance".into(),
+        })),
+    };
+    let encoded_cmd = cmd.encode_to_vec();
+    assert_eq!(ControlCommand::decode(encoded_cmd.as_slice()).unwrap(), cmd);
+}
+
+fn command_type_alias(cmd: CmdMigratePop) -> hermes_relay_protocol::wire::control_command::Command {
+    hermes_relay_protocol::wire::control_command::Command::MigratePop(cmd)
 }

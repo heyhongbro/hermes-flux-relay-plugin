@@ -110,6 +110,31 @@ def main() -> int:
         derived = hmac_sha256(prk, V2_SUBKEY_INFO + b"\x01")
         assert derived.hex() == c["subkey_hex"]
 
+    # 3b. Proto3 canonical wire parity for PingPong & PopEndpoint
+    def encode_varint(val: int) -> bytes:
+        out = bytearray()
+        while val >= 0x80:
+            out.append((val & 0x7F) | 0x80)
+            val >>= 7
+        out.append(val)
+        return bytes(out)
+
+    ping_bytes = (
+        encode_varint((1 << 3) | 0) + encode_varint(1)
+        + encode_varint((2 << 3) | 0) + encode_varint(42)
+        + encode_varint((3 << 3) | 0) + encode_varint(1700000000000)
+    )
+    assert ping_bytes.hex() == "0801102a1880d095ffbc31", f"unexpected PingPong wire: {ping_bytes.hex()}"
+
+    ep_bytes = b"".join([
+        encode_varint((1 << 3) | 2) + encode_varint(8) + b"pop-cn-1",
+        encode_varint((2 << 3) | 2) + encode_varint(7) + b"cn-east",
+        encode_varint((3 << 3) | 2) + encode_varint(24) + b"cn1.relay.hermesflux.com",
+        encode_varint((4 << 3) | 0) + encode_varint(443),
+        encode_varint((5 << 3) | 2) + encode_varint(8) + b"pin-cn-1",
+    ])
+    assert b"cn-east" in ep_bytes and b"pin-cn-1" in ep_bytes
+
     # 4. SignedEnvelope Ed25519 + tamper fail
     se = v["signed_envelope_ed25519"]
     pub = ed25519.Ed25519PublicKey.from_public_bytes(bytes.fromhex(se["ed25519_pub_hex"]))

@@ -545,3 +545,229 @@ fn l2_tuf_resolves_ip_non_443_as_ws_while_keeping_443_wss() {
     );
     std::env::remove_var("HERMES_RELAY_INSECURE_WS_TEST");
 }
+
+#[test]
+fn l2_tuf_retains_region_and_spki_pin_and_rejects_expired_manifest() {
+    let root_sk = SigningKey::from_bytes(&[0x39u8; 32]);
+    let gw_pub = [0x48u8; 32];
+    let now = 1_700_000_000_000u64;
+
+    let mut tuf = TufVerifier::new(
+        root_sk.verifying_key(),
+        "inst_region_pin".into(),
+        gw_pub,
+        AntiRollbackState::default(),
+    );
+    let manifest = PopManifest {
+        manifest_version: 3,
+        issued_at_ms: now - 1000,
+        expires_at_ms: now + 60_000,
+        pops: vec![
+            PopEndpoint {
+                pop_id: "pop-us-1".into(),
+                region_id: "us-west".into(),
+                wss_host: "us1.relay.hermesflux.com".into(),
+                port: 443,
+                spki_pin_sha256: "pin-us-1".into(),
+            },
+            PopEndpoint {
+                pop_id: "pop-cn-1".into(),
+                region_id: "cn-east".into(),
+                wss_host: "cn1.relay.hermesflux.com".into(),
+                port: 443,
+                spki_pin_sha256: "pin-cn-1".into(),
+            },
+        ],
+        cmd_signing_keys: vec![],
+    };
+    let env = sign_envelope(&root_sk, "root-1", DOMAIN_POP_MANIFEST, manifest.encode_to_vec());
+    tuf.apply_manifest(&env, now).unwrap();
+
+    assert_eq!(tuf.pop_region("pop-us-1"), Some("us-west"));
+    assert_eq!(tuf.pop_region("pop-cn-1"), Some("cn-east"));
+    assert_eq!(tuf.pop_pin("pop-us-1"), Some("pin-us-1"));
+    assert_eq!(tuf.pop_pin("pop-cn-1"), Some("pin-cn-1"));
+    assert_eq!(tuf.pop_region("pop-unknown"), None);
+
+    let expired = PopManifest {
+        manifest_version: 4,
+        issued_at_ms: now - 10_000,
+        expires_at_ms: now - 1,
+        pops: vec![],
+        cmd_signing_keys: vec![],
+    };
+    let expired_env = sign_envelope(&root_sk, "root-1", DOMAIN_POP_MANIFEST, expired.encode_to_vec());
+    assert!(tuf.apply_manifest(&expired_env, now).is_err());
+}
+
+#[test]
+fn l2_hysteresis_and_warmup_sample_median_boundaries() {
+    use hermes_flux_relay_sidecar::tunnel::{median_probe_samples, should_migrate_by_hysteresis};
+
+    assert_eq!(median_probe_samples(&[]), None);
+    assert_eq!(median_probe_samples(&[42]), Some(42));
+    assert_eq!(median_probe_samples(&[900, 120, 60]), Some(120));
+    assert_eq!(median_probe_samples(&[800, 50, 90, 70]), Some(70));
+
+    // Hysteresis: must improve by >= 50ms AND be <= 65% of current RTT
+    assert!(should_migrate_by_hysteresis(200, 130));
+    assert!(!should_migrate_by_hysteresis(200, 131));
+    assert!(should_migrate_by_hysteresis(100, 50));
+    assert!(!should_migrate_by_hysteresis(100, 51));
+    assert!(!should_migrate_by_hysteresis(60, 15));
+}
+
+#[tokio::test]
+async fn l2_request_pop_assignment_with_hints_forwards_preferred_and_region() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let cp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = cp.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.contains("\"preferred_pop_id\":\"pop-cn-1\""), "req missing preferred_pop_id: {req}");
+        assert!(req.contains("\"region_hint\":\"cn\""), "req missing region_hint: {req}");
+        assert!(req.contains("\"pop-us-1\""), "req missing exclude_pop_ids entry: {req}");
+        let body = serde_json::json!({
+            "primaryPop": {"popId": "pop-cn-1"},
+            "popTicketB64": "cG9wLXRpY2tldC0x"
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let mut rtts = std::collections::HashMap::new();
+    rtts.insert("pop-cn-1".to_string(), 62u32);
+    let (pop_id, _, _) = hermes_flux_relay_sidecar::tunnel::request_pop_assignment_with_hints(
+        &format!("http://{cp_addr}"),
+        "inst-hints",
+        Some("tok"),
+        Some("pop-cn-1"),
+        Some("cn"),
+        &["pop-us-1".to_string()],
+        Some(&rtts),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pop_id, "pop-cn-1");
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn l2_heartbeat_pingpong_tracks_rolling_median_rtt() {
+    use std::sync::Arc;
+    use futures_util::{SinkExt, StreamExt};
+    use hermes_flux_relay_sidecar::identity::{SidecarIdentity, SidecarStateStore};
+    use hermes_flux_relay_sidecar::tunnel::{start_sidecar_with_heartbeat, SidecarConfig};
+    use hermes_relay_protocol::wire::{tunnel_frame::Body, AuthAck, PingPong, TunnelFrame};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = gw_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"overall":"ok","install_id":"gw_hb_l2"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let pop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pop_addr = pop_listener.local_addr().unwrap();
+    let pop_task = tokio::spawn(async move {
+        let (stream, _) = pop_listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut tx, mut rx) = ws.split();
+
+        if let Some(Ok(WsMessage::Binary(bin))) = rx.next().await {
+            let frame = TunnelFrame::decode(bin.as_slice()).unwrap();
+            assert!(matches!(frame.body, Some(Body::AuthHello(_))));
+            let ack = TunnelFrame {
+                version: 1,
+                client_id: String::new(),
+                transport_epoch: 0,
+                body: Some(Body::AuthAck(AuthAck {
+                    ok: true,
+                    pop_id: "pop-hb-1".into(),
+                    error_code: String::new(),
+                })),
+            };
+            tx.send(WsMessage::Binary(ack.encode_to_vec())).await.unwrap();
+        }
+
+        let mut pongs_sent = 0u8;
+        while let Some(Ok(WsMessage::Binary(bin))) = rx.next().await {
+            let Ok(frame) = TunnelFrame::decode(bin.as_slice()) else {
+                continue;
+            };
+            if let Some(Body::PingPong(pp)) = frame.body {
+                if !pp.is_pong {
+                    let pong = TunnelFrame {
+                        version: 1,
+                        client_id: String::new(),
+                        transport_epoch: 0,
+                        body: Some(Body::PingPong(PingPong {
+                            is_pong: true,
+                            nonce: pp.nonce,
+                            timestamp_ms: pp.timestamp_ms,
+                        })),
+                    };
+                    if tx.send(WsMessage::Binary(pong.encode_to_vec())).await.is_err() {
+                        break;
+                    }
+                    pongs_sent += 1;
+                    if pongs_sent >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!("hermes-l2-hb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let root_sk = SigningKey::from_bytes(&[0x51u8; 32]);
+    let cfg = SidecarConfig {
+        instance_id: "inst_hb_l2".into(),
+        pop_ws_url: format!("ws://{pop_addr}/"),
+        pop_ticket: b"ticket-hb".to_vec(),
+        gateway_addr: gw_addr,
+        identity: Arc::new(SidecarIdentity::generate()),
+        state_store: Arc::new(SidecarStateStore::new(&tmp_dir).unwrap()),
+        root_verifying_key: root_sk.verifying_key(),
+        initial_manifest: None,
+        control_plane_url: None,
+        gateway_token: None,
+    };
+
+    let handle = start_sidecar_with_heartbeat(cfg, 30, 3000).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if handle.is_ready() && handle.current_median_rtt_ms().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    assert!(handle.is_ready(), "sidecar should authenticate via AuthAck");
+    let rtt = handle.current_median_rtt_ms().expect("heartbeat pong should populate rolling median RTT");
+    assert!((1..=5000).contains(&rtt), "unexpected RTT sample: {rtt}");
+
+    handle.shutdown();
+    let _ = gw_task.await;
+    let _ = pop_task.await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
