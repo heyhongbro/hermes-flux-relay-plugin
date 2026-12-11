@@ -217,6 +217,8 @@ def configure_cli_parser(
     )
     p_up.add_argument("--sidecar-bin", default=None)
     p_up.add_argument("--insecure-ws-test", action="store_true")
+    p_up.add_argument("--preferred-pop", default=None)
+    p_up.add_argument("--preferred-region", default=None)
 
     p_inst = sub.add_parser("install-plugin", help="Install Hermes Gateway directory plugin shell")
     p_inst.add_argument("--hermes-home", default=None)
@@ -234,6 +236,8 @@ def configure_cli_parser(
     )
     p_serve.add_argument("--sidecar-bin", default=None)
     p_serve.add_argument("--insecure-ws-test", action="store_true")
+    p_serve.add_argument("--preferred-pop", default=None)
+    p_serve.add_argument("--preferred-region", default=None)
 
     sub.add_parser("status", help="Show local relay platform & binary status")
 
@@ -561,6 +565,10 @@ def _dispatch_args(
                     out_payload["pluginError"] = redact_secrets(str(exc))
         if args.start:
             cfg = load_config(state_dir)
+            if getattr(args, "preferred_pop", None):
+                cfg["preferred_pop"] = str(args.preferred_pop).strip()
+            if getattr(args, "preferred_region", None):
+                cfg["preferred_region"] = str(args.preferred_region).strip()
             env = os.environ.copy()
             env.update(
                 build_sidecar_env(
@@ -581,6 +589,10 @@ def _dispatch_args(
 
     if command == "serve":
         cfg = load_config(state_dir)
+        if getattr(args, "preferred_pop", None):
+            cfg["preferred_pop"] = str(args.preferred_pop).strip()
+        if getattr(args, "preferred_region", None):
+            cfg["preferred_region"] = str(args.preferred_region).strip()
         # Validate enrollment before probing local gateway ports
         build_sidecar_env(
             cfg,

@@ -522,4 +522,10 @@ def build_sidecar_env(
         env["HERMES_RELAY_GATEWAY_TOKEN"] = str(cfg["session_token"])
     if insecure_ws_test:
         env["HERMES_RELAY_INSECURE_WS_TEST"] = "1"
+    pref_pop = os.environ.get("HERMES_RELAY_PREFERRED_POP", "").strip() or str(cfg.get("preferred_pop") or "").strip()
+    if pref_pop:
+        env["HERMES_RELAY_PREFERRED_POP"] = pref_pop
+    pref_region = os.environ.get("HERMES_RELAY_PREFERRED_REGION", "").strip() or str(cfg.get("preferred_region") or "").strip()
+    if pref_region:
+        env["HERMES_RELAY_PREFERRED_REGION"] = pref_region
     return env

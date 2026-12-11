@@ -414,7 +414,15 @@ async fn l2_probe_pop_rtts_and_assign_sends_rtt_vector() {
     drop(dead_listener);
 
     let accept_task = tokio::spawn(async move {
-        let _ = live_pop.accept().await;
+        for _ in 0..3 {
+            if let Ok((stream, _)) = live_pop.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        let _ = futures_util::StreamExt::next(&mut ws).await;
+                    }
+                });
+            }
+        }
     });
 
     let rtts = hermes_flux_relay_sidecar::tunnel::probe_pop_rtts(
@@ -424,14 +432,23 @@ async fn l2_probe_pop_rtts_and_assign_sends_rtt_vector() {
             ("pop-excl".to_string(), "127.0.0.1".to_string(), live_port),
         ],
         &["pop-excl".to_string()],
-        1200,
+        1800,
     )
     .await;
-    let _ = accept_task.await;
+    drop(accept_task);
 
     assert!(rtts.contains_key("pop-live"), "expected live POP RTT");
     assert!(!rtts.contains_key("pop-dead"), "closed port must be omitted");
     assert!(!rtts.contains_key("pop-excl"), "excluded POP must be omitted");
+
+    // Verify warm-up drop + median + hysteresis math
+    assert_eq!(
+        hermes_flux_relay_sidecar::tunnel::median_probe_samples(&[900, 70, 80]),
+        Some(80)
+    );
+    assert!(hermes_flux_relay_sidecar::tunnel::should_migrate_by_hysteresis(500, 80));
+    assert!(!hermes_flux_relay_sidecar::tunnel::should_migrate_by_hysteresis(100, 75));
+    assert!(!hermes_flux_relay_sidecar::tunnel::should_migrate_by_hysteresis(80, 40));
 
     let cp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cp_addr = cp.local_addr().unwrap();

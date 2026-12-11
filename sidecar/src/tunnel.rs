@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -67,6 +67,7 @@ enum ClientSessionState {
         client_pub_key: [u8; 32],
         inbound_tx: mpsc::Sender<Vec<u8>>,
         mux: PrioritizedMuxSender,
+        streams: Arc<StreamDispatchTable>,
         send_credit: Arc<AtomicI64>,
         send_credit_notify: Arc<Notify>,
     },
@@ -76,11 +77,28 @@ pub struct SidecarHandle {
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     events_rx: Mutex<Option<mpsc::UnboundedReceiver<SidecarEvent>>>,
     ready: Arc<AtomicBool>,
+    latest_median_rtt_ms: Arc<AtomicU32>,
+    sessions: Arc<RwLock<HashMap<String, ClientSessionState>>>,
 }
 
 impl SidecarHandle {
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Relaxed)
+    }
+
+    pub fn current_median_rtt_ms(&self) -> Option<u32> {
+        let v = self.latest_median_rtt_ms.load(Ordering::Relaxed);
+        (v > 0).then_some(v)
+    }
+
+    pub async fn has_active_streams(&self) -> bool {
+        let map = self.sessions.read().await;
+        map.values().any(|st| {
+            matches!(
+                st,
+                ClientSessionState::Active { streams, .. } if streams.active_count() > 0
+            )
+        })
     }
 
     pub fn take_events_rx(&self) -> Option<mpsc::UnboundedReceiver<SidecarEvent>> {
@@ -141,10 +159,13 @@ pub async fn start_sidecar_with_heartbeat(
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let ready = Arc::new(AtomicBool::new(false));
     let ready_clone = Arc::clone(&ready);
+    let latest_median_rtt_ms = Arc::new(AtomicU32::new(0));
+    let latest_median_rtt_clone = Arc::clone(&latest_median_rtt_ms);
 
     let cookie_jars = Arc::new(CookieJarMap::default());
     let sessions: Arc<RwLock<HashMap<String, ClientSessionState>>> =
         Arc::new(RwLock::new(HashMap::new()));
+    let sessions_handle = Arc::clone(&sessions);
     let authorized: Arc<RwLock<HashSet<[u8; 32]>>> = Arc::new(RwLock::new(
         config.state_store.load_authorized_clients()?,
     ));
@@ -205,6 +226,8 @@ pub async fn start_sidecar_with_heartbeat(
     tokio::spawn(async move {
         let mut last_inbound_at = tokio::time::Instant::now();
         let mut ping_nonce: u64 = 1;
+        let mut inflight_pings: HashMap<u64, std::time::Instant> = HashMap::new();
+        let mut rtt_window: VecDeque<u32> = VecDeque::with_capacity(10);
         let mut hb_interval = if heartbeat_interval_ms > 0 {
             let mut iv = tokio::time::interval(std::time::Duration::from_millis(heartbeat_interval_ms));
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -234,6 +257,10 @@ pub async fn start_sidecar_with_heartbeat(
                         break;
                     }
                     ping_nonce = ping_nonce.wrapping_add(1);
+                    if inflight_pings.len() >= 32 {
+                        inflight_pings.retain(|_, ts| ts.elapsed() < std::time::Duration::from_secs(30));
+                    }
+                    inflight_pings.insert(ping_nonce, std::time::Instant::now());
                     let _ = ctrl_out_tx.try_send(TunnelFrame {
                         version: 1,
                         client_id: String::new(),
@@ -268,6 +295,19 @@ pub async fn start_sidecar_with_heartbeat(
                     };
 
                     match frame.body {
+                        Some(Body::PingPong(pp)) if pp.is_pong => {
+                            if let Some(sent_at) = inflight_pings.remove(&pp.nonce) {
+                                let sample_ms = sent_at.elapsed().as_millis().clamp(1, 10_000) as u32;
+                                if rtt_window.len() >= 10 {
+                                    rtt_window.pop_front();
+                                }
+                                rtt_window.push_back(sample_ms);
+                                let mut sorted: Vec<u32> = rtt_window.iter().copied().collect();
+                                sorted.sort_unstable();
+                                let median = sorted[sorted.len() / 2];
+                                latest_median_rtt_clone.store(median, Ordering::Relaxed);
+                            }
+                        }
                         Some(Body::AuthAck(ack)) => {
                             if !ack.ok {
                                 warn!(err = %ack.error_code, "AUTH_ACK failed");
@@ -520,7 +560,7 @@ pub async fn start_sidecar_with_heartbeat(
                                         body: Some(Body::NoiseData(NoiseData { ciphertext: msg2 })),
                                     });
                                     let (th, rc, rw) = *throttled_state.lock().expect("ts");
-                                    let (inbound_tx, mux) = spawn_client_session(
+                                    let (inbound_tx, mux, streams) = spawn_client_session(
                                         cid.clone(),
                                         transport,
                                         ctrl_out_tx.clone(),
@@ -539,6 +579,7 @@ pub async fn start_sidecar_with_heartbeat(
                                             client_pub_key: remote_static,
                                             inbound_tx,
                                             mux,
+                                            streams,
                                             send_credit,
                                             send_credit_notify,
                                         },
@@ -552,6 +593,7 @@ pub async fn start_sidecar_with_heartbeat(
                                     client_pub_key,
                                     inbound_tx,
                                     mux,
+                                    streams,
                                     send_credit,
                                     send_credit_notify,
                                 } => {
@@ -562,6 +604,7 @@ pub async fn start_sidecar_with_heartbeat(
                                             client_pub_key,
                                             inbound_tx,
                                             mux,
+                                            streams,
                                             send_credit,
                                             send_credit_notify,
                                         },
@@ -584,6 +627,8 @@ pub async fn start_sidecar_with_heartbeat(
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
         events_rx: Mutex::new(Some(events_rx)),
         ready,
+        latest_median_rtt_ms,
+        sessions: sessions_handle,
     })
 }
 
@@ -599,7 +644,7 @@ fn spawn_client_session(
     send_credit: Arc<AtomicI64>,
     send_credit_notify: Arc<Notify>,
     sessions: Arc<RwLock<HashMap<String, ClientSessionState>>>,
-) -> (mpsc::Sender<Vec<u8>>, PrioritizedMuxSender) {
+) -> (mpsc::Sender<Vec<u8>>, PrioritizedMuxSender, Arc<StreamDispatchTable>) {
     let (inbound_tx, mut inbound_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (ctrl_mux_tx, mut ctrl_mux_rx) = mpsc::channel::<YamuxFrame>(256);
     let (high_tx, mut high_rx) = mpsc::channel::<YamuxFrame>(128);
@@ -762,7 +807,7 @@ fn spawn_client_session(
         }
     });
 
-    (inbound_tx, mux)
+    (inbound_tx, mux, streams)
 }
 
 async fn send_yamux_encrypted(
@@ -820,6 +865,8 @@ pub struct SidecarSupervisorConfig {
     pub initial_manifest: SignedEnvelope,
     pub heartbeat_interval_ms: u64,
     pub blackhole_timeout_ms: u64,
+    pub preferred_pop_id: Option<String>,
+    pub preferred_region: Option<String>,
 }
 
 pub struct SidecarSupervisorHandle {
@@ -857,13 +904,14 @@ pub async fn start_sidecar_supervisor(
         }
     }
 
-    let init_rtts = probe_pop_rtts(&tuf.pop_endpoints(), &[], 1500).await;
+    let init_rtts = probe_pop_rtts(&tuf.pop_endpoints(), &[], 2500).await;
     let init_rtts_opt = (!init_rtts.is_empty()).then_some(&init_rtts);
-    let (mut current_pop_id, current_ticket, fresh_manifest) = request_pop_assignment_with_rtt(
+    let (mut current_pop_id, current_ticket, fresh_manifest) = request_pop_assignment_with_hints(
         &cfg.control_plane_url,
         &cfg.instance_id,
         cfg.gateway_token.as_deref(),
-        None,
+        cfg.preferred_pop_id.as_deref(),
+        cfg.preferred_region.as_deref(),
         &[],
         init_rtts_opt,
     )
@@ -901,11 +949,114 @@ pub async fn start_sidecar_supervisor(
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
     tokio::spawn(async move {
+        let mut reprobe_interval = tokio::time::interval(std::time::Duration::from_secs(300));
+        reprobe_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        reprobe_interval.tick().await;
+        let mut last_proactive_switch_at: Option<tokio::time::Instant> = None;
+        let mut better_pop_streak: HashMap<String, u8> = HashMap::new();
+
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
                     current_handle.shutdown();
                     break;
+                }
+                _ = reprobe_interval.tick() => {
+                    if cfg.preferred_pop_id.is_some() {
+                        continue;
+                    }
+                    if let Some(last_sw) = last_proactive_switch_at {
+                        if last_sw.elapsed() < std::time::Duration::from_secs(600) {
+                            continue;
+                        }
+                    }
+                    let Some(curr_rtt_ms) = current_handle.current_median_rtt_ms() else {
+                        continue;
+                    };
+                    let alt_rtts = probe_pop_rtts(&tuf.pop_endpoints(), &[current_pop_id.clone()], 2500).await;
+                    let best_alt = alt_rtts
+                        .iter()
+                        .filter(|(pid, _)| {
+                            cfg.preferred_region
+                                .as_deref()
+                                .is_none_or(|pref_r| tuf.pop_region(pid) == Some(pref_r))
+                        })
+                        .min_by_key(|(_, ms)| **ms)
+                        .map(|(pid, ms)| (pid.clone(), *ms));
+                    let Some((cand_pop, cand_ms)) = best_alt else {
+                        better_pop_streak.clear();
+                        continue;
+                    };
+                    if !should_migrate_by_hysteresis(curr_rtt_ms, cand_ms) {
+                        better_pop_streak.clear();
+                        continue;
+                    }
+                    let next_streak = better_pop_streak.get(&cand_pop).copied().unwrap_or(0).saturating_add(1);
+                    better_pop_streak.clear();
+                    better_pop_streak.insert(cand_pop.clone(), next_streak);
+                    if next_streak < 3 || current_handle.has_active_streams().await {
+                        continue;
+                    }
+                    let mut all_rtts = alt_rtts;
+                    all_rtts.insert(current_pop_id.clone(), curr_rtt_ms);
+                    if let Ok((assigned_pop, next_ticket, fresh_manifest)) = request_pop_assignment_with_hints(
+                        &cfg.control_plane_url,
+                        &cfg.instance_id,
+                        cfg.gateway_token.as_deref(),
+                        None,
+                        cfg.preferred_region.as_deref(),
+                        &[],
+                        Some(&all_rtts),
+                    ).await {
+                        try_apply_refreshed_manifest(
+                            &mut tuf,
+                            &cfg.state_store,
+                            &mut active_manifest,
+                            fresh_manifest,
+                        );
+                        if assigned_pop != current_pop_id {
+                            if let Some(assigned_ws) = tuf.resolve_pop_ws_url(&assigned_pop) {
+                                if let Ok(new_handle) = start_sidecar_with_heartbeat(
+                                    SidecarConfig {
+                                        instance_id: cfg.instance_id.clone(),
+                                        pop_ws_url: assigned_ws,
+                                        pop_ticket: next_ticket,
+                                        gateway_addr: cfg.gateway_addr,
+                                        identity: Arc::clone(&cfg.identity),
+                                        state_store: Arc::clone(&cfg.state_store),
+                                        root_verifying_key: cfg.root_verifying_key,
+                                        initial_manifest: Some(active_manifest.clone()),
+                                        control_plane_url: Some(cfg.control_plane_url.clone()),
+                                        gateway_token: cfg.gateway_token.clone(),
+                                    },
+                                    cfg.heartbeat_interval_ms,
+                                    cfg.blackhole_timeout_ms,
+                                ).await {
+                                    let mut new_events = new_handle.take_events_rx().expect("new events rx");
+                                    let mut authed = false;
+                                    let wait_res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                                        while let Some(nev) = new_events.recv().await {
+                                            if matches!(nev, SidecarEvent::Authenticated { .. }) {
+                                                authed = true;
+                                                break;
+                                            }
+                                        }
+                                    }).await;
+                                    if wait_res.is_ok() && authed {
+                                        info!(old = %current_pop_id, new = %assigned_pop, old_rtt_ms = curr_rtt_ms, new_rtt_ms = cand_ms, "hysteresis Make-Before-Break switched POP");
+                                        current_handle.shutdown();
+                                        current_pop_id = assigned_pop;
+                                        current_handle = new_handle;
+                                        current_events = new_events;
+                                        last_proactive_switch_at = Some(tokio::time::Instant::now());
+                                        better_pop_streak.clear();
+                                    } else {
+                                        new_handle.shutdown();
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 ev_opt = current_events.recv() => {
                     let trigger_failover = match ev_opt {
@@ -986,13 +1137,18 @@ pub async fn start_sidecar_supervisor(
                         let mut exclude = vec![current_pop_id.clone()];
                         let mut shutdown_requested = false;
                         loop {
-                            let rtts = probe_pop_rtts(&tuf.pop_endpoints(), &exclude, 1500).await;
+                            let rtts = probe_pop_rtts(&tuf.pop_endpoints(), &exclude, 2500).await;
                             let rtts_opt = (!rtts.is_empty()).then_some(&rtts);
-                            if let Ok((next_pop_id, next_ticket, fresh_manifest)) = request_pop_assignment_with_rtt(
+                            let pref_pop = cfg
+                                .preferred_pop_id
+                                .as_deref()
+                                .filter(|p| !exclude.iter().any(|ex| ex == p));
+                            if let Ok((next_pop_id, next_ticket, fresh_manifest)) = request_pop_assignment_with_hints(
                                 &cfg.control_plane_url,
                                 &cfg.instance_id,
                                 cfg.gateway_token.as_deref(),
-                                None,
+                                pref_pop,
+                                cfg.preferred_region.as_deref(),
                                 &exclude,
                                 rtts_opt,
                             ).await {
@@ -1271,13 +1427,96 @@ async fn fetch_verified_manifest(
     Some(env)
 }
 
+pub fn median_probe_samples(samples: &[u32]) -> Option<u32> {
+    if samples.is_empty() {
+        return None;
+    }
+    if samples.len() == 1 {
+        return Some(samples[0]);
+    }
+    let mut trimmed: Vec<u32> = samples[1..].to_vec();
+    trimmed.sort_unstable();
+    Some(trimmed[trimmed.len() / 2])
+}
+
+pub fn should_migrate_by_hysteresis(current_rtt_ms: u32, candidate_rtt_ms: u32) -> bool {
+    candidate_rtt_ms.saturating_add(50) <= current_rtt_ms
+        && (candidate_rtt_ms as f64) <= (current_rtt_ms as f64) * 0.65
+}
+
+fn is_loopback_probe_host(host: &str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+async fn probe_single_pop_sample(
+    host: &str,
+    port: u16,
+    use_tls: bool,
+    sample_budget: std::time::Duration,
+) -> Option<u32> {
+    use rustls::pki_types::ServerName;
+
+    tokio::time::timeout(sample_budget, async {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .ok()?
+            .take(4)
+            .collect();
+        for addr in addrs {
+            let Ok(tcp) = tokio::net::TcpStream::connect(addr).await else {
+                continue;
+            };
+            let t0 = std::time::Instant::now();
+            if use_tls {
+                let mut root_store = rustls::RootCertStore::empty();
+                root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let mut tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .ok()?
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+                tls_cfg.resumption = rustls::client::Resumption::disabled();
+                let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+                let Ok(server_name) = ServerName::try_from(host.to_string()) else {
+                    return None;
+                };
+                let Ok(tls) = connector.connect(server_name, tcp).await else {
+                    continue;
+                };
+                let url = format!("wss://{host}:{port}/");
+                let Ok((mut ws, _)) = tokio_tungstenite::client_async(url, tls).await else {
+                    continue;
+                };
+                let ms = t0.elapsed().as_millis().clamp(1, 10_000) as u32;
+                let _ = ws.close(None).await;
+                return Some(ms);
+            } else {
+                let url = format!("ws://{host}:{port}/");
+                let Ok((mut ws, _)) = tokio_tungstenite::client_async(url, tcp).await else {
+                    continue;
+                };
+                let ms = t0.elapsed().as_millis().clamp(1, 10_000) as u32;
+                let _ = ws.close(None).await;
+                return Some(ms);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub async fn probe_pop_rtts(
     endpoints: &[(String, String, u16)],
     exclude_pop_ids: &[String],
     timeout_ms: u64,
 ) -> HashMap<String, u32> {
     let excluded: HashSet<&str> = exclude_pop_ids.iter().map(String::as_str).collect();
-    let budget = std::time::Duration::from_millis(timeout_ms.max(100));
+    let total_budget = std::time::Duration::from_millis(timeout_ms.max(300));
+    let allow_insecure = std::env::var("HERMES_RELAY_INSECURE_WS_TEST").as_deref() == Ok("1");
     let futures = endpoints
         .iter()
         .filter(|(pop_id, _, _)| !excluded.contains(pop_id.as_str()))
@@ -1286,21 +1525,31 @@ pub async fn probe_pop_rtts(
             let host = host.clone();
             let port = *port;
             async move {
-                let res = tokio::time::timeout(budget, async move {
-                    let addrs = tokio::net::lookup_host((host.as_str(), port)).await.ok()?;
-                    for addr in addrs.take(2) {
-                        let start = std::time::Instant::now();
-                        if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                            let ms = start.elapsed().as_millis().min(10_000) as u32;
-                            return Some(ms);
-                        }
+                let is_loopback = is_loopback_probe_host(&host);
+                let use_tls = !(is_loopback && port != 443) && !(port != 443 && allow_insecure);
+                let deadline = tokio::time::Instant::now() + total_budget;
+                let mut samples: Vec<u32> = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
                     }
-                    None
-                })
-                .await
-                .ok()
-                .flatten();
-                res.map(|ms| (pop_id, ms))
+                    let sample_budget = rem.min(std::time::Duration::from_millis(1500));
+                    if let Some(ms) = probe_single_pop_sample(&host, port, use_tls, sample_budget).await {
+                        samples.push(ms);
+                    } else {
+                        break;
+                    }
+                }
+                let median_ms = median_probe_samples(&samples)?;
+                if !is_loopback && median_ms < 3 {
+                    warn!(
+                        pop_id = %pop_id,
+                        rtt_ms = median_ms,
+                        "anomalous <3ms WAN TLS+WS probe RTT; possible proxy interception"
+                    );
+                }
+                Some((pop_id, median_ms))
             }
         });
     futures_util::future::join_all(futures)
@@ -1317,11 +1566,12 @@ pub async fn request_pop_assignment(
     preferred_pop_id: Option<&str>,
     exclude_pop_ids: &[String],
 ) -> Result<(String, Vec<u8>, Option<SignedEnvelope>), Box<dyn std::error::Error + Send + Sync>> {
-    request_pop_assignment_with_rtt(
+    request_pop_assignment_with_hints(
         control_plane_url,
         instance_id,
         gateway_token,
         preferred_pop_id,
+        None,
         exclude_pop_ids,
         None,
     )
@@ -1336,6 +1586,27 @@ pub async fn request_pop_assignment_with_rtt(
     exclude_pop_ids: &[String],
     rtt_ms_by_pop: Option<&HashMap<String, u32>>,
 ) -> Result<(String, Vec<u8>, Option<SignedEnvelope>), Box<dyn std::error::Error + Send + Sync>> {
+    request_pop_assignment_with_hints(
+        control_plane_url,
+        instance_id,
+        gateway_token,
+        preferred_pop_id,
+        None,
+        exclude_pop_ids,
+        rtt_ms_by_pop,
+    )
+    .await
+}
+
+pub async fn request_pop_assignment_with_hints(
+    control_plane_url: &str,
+    instance_id: &str,
+    gateway_token: Option<&str>,
+    preferred_pop_id: Option<&str>,
+    region_hint: Option<&str>,
+    exclude_pop_ids: &[String],
+    rtt_ms_by_pop: Option<&HashMap<String, u32>>,
+) -> Result<(String, Vec<u8>, Option<SignedEnvelope>), Box<dyn std::error::Error + Send + Sync>> {
     let trimmed = control_plane_url.trim_end_matches('/');
     let url = format!("{trimmed}/v1/scheduler/assign");
     let mut body_json = serde_json::json!({
@@ -1345,6 +1616,11 @@ pub async fn request_pop_assignment_with_rtt(
         "preferred_pop_id": preferred_pop_id,
         "exclude_pop_ids": exclude_pop_ids,
     });
+    if let Some(region) = region_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(obj) = body_json.as_object_mut() {
+            obj.insert("region_hint".to_string(), serde_json::json!(region));
+        }
+    }
     if let Some(rtts) = rtt_ms_by_pop.filter(|m| !m.is_empty()) {
         if let Some(obj) = body_json.as_object_mut() {
             obj.insert("rtt_ms_by_pop".to_string(), serde_json::json!(rtts));

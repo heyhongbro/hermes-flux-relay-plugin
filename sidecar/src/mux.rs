@@ -313,6 +313,10 @@ impl StreamDispatchTable {
         self.kinds.lock().expect("kinds").remove(&stream_id);
     }
 
+    pub fn active_count(&self) -> usize {
+        self.streams.lock().expect("streams").len()
+    }
+
     pub fn set_high_priority(&self, stream_id: u32, high: bool) {
         self.kinds.lock().expect("kinds").insert(stream_id, high);
     }

@@ -82,6 +82,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(12000);
+        let preferred_pop_id = std::env::var("HERMES_RELAY_PREFERRED_POP")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let preferred_region = std::env::var("HERMES_RELAY_PREFERRED_REGION")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
 
         let _sup = start_sidecar_supervisor(SidecarSupervisorConfig {
             instance_id,
@@ -94,6 +102,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             initial_manifest,
             heartbeat_interval_ms,
             blackhole_timeout_ms,
+            preferred_pop_id,
+            preferred_region,
         })
         .await?;
         tokio::signal::ctrl_c().await?;

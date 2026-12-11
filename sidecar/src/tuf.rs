@@ -39,6 +39,8 @@ pub struct TufVerifier {
     state: AntiRollbackState,
     known_pops: HashSet<String>,
     pop_endpoints: HashMap<String, (String, u32)>,
+    pop_regions: HashMap<String, String>,
+    pop_pins: HashMap<String, String>,
     delegated_keys: HashMap<String, (VerifyingKey, u64, u64)>,
 }
 
@@ -56,12 +58,22 @@ impl TufVerifier {
             state: initial_state,
             known_pops: HashSet::new(),
             pop_endpoints: HashMap::new(),
+            pop_regions: HashMap::new(),
+            pop_pins: HashMap::new(),
             delegated_keys: HashMap::new(),
         }
     }
 
     pub fn has_pop(&self, pop_id: &str) -> bool {
         self.known_pops.contains(pop_id)
+    }
+
+    pub fn pop_region(&self, pop_id: &str) -> Option<&str> {
+        self.pop_regions.get(pop_id).map(String::as_str)
+    }
+
+    pub fn pop_pin(&self, pop_id: &str) -> Option<&str> {
+        self.pop_pins.get(pop_id).map(String::as_str)
     }
 
     pub fn pop_endpoints(&self) -> Vec<(String, String, u16)> {
@@ -152,6 +164,18 @@ impl TufVerifier {
             .pops
             .iter()
             .map(|p| (p.pop_id.clone(), (p.wss_host.clone(), p.port)))
+            .collect();
+        self.pop_regions = manifest
+            .pops
+            .iter()
+            .filter(|p| !p.region_id.trim().is_empty())
+            .map(|p| (p.pop_id.clone(), p.region_id.clone()))
+            .collect();
+        self.pop_pins = manifest
+            .pops
+            .iter()
+            .filter(|p| !p.spki_pin_sha256.trim().is_empty())
+            .map(|p| (p.pop_id.clone(), p.spki_pin_sha256.clone()))
             .collect();
         self.delegated_keys = next_keys;
         self.state.manifest_version = manifest.manifest_version;
