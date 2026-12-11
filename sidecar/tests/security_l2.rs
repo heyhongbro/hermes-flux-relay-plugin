@@ -897,13 +897,13 @@ async fn l2_failover_authack_failure_triggers_backoff_without_busy_spin() {
     let attempts_srv = Arc::clone(&attempts);
     tokio::spawn(async move {
         while let Ok((stream, _)) = pop.accept().await {
-            let attempts_srv = Arc::clone(&attempts);
+            let attempts_conn = Arc::clone(&attempts_srv);
             tokio::spawn(async move {
                 let Ok(ws) = tokio_tungstenite::accept_async(stream).await else { return };
                 let (mut tx, mut rx) = ws.split();
                 // Only count actual authenticated tunnel handshakes (ignore 1-RTT RTT probes that close before AuthHello).
                 if let Some(Ok(WsMessage::Binary(_))) = rx.next().await {
-                    let cnt = attempts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let cnt = attempts_conn.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     let ok = cnt >= 3;
                     let ack = TunnelFrame {
                         version: 1,
