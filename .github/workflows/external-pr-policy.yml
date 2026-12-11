@@ -1,0 +1,56 @@
+name: External PR Policy (Issues Only)
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  enforce-collaborator-only-pr:
+    name: Enforce Collaborator-Only PRs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Close non-collaborator PR with Issue guidance
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const assoc = pr.author_association;
+            const allowed = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
+            if (allowed.has(assoc)) {
+              core.info(`PR #${pr.number} author_association=${assoc}; allowed.`);
+              return;
+            }
+
+            const body = [
+              'Thank you for your interest in **Hermes Flux Relay Plugin**!',
+              '',
+              'This repository follows an **Issues Only** policy and does not accept direct Pull Requests from external contributors (`author_association: ' + assoc + '`).',
+              '',
+              '- Please open a **GitHub Issue** describing the bug or feature.',
+              '- If you already prototyped a fix in your fork, include a link to your fork branch or compare URL in the Issue. If adopted, we will land it through our internal security & protocol gates with `Co-authored-by:` attribution.',
+              '',
+              'See [CONTRIBUTING.md](CONTRIBUTING.md) for details.',
+              '',
+              '---',
+              '',
+              '感谢关注 **Hermes Flux Relay Plugin**！本仓库目前实行 **仅接受 Issue、不直接接受外部 PR** 的策略，请通过 Issue 提交问题或附上你的 Fork 分支对比链接。详情请见 [CONTRIBUTING.md](CONTRIBUTING.md)。',
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              body,
+            });
+
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              state: 'closed',
+            });
