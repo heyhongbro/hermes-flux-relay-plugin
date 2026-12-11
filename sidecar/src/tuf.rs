@@ -86,8 +86,13 @@ impl TufVerifier {
             .or_else(|| ws_url.strip_prefix("ws://"))
             .map(|rest| rest.split('/').next().unwrap_or(rest))?;
         for (pop_id, (host, port)) in &self.pop_endpoints {
-            let matches_host_port = authority == format!("{host}:{port}")
-                || (*port == 443 && authority == host.as_str());
+            let formatted_host = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
+            let matches_host_port = authority == format!("{formatted_host}:{port}")
+                || (*port == 443 && authority == formatted_host.as_str());
             if matches_host_port {
                 return self.pop_pin(pop_id);
             }
@@ -114,12 +119,17 @@ impl TufVerifier {
         let (host, port) = self.pop_endpoints.get(pop_id)?;
         let allow_insecure = std::env::var("HERMES_RELAY_INSECURE_WS_TEST").as_deref() == Ok("1");
         let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "::1";
-        let scheme = if is_loopback || (*port != 443 && allow_insecure) {
+        let scheme = if *port != 443 && (is_loopback || allow_insecure) {
             "ws"
         } else {
             "wss"
         };
-        Some(format!("{scheme}://{host}:{port}"))
+        let formatted_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        Some(format!("{scheme}://{formatted_host}:{port}"))
     }
 
     pub fn anti_rollback_state(&self) -> &AntiRollbackState {

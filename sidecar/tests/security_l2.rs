@@ -774,12 +774,17 @@ async fn l2_heartbeat_pingpong_tracks_rolling_median_rtt() {
 
 #[test]
 fn l2_adaptive_heartbeat_jitter_and_spki_pin_builders() {
+    use hermes_flux_relay_sidecar::identity::{AntiRollbackState, SidecarIdentity};
     use hermes_flux_relay_sidecar::tunnel::{
         build_tls_client_config, effective_heartbeat_timings, migration_jitter_delay_ms,
-        next_jittered_backoff_ms, next_jittered_max_session_secs,
+        next_jittered_backoff_ms, next_jittered_max_session_secs, verify_spki_pin_against_der,
         ACTIVE_BLACKHOLE_TIMEOUT_MS, ACTIVE_HEARTBEAT_MS, DEFAULT_IDLE_BLACKHOLE_TIMEOUT_MS,
         DEFAULT_IDLE_HEARTBEAT_MS,
     };
+    use hermes_flux_relay_sidecar::tuf::TufVerifier;
+    use hermes_relay_protocol::spki::encode_spki_pin_sha256;
+    use hermes_relay_protocol::wire::{PopEndpoint, PopManifest};
+    use hermes_relay_protocol::DOMAIN_POP_MANIFEST;
 
     assert_eq!(
         effective_heartbeat_timings(DEFAULT_IDLE_HEARTBEAT_MS, DEFAULT_IDLE_BLACKHOLE_TIMEOUT_MS, false),
@@ -799,10 +804,184 @@ fn l2_adaptive_heartbeat_jitter_and_spki_pin_builders() {
         let b0 = next_jittered_backoff_ms(0);
         assert!((750..=1250).contains(&b0));
         let sess = next_jittered_max_session_secs();
-        assert!((79_201..=86_400).contains(&sess));
+        assert!((79_200..=86_340).contains(&sess));
     }
 
     assert!(build_tls_client_config(Some("not-valid-b64-pin"), false).is_err());
     let valid_pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     assert!(build_tls_client_config(Some(valid_pin), false).is_ok());
+
+    fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 128 {
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+    let spki = der(0x30, &[0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x05, 0x00, 1, 2, 3, 4]);
+    let mut tbs = Vec::new();
+    tbs.extend_from_slice(&der(0xA0, &[0x02, 0x01, 0x02]));
+    tbs.extend_from_slice(&[0x02, 0x01, 0x01]);
+    tbs.extend_from_slice(&der(0x30, &[]));
+    tbs.extend_from_slice(&der(0x30, &[]));
+    tbs.extend_from_slice(&der(0x30, &[]));
+    tbs.extend_from_slice(&der(0x30, &[]));
+    tbs.extend_from_slice(&spki);
+    let cert = der(0x30, &der(0x30, &tbs));
+    let real_pin = encode_spki_pin_sha256(&cert).unwrap();
+    assert_eq!(verify_spki_pin_against_der(&cert, &real_pin), Ok(()));
+    assert_eq!(verify_spki_pin_against_der(&cert, valid_pin), Err("SPKI_PIN_MISMATCH"));
+    assert_eq!(verify_spki_pin_against_der(&[0x05, 0x00], &real_pin), Err("BAD_CERT_SPKI"));
+
+    let root_sk = SigningKey::from_bytes(&[0x44u8; 32]);
+    let mut tuf = TufVerifier::new(
+        root_sk.verifying_key(),
+        "inst_ipv6".into(),
+        SidecarIdentity::generate().noise_static_pub_bytes(),
+        AntiRollbackState::default(),
+    );
+    let now = 1_700_000_000_000u64;
+    let m = PopManifest {
+        manifest_version: 1,
+        issued_at_ms: now - 1000,
+        expires_at_ms: now + 60_000,
+        pops: vec![PopEndpoint {
+            pop_id: "pop-v6-443".into(),
+            region_id: "cn-east".into(),
+            wss_host: "::1".into(),
+            port: 443,
+            spki_pin_sha256: real_pin.clone(),
+        }],
+        cmd_signing_keys: vec![],
+    };
+    let env = sign_envelope(&root_sk, "root-1", DOMAIN_POP_MANIFEST, m.encode_to_vec());
+    tuf.apply_manifest(&env, now).unwrap();
+    assert_eq!(tuf.resolve_pop_ws_url("pop-v6-443").as_deref(), Some("wss://[::1]:443"));
+    assert_eq!(tuf.pop_pin_for_ws_url("wss://[::1]:443"), Some(real_pin.as_str()));
+}
+
+#[tokio::test]
+async fn l2_failover_authack_failure_triggers_backoff_without_busy_spin() {
+    use ed25519_dalek::SigningKey;
+    use futures_util::{SinkExt, StreamExt};
+    use hermes_flux_relay_sidecar::identity::{SidecarIdentity, SidecarStateStore};
+    use hermes_flux_relay_sidecar::tunnel::{start_sidecar_supervisor, SidecarSupervisorConfig};
+    use hermes_relay_protocol::wire::{tunnel_frame::Body, AuthAck, PopEndpoint, PopManifest, TunnelFrame};
+    use hermes_relay_protocol::DOMAIN_POP_MANIFEST;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let gw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = gw.accept().await else { break };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let b = "{\"auth_required\":false}";
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len()).as_bytes()).await;
+            });
+        }
+    });
+
+    let pop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pop_addr = pop.local_addr().unwrap();
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = pop.accept().await {
+            let cnt = attempts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            tokio::spawn(async move {
+                let Ok(ws) = tokio_tungstenite::accept_async(stream).await else { return };
+                let (mut tx, mut rx) = ws.split();
+                if let Some(Ok(WsMessage::Binary(_))) = rx.next().await {
+                    let ok = cnt >= 2;
+                    let ack = TunnelFrame {
+                        version: 1,
+                        client_id: String::new(),
+                        transport_epoch: 0,
+                        body: Some(Body::AuthAck(AuthAck {
+                            ok,
+                            pop_id: "pop-retry".into(),
+                            error_code: if ok { String::new() } else { "AUTH_FAILED".into() },
+                        })),
+                    };
+                    let _ = tx.send(WsMessage::Binary(ack.encode_to_vec())).await;
+                    if ok {
+                        while rx.next().await.is_some() {}
+                    }
+                }
+            });
+        }
+    });
+
+    let cp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = cp.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await;
+            let body = serde_json::json!({
+                "primaryPop": {"popId": "pop-retry"},
+                "popTicketB64": "dGlja2V0"
+            })
+            .to_string();
+            let _ = s.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+            ).await;
+        }
+    });
+
+    let root_sk = SigningKey::from_bytes(&[0x66u8; 32]);
+    let now = 1_700_000_000_000u64;
+    let m = PopManifest {
+        manifest_version: 1,
+        issued_at_ms: now - 1000,
+        expires_at_ms: now + 3_600_000,
+        pops: vec![PopEndpoint {
+            pop_id: "pop-retry".into(),
+            region_id: "cn-east".into(),
+            wss_host: pop_addr.ip().to_string(),
+            port: pop_addr.port() as u32,
+            spki_pin_sha256: String::new(),
+        }],
+        cmd_signing_keys: vec![],
+    };
+    let manifest_env = sign_envelope(&root_sk, "root-1", DOMAIN_POP_MANIFEST, m.encode_to_vec());
+    let tmp_dir = std::env::temp_dir().join(format!("hermes-l2-backoff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let t_start = std::time::Instant::now();
+    let sup = start_sidecar_supervisor(SidecarSupervisorConfig {
+        instance_id: "inst_backoff".into(),
+        control_plane_url: format!("http://{cp_addr}"),
+        gateway_token: None,
+        gateway_addr: gw_addr,
+        identity: Arc::new(SidecarIdentity::generate()),
+        state_store: Arc::new(SidecarStateStore::new(&tmp_dir).unwrap()),
+        root_verifying_key: root_sk.verifying_key(),
+        initial_manifest: manifest_env,
+        heartbeat_interval_ms: 200,
+        blackhole_timeout_ms: 1000,
+        preferred_pop_id: None,
+        preferred_region: None,
+    })
+    .await
+    .unwrap();
+
+    for _ in 0..80 {
+        if attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let elapsed = t_start.elapsed();
+    assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    assert!(elapsed >= std::time::Duration::from_millis(650), "AuthAck failure must back off >= 650ms, elapsed {elapsed:?}");
+    sup.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

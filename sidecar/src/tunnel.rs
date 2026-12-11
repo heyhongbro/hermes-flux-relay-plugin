@@ -99,13 +99,22 @@ pub fn next_jittered_backoff_ms(attempt: u32) -> u64 {
 }
 
 pub fn next_jittered_max_session_secs() -> u64 {
-    MAX_SESSION_SECS.saturating_sub(next_random_u64() % 7_200)
+    MAX_SESSION_SECS.saturating_sub(60 + (next_random_u64() % 7_141))
+}
+
+pub fn verify_spki_pin_against_der(cert_der: &[u8], expected_pin_b64: &str) -> Result<(), &'static str> {
+    let expected = decode_spki_pin_sha256(expected_pin_b64).ok_or("INVALID_SPKI_PIN")?;
+    let actual = spki_sha256_digest(cert_der).ok_or("BAD_CERT_SPKI")?;
+    if actual != expected {
+        return Err("SPKI_PIN_MISMATCH");
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
 struct SpkiPinnedServerCertVerifier {
     inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
-    expected_digest: [u8; 32],
+    expected_pin_b64: String,
 }
 
 impl rustls::client::danger::ServerCertVerifier for SpkiPinnedServerCertVerifier {
@@ -119,17 +128,15 @@ impl rustls::client::danger::ServerCertVerifier for SpkiPinnedServerCertVerifier
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         self.inner
             .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)?;
-        let Some(actual) = spki_sha256_digest(end_entity.as_ref()) else {
-            return Err(rustls::Error::InvalidCertificate(
+        match verify_spki_pin_against_der(end_entity.as_ref(), &self.expected_pin_b64) {
+            Ok(()) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+            Err("BAD_CERT_SPKI") => Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::BadEncoding,
-            ));
-        };
-        if actual != self.expected_digest {
-            return Err(rustls::Error::InvalidCertificate(
+            )),
+            Err(_) => Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::ApplicationVerificationFailure,
-            ));
+            )),
         }
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -163,8 +170,7 @@ pub fn build_tls_client_config(
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls_cfg = if let Some(pin) = expected_pin.map(str::trim).filter(|s| !s.is_empty()) {
-        let expected_digest =
-            decode_spki_pin_sha256(pin).ok_or("invalid spki_pin_sha256 in PopManifest")?;
+        let _ = decode_spki_pin_sha256(pin).ok_or("invalid spki_pin_sha256 in PopManifest")?;
         let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(
             Arc::new(root_store),
             Arc::clone(&provider),
@@ -172,7 +178,7 @@ pub fn build_tls_client_config(
         .build()?;
         let verifier = Arc::new(SpkiPinnedServerCertVerifier {
             inner: webpki,
-            expected_digest,
+            expected_pin_b64: pin.to_string(),
         });
         rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
@@ -414,7 +420,13 @@ pub async fn start_sidecar_with_heartbeat(
         let mut disconnect_reason: Option<String> = None;
 
         loop {
-            let is_active = !sessions.read().await.is_empty()
+            let has_streams = {
+                let map = sessions.read().await;
+                map.values().any(|st| {
+                    matches!(st, ClientSessionState::Active { streams, .. } if streams.active_count() > 0)
+                })
+            };
+            let is_active = has_streams
                 || now_ms().saturating_sub(last_data_activity_ms.load(Ordering::Relaxed)) < 30_000;
             let (eff_hb_ms, eff_bh_ms) =
                 effective_heartbeat_timings(heartbeat_interval_ms, blackhole_timeout_ms, is_active);
@@ -573,7 +585,6 @@ pub async fn start_sidecar_with_heartbeat(
                             }
                         }
                         Some(Body::ConnectReq(creq)) => {
-                            last_data_activity_ms.store(now_ms(), Ordering::Relaxed);
                             let cid = frame.client_id.clone();
                             let reject = |code: &str| {
                                 let _ = ctrl_out_tx.try_send(TunnelFrame {
@@ -699,7 +710,6 @@ pub async fn start_sidecar_with_heartbeat(
                             }
                         }
                         Some(Body::NoiseData(nd)) => {
-                            last_data_activity_ms.store(now_ms(), Ordering::Relaxed);
                             let cid = frame.client_id.clone();
                             let mut map = sessions.write().await;
                             let Some(entry) = map.remove(&cid) else {
@@ -784,6 +794,7 @@ pub async fn start_sidecar_with_heartbeat(
                                         client_id: cid,
                                         client_pub_key: remote_static,
                                     });
+                                    last_data_activity_ms.store(now_ms(), Ordering::Relaxed);
                                 }
                                 ClientSessionState::Active {
                                     client_pub_key,
@@ -793,6 +804,7 @@ pub async fn start_sidecar_with_heartbeat(
                                     send_credit,
                                     send_credit_notify,
                                 } => {
+                                    last_data_activity_ms.store(now_ms(), Ordering::Relaxed);
                                     let _ = inbound_tx.try_send(nd.ciphertext);
                                     map.insert(
                                         cid,
@@ -1164,6 +1176,7 @@ pub async fn start_sidecar_supervisor(
                     break;
                 }
                 _ = tokio::time::sleep_until(max_session_deadline) => {
+                    max_session_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
                     if !current_handle.has_active_streams().await {
                         let rtts = probe_pop_rtts_with_pins(&tuf.pop_endpoints(), tuf.pop_pins(), &[], 2500).await;
                         let rtts_opt = (!rtts.is_empty()).then_some(&rtts);
@@ -1178,7 +1191,7 @@ pub async fn start_sidecar_supervisor(
                         ).await {
                             try_apply_refreshed_manifest(&mut tuf, &cfg.state_store, &mut active_manifest, fresh_manifest);
                             if let Some(assigned_ws) = tuf.resolve_pop_ws_url(&assigned_pop) {
-                                if let Ok(new_handle) = start_sidecar_with_heartbeat(
+                                if let Some((new_handle, new_events)) = connect_and_wait_authenticated(
                                     SidecarConfig {
                                         instance_id: cfg.instance_id.clone(),
                                         pop_ws_url: assigned_ws,
@@ -1193,33 +1206,19 @@ pub async fn start_sidecar_supervisor(
                                     },
                                     cfg.heartbeat_interval_ms,
                                     cfg.blackhole_timeout_ms,
-                                ).await {
-                                    let mut new_events = new_handle.take_events_rx().expect("new events rx");
-                                    let mut authed = false;
-                                    let wait_res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                                        while let Some(nev) = new_events.recv().await {
-                                            if matches!(nev, SidecarEvent::Authenticated { .. }) {
-                                                authed = true;
-                                                break;
-                                            }
-                                        }
-                                    }).await;
-                                    if wait_res.is_ok() && authed {
-                                        info!(pop = %assigned_pop, "MAX_SESSION_SECS Make-Before-Break rotated POP session");
-                                        current_handle.shutdown();
-                                        current_pop_id = assigned_pop;
-                                        current_handle = new_handle;
-                                        current_events = new_events;
-                                        max_session_deadline = tokio::time::Instant::now()
-                                            + std::time::Duration::from_secs(next_jittered_max_session_secs());
-                                    } else {
-                                        new_handle.shutdown();
-                                    }
+                                )
+                                .await
+                                {
+                                    info!(pop = %assigned_pop, "MAX_SESSION_SECS Make-Before-Break rotated POP session");
+                                    current_handle.shutdown();
+                                    current_pop_id = assigned_pop;
+                                    current_handle = new_handle;
+                                    current_events = new_events;
+                                    max_session_deadline = tokio::time::Instant::now()
+                                        + std::time::Duration::from_secs(next_jittered_max_session_secs());
                                 }
                             }
                         }
-                    } else {
-                        max_session_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
                     }
                 }
                 _ = reprobe_interval.tick() => {
@@ -1283,7 +1282,7 @@ pub async fn start_sidecar_supervisor(
                         );
                         if assigned_pop != current_pop_id {
                             if let Some(assigned_ws) = tuf.resolve_pop_ws_url(&assigned_pop) {
-                                if let Ok(new_handle) = start_sidecar_with_heartbeat(
+                                if let Some((new_handle, new_events)) = connect_and_wait_authenticated(
                                     SidecarConfig {
                                         instance_id: cfg.instance_id.clone(),
                                         pop_ws_url: assigned_ws,
@@ -1298,30 +1297,18 @@ pub async fn start_sidecar_supervisor(
                                     },
                                     cfg.heartbeat_interval_ms,
                                     cfg.blackhole_timeout_ms,
-                                ).await {
-                                    let mut new_events = new_handle.take_events_rx().expect("new events rx");
-                                    let mut authed = false;
-                                    let wait_res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                                        while let Some(nev) = new_events.recv().await {
-                                            if matches!(nev, SidecarEvent::Authenticated { .. }) {
-                                                authed = true;
-                                                break;
-                                            }
-                                        }
-                                    }).await;
-                                    if wait_res.is_ok() && authed {
-                                        info!(old = %current_pop_id, new = %assigned_pop, old_rtt_ms = curr_rtt_ms, new_rtt_ms = cand_ms, "hysteresis Make-Before-Break switched POP");
-                                        current_handle.shutdown();
-                                        current_pop_id = assigned_pop;
-                                        current_handle = new_handle;
-                                        current_events = new_events;
-                                        last_proactive_switch_at = Some(tokio::time::Instant::now());
-                                        better_pop_streak.clear();
-                                        max_session_deadline = tokio::time::Instant::now()
-                                            + std::time::Duration::from_secs(next_jittered_max_session_secs());
-                                    } else {
-                                        new_handle.shutdown();
-                                    }
+                                )
+                                .await
+                                {
+                                    info!(old = %current_pop_id, new = %assigned_pop, old_rtt_ms = curr_rtt_ms, new_rtt_ms = cand_ms, "hysteresis Make-Before-Break switched POP");
+                                    current_handle.shutdown();
+                                    current_pop_id = assigned_pop;
+                                    current_handle = new_handle;
+                                    current_events = new_events;
+                                    last_proactive_switch_at = Some(tokio::time::Instant::now());
+                                    better_pop_streak.clear();
+                                    max_session_deadline = tokio::time::Instant::now()
+                                        + std::time::Duration::from_secs(next_jittered_max_session_secs());
                                 }
                             }
                         }
@@ -1388,7 +1375,7 @@ pub async fn start_sidecar_supervisor(
                             let Some(assigned_ws) = tuf.resolve_pop_ws_url(&assigned_pop) else {
                                 continue;
                             };
-                            let Ok(new_handle) = start_sidecar_with_heartbeat(
+                            if let Some((new_handle, new_events)) = connect_and_wait_authenticated(
                                 SidecarConfig {
                                     instance_id: cfg.instance_id.clone(),
                                     pop_ws_url: assigned_ws,
@@ -1403,20 +1390,9 @@ pub async fn start_sidecar_supervisor(
                                 },
                                 cfg.heartbeat_interval_ms,
                                 cfg.blackhole_timeout_ms,
-                            ).await else {
-                                continue;
-                            };
-                            let mut new_events = new_handle.take_events_rx().expect("new events rx");
-                            let mut authed = false;
-                            let wait_res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                                while let Some(nev) = new_events.recv().await {
-                                    if matches!(nev, SidecarEvent::Authenticated { .. }) {
-                                        authed = true;
-                                        break;
-                                    }
-                                }
-                            }).await;
-                            if wait_res.is_ok() && authed {
+                            )
+                            .await
+                            {
                                 info!(old = %current_pop_id, new = %assigned_pop, "Make-Before-Break authenticated on new POP; draining old POP");
                                 current_handle.shutdown();
                                 current_pop_id = assigned_pop;
@@ -1424,8 +1400,6 @@ pub async fn start_sidecar_supervisor(
                                 current_events = new_events;
                                 max_session_deadline = tokio::time::Instant::now()
                                     + std::time::Duration::from_secs(next_jittered_max_session_secs());
-                            } else {
-                                new_handle.shutdown();
                             }
                             FailoverAction::None
                         }
@@ -1470,7 +1444,7 @@ pub async fn start_sidecar_supervisor(
                                     fresh_manifest,
                                 );
                                 if let Some(next_ws_url) = tuf.resolve_pop_ws_url(&next_pop_id) {
-                                    if let Ok(new_handle) = start_sidecar_with_heartbeat(
+                                    if let Some((new_handle, new_events)) = connect_and_wait_authenticated(
                                         SidecarConfig {
                                             instance_id: cfg.instance_id.clone(),
                                             pop_ws_url: next_ws_url,
@@ -1485,17 +1459,18 @@ pub async fn start_sidecar_supervisor(
                                         },
                                         cfg.heartbeat_interval_ms,
                                         cfg.blackhole_timeout_ms,
-                                    ).await {
+                                    )
+                                    .await
+                                    {
                                         current_pop_id = next_pop_id;
                                         current_handle = new_handle;
-                                        current_events = current_handle.take_events_rx().expect("events rx");
+                                        current_events = new_events;
                                         max_session_deadline = tokio::time::Instant::now()
                                             + std::time::Duration::from_secs(next_jittered_max_session_secs());
                                         break;
                                     }
                                 }
                             }
-                            // After excluding current POP fails once (e.g. single-POP outage), allow retrying all POPs.
                             exclude.clear();
                             let backoff_ms = next_jittered_backoff_ms(attempt);
                             attempt = attempt.saturating_add(1);
@@ -1520,6 +1495,31 @@ pub async fn start_sidecar_supervisor(
     Ok(SidecarSupervisorHandle {
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
     })
+}
+
+async fn connect_and_wait_authenticated(
+    cfg: SidecarConfig,
+    hb_ms: u64,
+    bh_ms: u64,
+) -> Option<(SidecarHandle, mpsc::UnboundedReceiver<SidecarEvent>)> {
+    let new_handle = start_sidecar_with_heartbeat(cfg, hb_ms, bh_ms).await.ok()?;
+    let mut new_events = new_handle.take_events_rx()?;
+    let mut authed = false;
+    let wait_res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(nev) = new_events.recv().await {
+            if matches!(nev, SidecarEvent::Authenticated { .. }) {
+                authed = true;
+                break;
+            }
+        }
+    })
+    .await;
+    if wait_res.is_ok() && authed {
+        Some((new_handle, new_events))
+    } else {
+        new_handle.shutdown();
+        None
+    }
 }
 
 async fn control_plane_http_json(
