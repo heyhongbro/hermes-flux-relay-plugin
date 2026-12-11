@@ -42,10 +42,13 @@ def check_requirements() -> bool:
 
 def validate_config(config: Any) -> bool:
     extra = getattr(config, "extra", None) or {}
-    state_dir = _resolve_runtime_state_dir(extra)
-    if _is_enrolled_at(state_dir):
-        return True
-    return bool(os.environ.get("HERMES_GATEWAY_ADDR", "").strip() or os.environ.get("HERMES_RELAY_STATE_DIR", "").strip())
+    raw_addr = str(extra.get("gateway_addr") or "").strip()
+    if raw_addr:
+        try:
+            validate_loopback_gateway_addr(raw_addr)
+        except ValueError:
+            return False
+    return True
 
 
 def is_connected_check(config: Any, mgr: Optional[Any] = None) -> bool:
@@ -57,14 +60,10 @@ def is_connected_check(config: Any, mgr: Optional[Any] = None) -> bool:
 
 
 def env_enablement() -> Optional[Dict[str, Any]]:
-    """Seeds PlatformConfig.extra when relay enrollment or explicit env is present."""
+    """Seeds PlatformConfig.extra so the adapter starts in standby even before enrollment."""
     state_dir = default_state_dir()
-    enrolled = _is_enrolled_at(state_dir)
-    gw_env = os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
-    sd_env = os.environ.get("HERMES_RELAY_STATE_DIR", "").strip()
-    if not enrolled and not gw_env and not sd_env:
-        return None
     seed: Dict[str, Any] = {"state_dir": str(state_dir)}
+    gw_env = os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
     if gw_env:
         try:
             seed["gateway_addr"] = validate_loopback_gateway_addr(gw_env)
@@ -96,6 +95,10 @@ def build_relay_adapter(config: Any, mgr: Any) -> Any:
             else:
                 startup_ctx["watch_interval_sec"] = 2.0
 
+            if hasattr(mgr, "set_running_change_callback"):
+                mgr.set_running_change_callback(
+                    lambda running: self._mark_connected() if running else self._mark_disconnected()
+                )
             proc = await asyncio.to_thread(mgr.on_gateway_startup, startup_ctx)
             if proc is not None:
                 self._mark_connected()
@@ -112,6 +115,8 @@ def build_relay_adapter(config: Any, mgr: Any) -> Any:
             return True
 
         async def disconnect(self) -> None:
+            if hasattr(mgr, "set_running_change_callback"):
+                mgr.set_running_change_callback(None)
             await asyncio.to_thread(mgr.on_gateway_shutdown)
             self._mark_disconnected()
 

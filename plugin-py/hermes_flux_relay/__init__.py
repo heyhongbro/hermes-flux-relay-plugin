@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import atexit
+import json
 import logging
 import os
 import subprocess
@@ -29,6 +31,7 @@ from .state import (
     default_state_dir,
     discover_gateway_addr,
     load_config,
+    resolve_hermes_home_dir,
     save_config,
     validate_loopback_gateway_addr,
 )
@@ -44,7 +47,7 @@ class SidecarLifecycleManager:
 
     def __init__(
         self,
-        popen_fn: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
+        popen_fn: Optional[Callable[..., subprocess.Popen[bytes]]] = None,
         watch_interval_sec: Optional[float] = None,
         probe_status_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     ) -> None:
@@ -59,7 +62,23 @@ class SidecarLifecycleManager:
         self._watch_thread: Optional[threading.Thread] = None
         self._started: bool = False
         self._stopped: bool = False
+        self._running_change_cb: Optional[Callable[[bool], None]] = None
+        self._fallback_timer: Optional[threading.Timer] = None
         self._lock = threading.Lock()
+
+    def set_running_change_callback(self, cb: Optional[Callable[[bool], None]]) -> None:
+        with self._lock:
+            self._running_change_cb = cb
+
+    def _notify_running_change(self, running: bool) -> None:
+        with self._lock:
+            cb = self._running_change_cb
+        if cb is None:
+            return
+        try:
+            cb(running)
+        except Exception:  # noqa: BLE001
+            _logger.debug("Ignoring exception in running-change callback", exc_info=True)
 
     @property
     def process(self) -> Optional[subprocess.Popen[bytes]]:
@@ -158,7 +177,8 @@ class SidecarLifecycleManager:
         if cfg.get("instance_id"):
             env["HERMES_RELAY_INSTANCE_ID"] = str(cfg["instance_id"])
         # Never pass auth tokens or pre-auth keys via command-line argv
-        self._proc = self._popen_fn([str(bin_path)], env=env)
+        popen = self._popen_fn or subprocess.Popen
+        self._proc = popen([str(bin_path)], env=env)
         self._record_config_stat(state_dir)
         return self._proc
 
@@ -186,6 +206,7 @@ class SidecarLifecycleManager:
                         prev_proc = self._proc
                         prev_rc = prev_proc.poll() if prev_proc is not None else None
                     if prev_proc is not None and prev_rc is not None:
+                        self._notify_running_change(False)
                         _logger.warning(
                             "Sidecar exited unexpectedly (code=%s); attempting restart",
                             prev_rc,
@@ -205,12 +226,47 @@ class SidecarLifecycleManager:
             self._watch_thread = t
             t.start()
 
+    def schedule_live_gateway_fallback(
+        self,
+        delay_sec: float = 1.5,
+        watch_interval_sec: float = 2.0,
+    ) -> Optional[threading.Timer]:
+        """Schedules a zero-restart standby fallback when hot-loaded inside an already-running gateway."""
+        if delay_sec < 0:
+            return None
+        with self._lock:
+            if self._started or self._stopped:
+                return None
+            if self._fallback_timer is not None:
+                self._fallback_timer.cancel()
+
+            def _on_timer() -> None:
+                with self._lock:
+                    self._fallback_timer = None
+                    if self._started or self._stopped:
+                        return
+                try:
+                    self.on_gateway_startup({"watch_interval_sec": watch_interval_sec})
+                except Exception as exc:  # noqa: BLE001
+                    _logger.warning("Live gateway standby fallback failed: %s", exc)
+
+            timer = threading.Timer(delay_sec, _on_timer)
+            timer.daemon = True
+            timer.name = "hermes-flux-relay-live-fallback"
+            self._fallback_timer = timer
+            timer.start()
+            return timer
+
     def on_gateway_startup(self, ctx: Optional[Dict[str, Any]] = None) -> Optional[subprocess.Popen[bytes]]:
         watch_interval: Optional[float] = None
         proc: Optional[subprocess.Popen[bytes]] = None
+        spawned_new = False
+        fallback_timer: Optional[threading.Timer] = None
         with self._lock:
             self._stopped = False
             self._started = True
+            fallback_timer = self._fallback_timer
+            self._fallback_timer = None
             if self._proc is not None and self._proc.poll() is None:
                 return self._proc
             cfg = dict(ctx or {})
@@ -223,6 +279,7 @@ class SidecarLifecycleManager:
             if self._is_enrolled(saved_cfg) or (cfg.get("sidecar_bin") and cfg.get("instance_id")):
                 try:
                     proc = self._start_sidecar_locked(cfg, saved_cfg, state_dir)
+                    spawned_new = True
                     watch_interval = float(raw_watch) if raw_watch is not None else None
                 except GatewayDiscoveryError as exc:
                     _logger.warning("Delaying sidecar start until local Hermes Gateway is ready: %s", exc)
@@ -230,12 +287,18 @@ class SidecarLifecycleManager:
             else:
                 watch_interval = float(raw_watch) if raw_watch is not None else None
 
+        if fallback_timer is not None:
+            fallback_timer.cancel()
+        if spawned_new:
+            self._notify_running_change(True)
         if watch_interval is not None and watch_interval > 0:
             self.start_config_watcher(watch_interval)
         return proc
 
     def reload_if_configured(self) -> Optional[subprocess.Popen[bytes]]:
         """Reloads config.json and starts the sidecar if enrollment has completed."""
+        proc: Optional[subprocess.Popen[bytes]] = None
+        spawned_new = False
         with self._lock:
             if self._stopped:
                 return None
@@ -247,7 +310,11 @@ class SidecarLifecycleManager:
             self._record_config_stat(state_dir)
             if not self._is_enrolled(saved_cfg):
                 return None
-            return self._start_sidecar_locked(cfg, saved_cfg, state_dir)
+            proc = self._start_sidecar_locked(cfg, saved_cfg, state_dir)
+            spawned_new = True
+        if spawned_new:
+            self._notify_running_change(True)
+        return proc
 
     def check_config_and_reload(self) -> Optional[subprocess.Popen[bytes]]:
         """Lazy mtime-guarded helper to start sidecar once config.json changes or gateway comes up."""
@@ -259,25 +326,29 @@ class SidecarLifecycleManager:
         return self.reload_if_configured()
 
     def on_gateway_shutdown(self, _ctx: Optional[Dict[str, Any]] = None) -> None:
+        atexit.unregister(self.on_gateway_shutdown)
         with self._lock:
             self._stopped = True
             self._started = False
+            fallback_timer = self._fallback_timer
+            self._fallback_timer = None
             self._watch_stop.set()
             watch_thread = self._watch_thread
             self._watch_thread = None
             proc = self._proc
             self._proc = None
+        if fallback_timer is not None:
+            fallback_timer.cancel()
         if watch_thread is not None and watch_thread.is_alive() and watch_thread is not threading.current_thread():
             watch_thread.join(timeout=1.0)
-        if proc is None:
-            return
-        if proc.poll() is None:
+        if proc is not None and proc.poll() is None:
             proc.terminate()
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=2)
+        self._notify_running_change(False)
 
 
 _OPTIONAL_PLATFORM_METADATA_KEYS = (
@@ -312,9 +383,47 @@ def _register_platform_compat(registry: Any, kwargs: Dict[str, Any]) -> None:
             pending.pop(bad_key)
 
 
-def register(registry: Any) -> SidecarLifecycleManager:
+def _read_pid_from_file(path: Path) -> Optional[int]:
+    """Reads a positive integer PID from JSON (``{"pid": N}``) or a bare-integer PID file."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    if raw.isdigit():
+        return int(raw)
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(payload, int) and not isinstance(payload, bool):
+        return payload if payload > 0 else None
+    if isinstance(payload, dict):
+        pid = payload.get("pid")
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            return pid
+    return None
+
+
+def _is_running_inside_live_gateway_process(hermes_home: Optional[Path] = None) -> bool:
+    """True only when plugin ``register()`` is running inside the live gateway daemon process."""
+    home = hermes_home if hermes_home is not None else resolve_hermes_home_dir()
+    current_pid = os.getpid()
+    for filename in ("gateway.pid", "gateway_state.json"):
+        if _read_pid_from_file(home / filename) == current_pid:
+            return True
+    return False
+
+
+def register(
+    registry: Any,
+    *,
+    live_gateway_fallback_delay_sec: float = 1.5,
+    live_gateway_watch_interval_sec: float = 2.0,
+) -> SidecarLifecycleManager:
     """Registers official Hermes Gateway platform adapter, CLI command, and unload cleanup."""
-    mgr = SidecarLifecycleManager(watch_interval_sec=2.0)
+    mgr = SidecarLifecycleManager(watch_interval_sec=live_gateway_watch_interval_sec)
     if hasattr(registry, "register_platform"):
         _register_platform_compat(
             registry,
@@ -345,6 +454,12 @@ def register(registry: Any) -> SidecarLifecycleManager:
             setup_fn=setup_hermes_cli_parser,
             handler_fn=handle_hermes_cli_args,
         )
+    atexit.register(mgr.on_gateway_shutdown)
     if hasattr(registry, "on_unload"):
         registry.on_unload(mgr.on_gateway_shutdown)
+    if _is_running_inside_live_gateway_process():
+        mgr.schedule_live_gateway_fallback(
+            delay_sec=live_gateway_fallback_delay_sec,
+            watch_interval_sec=live_gateway_watch_interval_sec,
+        )
     return mgr

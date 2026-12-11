@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -532,6 +533,298 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                     asyncio.run(adapter.disconnect())
                     self.assertFalse(adapter.connected)
                     self.assertFalse(is_connected_check(stub_cfg, mgr))
+                    self.assertTrue(spawned[-1].terminated)
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_l3_standby_before_enroll_auto_starts_sidecar_and_flips_adapter_connected(self) -> None:
+        install_id = "gw_standby_enroll_l3"
+
+        class GatewayHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/api/status":
+                    body = json.dumps({"overall": "ok", "install_id": install_id}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002, ARG002
+                return
+
+        gw_srv, gw_addr = _start_loopback_http_server(GatewayHandler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                hermes_home = tmp_path / "hermes-home"
+                hermes_home.mkdir()
+                state_dir = hermes_home / "relay"
+                fake_bin = tmp_path / "hermes-flux-relay-sidecar"
+                fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+                spawn_event = threading.Event()
+                spawned = []
+
+                class LiveProc:
+                    def __init__(self, cmd, env=None) -> None:
+                        self.cmd = list(cmd)
+                        self.env = dict(env or {})
+                        self.terminated = False
+                        spawned.append(self)
+                        spawn_event.set()
+
+                    def poll(self):
+                        return 0 if self.terminated else None
+
+                    def terminate(self):
+                        self.terminated = True
+
+                    def wait(self, timeout=None):  # noqa: ARG002
+                        return 0
+
+                    def kill(self):
+                        self.terminated = True
+
+                gateway_mod = types.ModuleType("gateway")
+                gateway_cfg_mod = types.ModuleType("gateway.config")
+                gateway_plat_mod = types.ModuleType("gateway.platforms")
+                gateway_base_mod = types.ModuleType("gateway.platforms.base")
+
+                class StubPlatform:
+                    def __init__(self, value: str) -> None:
+                        self.value = value
+
+                class StubSendResult:
+                    def __init__(self, success: bool, error: str = "") -> None:
+                        self.success = success
+                        self.error = error
+
+                class StubBasePlatformAdapter:
+                    def __init__(self, config=None, platform=None) -> None:
+                        self.config = config
+                        self.platform = platform
+                        self.connected = False
+
+                    def _mark_connected(self) -> None:
+                        self.connected = True
+
+                    def _mark_disconnected(self) -> None:
+                        self.connected = False
+
+                gateway_cfg_mod.Platform = StubPlatform
+                gateway_base_mod.BasePlatformAdapter = StubBasePlatformAdapter
+                gateway_base_mod.SendResult = StubSendResult
+
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(tmp_path),
+                        "USERPROFILE": str(tmp_path),
+                        "HERMES_HOME": str(hermes_home),
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("HERMES_RELAY_STATE_DIR", None)
+                    os.environ.pop("HERMES_GATEWAY_ADDR", None)
+                    seeded = env_enablement()
+                    self.assertEqual(seeded, {"state_dir": str(state_dir)})
+                    self.assertTrue(validate_config(types.SimpleNamespace(extra=seeded)))
+
+                    mgr = SidecarLifecycleManager(popen_fn=LiveProc, watch_interval_sec=0.1)
+                    cfg = types.SimpleNamespace(
+                        extra={
+                            "state_dir": str(state_dir),
+                            "sidecar_bin": str(fake_bin),
+                            "watch_interval_sec": 0.1,
+                        }
+                    )
+                    with mock.patch.dict(
+                        sys.modules,
+                        {
+                            "gateway": gateway_mod,
+                            "gateway.config": gateway_cfg_mod,
+                            "gateway.platforms": gateway_plat_mod,
+                            "gateway.platforms.base": gateway_base_mod,
+                        },
+                    ):
+                        adapter = build_relay_adapter(cfg, mgr)
+                        self.assertTrue(asyncio.run(adapter.connect()))
+                        self.assertFalse(adapter.connected)
+                        self.assertFalse(is_connected_check(cfg, mgr))
+                        self.assertEqual(len(spawned), 0)
+
+                        state_dir.mkdir(parents=True, exist_ok=True)
+                        (state_dir / "config.json").write_text(
+                            json.dumps(
+                                {
+                                    "instance_id": "inst_later_enroll",
+                                    "gateway_install_id": install_id,
+                                    "control_plane_url": "http://127.0.0.1:4100",
+                                    "gateway_addr": gw_addr,
+                                    "pop_manifest_b64": "AQID",
+                                    "root_pub_key_hex": "11" * 32,
+                                    "ed25519_seed_hex": "22" * 32,
+                                    "x25519_seed_hex": "33" * 32,
+                                    "gw_identity_pub_key_hex": "44" * 32,
+                                    "gw_pub_key_hex": "55" * 32,
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+
+                        self.assertTrue(spawn_event.wait(timeout=3.0), "standby watcher did not start sidecar after enrollment")
+                        deadline = time.monotonic() + 2.0
+                        while not (adapter.connected and is_connected_check(cfg, mgr)) and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertTrue(adapter.connected)
+                        self.assertTrue(is_connected_check(cfg, mgr))
+
+                        asyncio.run(adapter.disconnect())
+                        self.assertFalse(adapter.connected)
+                        self.assertFalse(is_connected_check(cfg, mgr))
+                        self.assertTrue(spawned[-1].terminated)
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_l3_hot_reload_inside_live_gateway_process_fallback_without_restart(self) -> None:
+        install_id = "gw_hot_reload_l3"
+
+        class GatewayHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/api/status":
+                    body = json.dumps({"overall": "ok", "install_id": install_id}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002, ARG002
+                return
+
+        gw_srv, gw_addr = _start_loopback_http_server(GatewayHandler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                hermes_home = tmp_path / "hermes-home"
+                hermes_home.mkdir()
+                state_dir = hermes_home / "relay"
+                fake_bin = tmp_path / "hermes-flux-relay-sidecar"
+                fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+                class StubRegistry:
+                    def __init__(self) -> None:
+                        self.unload_cbs = []
+
+                    def register_platform(self, **_kwargs) -> None:
+                        return
+
+                    def register_cli_command(self, **_kwargs) -> None:
+                        return
+
+                    def on_unload(self, cb) -> None:
+                        self.unload_cbs.append(cb)
+
+                # Non-gateway processes (absent PID or mismatched PID) must not arm live fallback.
+                with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
+                    (hermes_home / "gateway.pid").write_text(json.dumps({"pid": os.getpid() + 999999}), encoding="utf-8")
+                    reg_cli = StubRegistry()
+                    mgr_cli = register(
+                        reg_cli,
+                        live_gateway_fallback_delay_sec=0.05,
+                        live_gateway_watch_interval_sec=0.1,
+                    )
+                    try:
+                        self.assertIsNone(mgr_cli._fallback_timer)
+                        self.assertFalse(mgr_cli.started)
+                    finally:
+                        mgr_cli.on_gateway_shutdown()
+
+                # Live gateway process hot-reload (matching os.getpid()) enters standby without adapter.connect().
+                spawn_event = threading.Event()
+                spawned = []
+
+                class HotProc:
+                    def __init__(self, cmd, env=None) -> None:
+                        self.cmd = list(cmd)
+                        self.env = dict(env or {})
+                        self.terminated = False
+                        spawned.append(self)
+                        spawn_event.set()
+
+                    def poll(self):
+                        return 0 if self.terminated else None
+
+                    def terminate(self):
+                        self.terminated = True
+
+                    def wait(self, timeout=None):  # noqa: ARG002
+                        return 0
+
+                    def kill(self):
+                        self.terminated = True
+
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "HOME": str(tmp_path),
+                            "USERPROFILE": str(tmp_path),
+                            "HERMES_HOME": str(hermes_home),
+                        },
+                        clear=False,
+                    ),
+                    mock.patch("hermes_flux_relay.resolve_sidecar_binary", return_value=fake_bin),
+                    mock.patch("hermes_flux_relay.subprocess.Popen", side_effect=HotProc),
+                ):
+                    os.environ.pop("HERMES_RELAY_STATE_DIR", None)
+                    os.environ.pop("HERMES_GATEWAY_ADDR", None)
+                    (hermes_home / "gateway.pid").write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+                    reg_live = StubRegistry()
+                    mgr_live = register(
+                        reg_live,
+                        live_gateway_fallback_delay_sec=0.05,
+                        live_gateway_watch_interval_sec=0.1,
+                    )
+                    try:
+                        deadline = time.monotonic() + 2.0
+                        while not mgr_live.started and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertTrue(mgr_live.started)
+                        self.assertEqual(len(spawned), 0)
+
+                        state_dir.mkdir(parents=True, exist_ok=True)
+                        (state_dir / "config.json").write_text(
+                            json.dumps(
+                                {
+                                    "instance_id": "inst_hot_reload",
+                                    "gateway_install_id": install_id,
+                                    "control_plane_url": "http://127.0.0.1:4100",
+                                    "gateway_addr": gw_addr,
+                                    "pop_manifest_b64": "AQID",
+                                    "root_pub_key_hex": "11" * 32,
+                                    "ed25519_seed_hex": "22" * 32,
+                                    "x25519_seed_hex": "33" * 32,
+                                    "gw_identity_pub_key_hex": "44" * 32,
+                                    "gw_pub_key_hex": "55" * 32,
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+
+                        self.assertTrue(spawn_event.wait(timeout=3.0), "live gateway fallback did not auto-start sidecar")
+                        self.assertEqual(len(spawned), 1)
+                        self.assertTrue(mgr_live.is_running())
+                    finally:
+                        reg_live.unload_cbs[0]()
+                    self.assertFalse(mgr_live.is_running())
                     self.assertTrue(spawned[-1].terminated)
         finally:
             gw_srv.shutdown()
