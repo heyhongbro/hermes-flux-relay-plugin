@@ -144,8 +144,9 @@ jobs:
         with:
           workspaces: sidecar
       - name: Build Windows sidecar binary
+        shell: pwsh
         working-directory: sidecar
-        run: cargo build --bin hermes-flux-relay-sidecar
+        run: cargo build --bin hermes-flux-relay-sidecar --target-dir (Join-Path $env:RUNNER_TEMP "sidecar-target")
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
         with:
@@ -171,5 +172,5 @@ jobs:
           $env:PYTHONIOENCODING = "utf-8"
           & (Join-Path $venv "Scripts\python.exe") scripts/verify_hermes_host.py `
             --plugin-dir "$PWD" `
-            --sidecar-bin "$PWD\sidecar\target\debug\hermes-flux-relay-sidecar.exe" `
+            --sidecar-bin (Join-Path $env:RUNNER_TEMP "sidecar-target\debug\hermes-flux-relay-sidecar.exe") `
             --require-hermes-host

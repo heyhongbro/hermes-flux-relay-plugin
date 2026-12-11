@@ -539,7 +539,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
 
     try:
-        with tempfile.TemporaryDirectory(prefix="hermes-host-verify-") as tmp:
+        with tempfile.TemporaryDirectory(
+            prefix="hermes-host-verify-",
+            ignore_cleanup_errors=(os.name == "nt"),
+        ) as tmp:
             tmp_path = Path(tmp)
             isolated_home = tmp_path / "user-home"
             isolated_home.mkdir(parents=True, exist_ok=True)
