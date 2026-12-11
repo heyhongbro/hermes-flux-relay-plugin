@@ -771,3 +771,38 @@ async fn l2_heartbeat_pingpong_tracks_rolling_median_rtt() {
     let _ = pop_task.await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn l2_adaptive_heartbeat_jitter_and_spki_pin_builders() {
+    use hermes_flux_relay_sidecar::tunnel::{
+        build_tls_client_config, effective_heartbeat_timings, migration_jitter_delay_ms,
+        next_jittered_backoff_ms, next_jittered_max_session_secs,
+        ACTIVE_BLACKHOLE_TIMEOUT_MS, ACTIVE_HEARTBEAT_MS, DEFAULT_IDLE_BLACKHOLE_TIMEOUT_MS,
+        DEFAULT_IDLE_HEARTBEAT_MS,
+    };
+
+    assert_eq!(
+        effective_heartbeat_timings(DEFAULT_IDLE_HEARTBEAT_MS, DEFAULT_IDLE_BLACKHOLE_TIMEOUT_MS, false),
+        (10_000, 30_000)
+    );
+    assert_eq!(
+        effective_heartbeat_timings(DEFAULT_IDLE_HEARTBEAT_MS, DEFAULT_IDLE_BLACKHOLE_TIMEOUT_MS, true),
+        (ACTIVE_HEARTBEAT_MS, ACTIVE_BLACKHOLE_TIMEOUT_MS)
+    );
+    assert_eq!(effective_heartbeat_timings(200, 1000, true), (200, 1000));
+    assert_eq!(effective_heartbeat_timings(0, 0, true), (0, 0));
+
+    assert_eq!(migration_jitter_delay_ms(0, 25), 0);
+    for _ in 0..20 {
+        assert!(migration_jitter_delay_ms(10_000, 10) <= 5_000);
+        assert!(migration_jitter_delay_ms(1_500, 0) <= 1_500);
+        let b0 = next_jittered_backoff_ms(0);
+        assert!((750..=1250).contains(&b0));
+        let sess = next_jittered_max_session_secs();
+        assert!((79_201..=86_400).contains(&sess));
+    }
+
+    assert!(build_tls_client_config(Some("not-valid-b64-pin"), false).is_err());
+    let valid_pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    assert!(build_tls_client_config(Some(valid_pin), false).is_ok());
+}

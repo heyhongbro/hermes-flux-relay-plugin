@@ -2,6 +2,7 @@ pub mod envelope;
 pub mod noise;
 pub mod pkce;
 pub mod prologue;
+pub mod spki;
 pub mod wire;
 
 pub const PROTOCOL_VERSION: &str = "1";

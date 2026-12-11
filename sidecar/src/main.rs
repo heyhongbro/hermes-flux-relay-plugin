@@ -77,11 +77,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let heartbeat_interval_ms: u64 = std::env::var("HERMES_RELAY_HEARTBEAT_MS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(3000);
+            .unwrap_or(10_000);
         let blackhole_timeout_ms: u64 = std::env::var("HERMES_RELAY_BLACKHOLE_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(12000);
+            .unwrap_or(30_000);
         let preferred_pop_id = std::env::var("HERMES_RELAY_PREFERRED_POP")
             .ok()
             .map(|v| v.trim().to_string())

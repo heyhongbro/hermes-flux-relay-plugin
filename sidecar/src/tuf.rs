@@ -76,6 +76,25 @@ impl TufVerifier {
         self.pop_pins.get(pop_id).map(String::as_str)
     }
 
+    pub fn pop_pins(&self) -> &HashMap<String, String> {
+        &self.pop_pins
+    }
+
+    pub fn pop_pin_for_ws_url(&self, ws_url: &str) -> Option<&str> {
+        let authority = ws_url
+            .strip_prefix("wss://")
+            .or_else(|| ws_url.strip_prefix("ws://"))
+            .map(|rest| rest.split('/').next().unwrap_or(rest))?;
+        for (pop_id, (host, port)) in &self.pop_endpoints {
+            let matches_host_port = authority == format!("{host}:{port}")
+                || (*port == 443 && authority == host.as_str());
+            if matches_host_port {
+                return self.pop_pin(pop_id);
+            }
+        }
+        None
+    }
+
     pub fn pop_endpoints(&self) -> Vec<(String, String, u16)> {
         let mut eps: Vec<(String, String, u16)> = self
             .pop_endpoints
