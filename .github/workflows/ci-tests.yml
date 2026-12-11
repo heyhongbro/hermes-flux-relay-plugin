@@ -154,9 +154,11 @@ jobs:
       - name: Install native Windows hermes-agent in isolated venv outside repo
         shell: pwsh
         run: |
+          $hermesRepo = Join-Path $env:RUNNER_TEMP "hermes-agent"
           $venv = Join-Path $env:RUNNER_TEMP "hermes-venv"
+          git clone --depth 1 https://github.com/NousResearch/hermes-agent.git $hermesRepo
           uv venv $venv --python 3.12
-          uv pip install --python (Join-Path $venv "Scripts\python.exe") "git+https://github.com/NousResearch/hermes-agent.git"
+          uv pip install --python (Join-Path $venv "Scripts\python.exe") -e $hermesRepo
       - name: Run full host + real-sidecar verification on Windows
         shell: pwsh
         run: |
