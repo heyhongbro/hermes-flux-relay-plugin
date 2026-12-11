@@ -22,6 +22,7 @@ from .bootstrap import detect_platform_triple, resolve_sidecar_binary, sidecar_a
 from .pkce import compute_canonical_pkce_challenge, sign_gateway_pop
 from .plugin_install import (
     PLUGIN_DIR_NAME,
+    find_installed_plugin_dir,
     install_plugin_dir,
     resolve_hermes_home,
     uninstall_plugin_dir,
@@ -284,7 +285,8 @@ def _dispatch_args(
     if command == "status":
         triple = detect_platform_triple()
         cfg = load_config(state_dir)
-        plugin_dir = resolve_hermes_home() / "plugins" / PLUGIN_DIR_NAME
+        detected_plugin_dir = find_installed_plugin_dir()
+        plugin_dir = detected_plugin_dir or (resolve_hermes_home() / "plugins" / PLUGIN_DIR_NAME)
         detected_addr: Optional[str] = None
         try:
             detected_addr = discover_gateway_addr(saved_cfg=cfg)
@@ -298,7 +300,7 @@ def _dispatch_args(
                     "asset": sidecar_asset_name(triple),
                     "stateDir": str(state_dir),
                     "pluginDir": str(plugin_dir),
-                    "pluginInstalled": (plugin_dir / "plugin.yaml").is_file(),
+                    "pluginInstalled": detected_plugin_dir is not None,
                     "configured": bool(cfg.get("pop_manifest_b64") and cfg.get("instance_id")),
                     "instanceId": cfg.get("instance_id"),
                     "controlPlaneUrl": cfg.get("control_plane_url") or base,
@@ -537,10 +539,23 @@ def _dispatch_args(
             hermes_home = resolve_hermes_home()
             if hermes_home.is_dir():
                 try:
-                    plugin_res = install_plugin_dir(hermes_home=hermes_home, enable=True)
-                    out_payload["pluginInstalled"] = True
-                    out_payload["pluginDir"] = plugin_res["pluginDir"]
-                    out_payload["pluginEnabled"] = bool(plugin_res.get("pluginEnabled"))
+                    existing_plugin_dir = find_installed_plugin_dir(hermes_home)
+                    if hasattr(args, "relay_command") and existing_plugin_dir is not None:
+                        out_payload["pluginInstalled"] = True
+                        out_payload["pluginDir"] = str(existing_plugin_dir)
+                        out_payload["pluginEnabled"] = True
+                        out_payload["preservedExisting"] = True
+                    else:
+                        plugin_res = install_plugin_dir(
+                            hermes_home=hermes_home,
+                            enable=True,
+                            preserve_existing=True,
+                        )
+                        out_payload["pluginInstalled"] = True
+                        out_payload["pluginDir"] = plugin_res["pluginDir"]
+                        out_payload["pluginEnabled"] = bool(plugin_res.get("pluginEnabled"))
+                        if plugin_res.get("preservedExisting"):
+                            out_payload["preservedExisting"] = True
                 except Exception as exc:  # noqa: BLE001
                     out_payload["pluginInstalled"] = False
                     out_payload["pluginError"] = redact_secrets(str(exc))

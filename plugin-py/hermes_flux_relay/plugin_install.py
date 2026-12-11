@@ -94,17 +94,117 @@ def _run_hermes_cli(
     )
 
 
+def _manifest_declares_plugin(manifest_path: Path, plugin_name: str = PLUGIN_DIR_NAME) -> bool:
+    """True if *manifest_path* declares ``name: <plugin_name>`` without requiring PyYAML."""
+    if not manifest_path.is_file():
+        return False
+    try:
+        for line in manifest_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("name:"):
+                raw = stripped.split(":", 1)[1].strip()
+                if raw and raw[0] in ("'", '"') and len(raw) >= 2 and raw[-1] == raw[0]:
+                    raw = raw[1:-1]
+                elif "#" in raw:
+                    raw = raw.split("#", 1)[0].strip()
+                return raw == plugin_name
+    except OSError:
+        return False
+    return False
+
+
+def find_installed_plugin_dir(hermes_home: Optional[str | Path] = None) -> Optional[Path]:
+    """Locate an existing installation (catalog, Git checkout, agent, or flat dir) under ``$HERMES_HOME/plugins``."""
+    home = resolve_hermes_home(hermes_home)
+    plugins_root = home / "plugins"
+    direct = plugins_root / PLUGIN_DIR_NAME
+    if (direct / "plugin.yaml").is_file() or (direct / ".git").exists():
+        return direct
+    if not plugins_root.is_dir():
+        return None
+    try:
+        candidates = sorted(plugins_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+    for entry in candidates:
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        if _manifest_declares_plugin(entry / "plugin.yaml", PLUGIN_DIR_NAME):
+            return entry
+    return None
+
+
+def _enable_hermes_plugin(
+    *,
+    home: Path,
+    enable: bool,
+    hermes_bin: Optional[str],
+    run_fn: Optional[Callable[..., Any]],
+) -> tuple[bool, Optional[str]]:
+    cli = find_hermes_cli(hermes_bin)
+    runner = run_fn or subprocess.run
+    if not (enable and cli):
+        return False, None
+    try:
+        env = os.environ.copy()
+        env["HERMES_HOME"] = str(home)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        res = _run_hermes_cli(
+            runner,
+            [cli, "plugins", "enable", PLUGIN_DIR_NAME],
+            env,
+            allow_encoding=run_fn is None,
+        )
+        if getattr(res, "returncode", 1) == 0:
+            return True, None
+        detail = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+        return False, detail or f"hermes plugins enable exited with {getattr(res, 'returncode', 1)}"
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+
+
 def install_plugin_dir(
     *,
     hermes_home: Optional[str | Path] = None,
     enable: bool = True,
     hermes_bin: Optional[str] = None,
     run_fn: Optional[Callable[..., Any]] = None,
+    preserve_existing: bool = False,
+    force: bool = False,
 ) -> Dict[str, Any]:
-    """Install self-contained directory plugin under ``$HERMES_HOME/plugins/hermes-flux-relay``."""
+    """Install self-contained directory plugin under ``$HERMES_HOME/plugins/hermes-flux-relay``.
+
+    Preserves existing Git checkouts (and any existing Hermes plugin install when
+    ``preserve_existing=True``) instead of replacing them with a flat copy.
+    """
     home = resolve_hermes_home(hermes_home)
     plugins_root = home / "plugins"
     plugins_root.mkdir(parents=True, exist_ok=True)
+    existing = find_installed_plugin_dir(home) if not force else None
+    if existing is not None and (preserve_existing or (existing / ".git").exists()):
+        enabled, enable_error = _enable_hermes_plugin(
+            home=home,
+            enable=enable,
+            hermes_bin=hermes_bin,
+            run_fn=run_fn,
+        )
+        out: Dict[str, Any] = {
+            "ok": True,
+            "hermesHome": str(home),
+            "pluginDir": str(existing),
+            "pluginName": PLUGIN_DIR_NAME,
+            "version": PLUGIN_VERSION,
+            "pluginEnabled": enabled,
+            "preservedExisting": True,
+            "enableHint": f"hermes plugins enable {PLUGIN_DIR_NAME}",
+        }
+        if enable_error:
+            out["enableError"] = enable_error
+        return out
+
     target = plugins_root / PLUGIN_DIR_NAME
     staging = plugins_root / f".{PLUGIN_DIR_NAME}.staging-{os.getpid()}"
     if staging.exists():
@@ -129,31 +229,14 @@ def install_plugin_dir(
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
 
-    enabled = False
-    enable_error: Optional[str] = None
-    cli = find_hermes_cli(hermes_bin)
-    runner = run_fn or subprocess.run
-    if enable and cli:
-        try:
-            env = os.environ.copy()
-            env["HERMES_HOME"] = str(home)
-            env["PYTHONUTF8"] = "1"
-            env["PYTHONIOENCODING"] = "utf-8"
-            res = _run_hermes_cli(
-                runner,
-                [cli, "plugins", "enable", PLUGIN_DIR_NAME],
-                env,
-                allow_encoding=run_fn is None,
-            )
-            if getattr(res, "returncode", 1) == 0:
-                enabled = True
-            else:
-                detail = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
-                enable_error = detail or f"hermes plugins enable exited with {getattr(res, 'returncode', 1)}"
-        except Exception as exc:  # noqa: BLE001
-            enable_error = str(exc)
+    enabled, enable_error = _enable_hermes_plugin(
+        home=home,
+        enable=enable,
+        hermes_bin=hermes_bin,
+        run_fn=run_fn,
+    )
 
-    out: Dict[str, Any] = {
+    out = {
         "ok": True,
         "hermesHome": str(home),
         "pluginDir": str(target),
@@ -176,7 +259,7 @@ def uninstall_plugin_dir(
 ) -> Dict[str, Any]:
     """Disable and remove ``$HERMES_HOME/plugins/hermes-flux-relay``."""
     home = resolve_hermes_home(hermes_home)
-    target = home / "plugins" / PLUGIN_DIR_NAME
+    target = find_installed_plugin_dir(home) or (home / "plugins" / PLUGIN_DIR_NAME)
     disabled = False
     disable_error: Optional[str] = None
     cli = find_hermes_cli(hermes_bin)

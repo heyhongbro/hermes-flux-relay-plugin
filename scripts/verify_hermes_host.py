@@ -614,21 +614,29 @@ def main(argv: Optional[List[str]] = None) -> int:
                 gw_status_res = _run_cmd([hermes_bin, "gateway", "status"], env=env)
                 summary["checks"]["gatewayStatusBeforeEnroll"] = gw_status_res.stdout.strip()
 
-            # Phase 2: Enrollment (`up --auth-key-stdin`) + devices + revoke
+            # Phase 2: Enrollment (`up --auth-key-stdin` without `--no-install-plugin`) + devices + revoke
             if args.require_hermes_host and hermes_bin:
+                entry_py = hermes_home / "plugins" / "hermes-flux-relay" / "__init__.py"
+                entry_stat_before = entry_py.stat()
                 up_res = _run_cmd(
-                    [hermes_bin, "relay", "up", "--auth-key-stdin", "--no-install-plugin"],
+                    [hermes_bin, "relay", "up", "--auth-key-stdin"],
                     env=env,
                     input_text=f"{state.pre_auth_key}\n",
                 )
                 up_out = up_res.stdout
+                up_parsed_check = json.loads(up_out)
+                assert up_parsed_check.get("preservedExisting") is True, f"expected existing install preserved: {up_out}"
+                entry_stat_after = entry_py.stat()
+                assert (
+                    entry_stat_after.st_ino == entry_stat_before.st_ino
+                    and entry_stat_after.st_mtime_ns == entry_stat_before.st_mtime_ns
+                ), "hermes relay up overwrote existing installed plugin directory"
                 dev_res = _run_cmd([hermes_bin, "relay", "devices"], env=env)
                 dev_json = json.loads(dev_res.stdout)
                 rev_res = _run_cmd([hermes_bin, "relay", "revoke", "--device-id", "dev_smoke_1"], env=env)
                 rev_json = json.loads(rev_res.stdout)
                 gw_after_res = _run_cmd([hermes_bin, "gateway", "status"], env=env)
                 summary["checks"]["gatewayStatusAfterEnroll"] = gw_after_res.stdout.strip()
-                entry_py = hermes_home / "plugins" / "hermes-flux-relay" / "__init__.py"
             else:
                 import io
                 from unittest import mock

@@ -1206,6 +1206,134 @@ class PluginPyTests(unittest.TestCase):
                 for key in [k for k in list(sys.modules) if k == dir_mod_name or k.startswith(f"{dir_mod_name}.")]:
                     sys.modules.pop(key, None)
 
+    def test_up_and_install_plugin_preserve_git_and_existing_hermes_installs(self) -> None:
+        import argparse
+        import types
+        from hermes_flux_relay.cli import handle_hermes_cli_args, setup_hermes_cli_parser
+        from hermes_flux_relay.plugin_install import find_installed_plugin_dir, install_plugin_dir
+
+        def fake_exchange(url: str, method: str = "GET", body=None, headers=None):  # noqa: ARG001
+            return {
+                "ok": True,
+                "instanceId": body["instance_id"],
+                "rootPubKeyHex": "aa" * 32,
+                "popManifestB64": "AQID",
+                "sessionToken": "sess_preserve_test",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes_home = root / "hermes-home"
+            git_plugin_dir = hermes_home / "plugins" / "hermes-flux-relay-plugin"
+            (git_plugin_dir / ".git").mkdir(parents=True)
+            (git_plugin_dir / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (git_plugin_dir / "plugin.yaml").write_text('name: hermes-flux-relay\nversion: "0.1.5"\n', encoding="utf-8")
+            marker = git_plugin_dir / "custom_repo_marker.txt"
+            marker.write_text("keep-me", encoding="utf-8")
+
+            self.assertEqual(find_installed_plugin_dir(hermes_home), git_plugin_dir)
+
+            calls = []
+
+            def fake_run(cmd, env=None, capture_output=True, text=True, timeout=30):  # noqa: ARG001
+                calls.append(list(cmd))
+                return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+            # install_plugin_dir must not overwrite an existing .git checkout (even under repo dir name)
+            res = install_plugin_dir(
+                hermes_home=hermes_home,
+                enable=True,
+                hermes_bin="hermes",
+                run_fn=fake_run,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res.get("preservedExisting"))
+            self.assertEqual(res["pluginDir"], str(git_plugin_dir))
+            self.assertTrue((git_plugin_dir / ".git" / "HEAD").is_file())
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep-me")
+            self.assertEqual(calls[0], ["hermes", "plugins", "enable", "hermes-flux-relay"])
+
+            # `status` and standalone `up` (without --no-install-plugin) see & preserve the Git install
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
+                out_status = io.StringIO()
+                self.assertEqual(
+                    run_cli(["--state-dir", str(root / "s1"), "status"], stdout=out_status),
+                    0,
+                )
+                st = json.loads(out_status.getvalue())
+                self.assertTrue(st["pluginInstalled"])
+                self.assertEqual(st["pluginDir"], str(git_plugin_dir))
+
+                calls.clear()
+                out_up = io.StringIO()
+                with (
+                    mock.patch("hermes_flux_relay.plugin_install.find_hermes_cli", return_value="hermes"),
+                    mock.patch("hermes_flux_relay.plugin_install.subprocess.run", side_effect=fake_run),
+                ):
+                    rc = run_cli(
+                        [
+                            "--control-plane",
+                            "https://cloud.hermesflux.com",
+                            "--state-dir",
+                            str(root / "s1"),
+                            "up",
+                            "--auth-key-stdin",
+                            "--gateway-addr",
+                            "127.0.0.1:9119",
+                        ],
+                        stdin=io.StringIO("hf_pre_git\n"),
+                        stdout=out_up,
+                        http_json=fake_exchange,
+                    )
+                self.assertEqual(rc, 0)
+                up_payload = json.loads(out_up.getvalue())
+                self.assertTrue(up_payload.get("preservedExisting"))
+                self.assertEqual(up_payload["pluginDir"], str(git_plugin_dir))
+                self.assertEqual(marker.read_text(encoding="utf-8"), "keep-me")
+                self.assertTrue((git_plugin_dir / ".git" / "HEAD").is_file())
+
+                # Native `hermes relay up` (without --no-install-plugin) skips nested enable & preserves flat/catalog dir
+                flat_home = root / "flat-home"
+                flat_dir = flat_home / "plugins" / "hermes-flux-relay"
+                flat_dir.mkdir(parents=True)
+                (flat_dir / "plugin.yaml").write_text('name: hermes-flux-relay\nversion: "0.1.5"\n', encoding="utf-8")
+                catalog_marker = flat_dir / "catalog_stamp.txt"
+                catalog_marker.write_text("catalog", encoding="utf-8")
+
+                top = argparse.ArgumentParser(prog="hermes")
+                subs = top.add_subparsers(dest="command", required=True)
+                relay_sub = subs.add_parser("relay")
+                setup_hermes_cli_parser(relay_sub)
+                parsed = top.parse_args(
+                    [
+                        "relay",
+                        "--control-plane",
+                        "https://cloud.hermesflux.com",
+                        "--state-dir",
+                        str(root / "s2"),
+                        "up",
+                        "--auth-key-stdin",
+                        "--gateway-addr",
+                        "127.0.0.1:9119",
+                    ]
+                )
+                calls.clear()
+                out_native = io.StringIO()
+                with mock.patch.dict(os.environ, {"HERMES_HOME": str(flat_home)}, clear=False):
+                    with mock.patch("hermes_flux_relay.plugin_install.subprocess.run", side_effect=fake_run):
+                        rc_native = handle_hermes_cli_args(
+                            parsed,
+                            stdin=io.StringIO("hf_pre_native\n"),
+                            stdout=out_native,
+                            http_json=fake_exchange,
+                        )
+                self.assertEqual(rc_native, 0)
+                native_payload = json.loads(out_native.getvalue())
+                self.assertTrue(native_payload.get("preservedExisting"))
+                self.assertEqual(native_payload["pluginDir"], str(flat_dir))
+                self.assertEqual(catalog_marker.read_text(encoding="utf-8"), "catalog")
+                self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
