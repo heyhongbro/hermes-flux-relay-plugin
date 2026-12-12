@@ -4,7 +4,8 @@ use std::sync::Arc;
 use ed25519_dalek::VerifyingKey;
 use hermes_flux_relay_sidecar::identity::{SidecarIdentity, SidecarStateStore};
 use hermes_flux_relay_sidecar::tunnel::{
-    decode_base64, start_sidecar, start_sidecar_supervisor, SidecarConfig, SidecarSupervisorConfig,
+    decode_base64, send_telemetry_startup_ping, start_sidecar, start_sidecar_supervisor,
+    SidecarConfig, SidecarSupervisorConfig,
 };
 use hermes_relay_protocol::wire::SignedEnvelope;
 use prost::Message;
@@ -93,7 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         let _sup = start_sidecar_supervisor(SidecarSupervisorConfig {
             instance_id,
-            control_plane_url,
+            control_plane_url: control_plane_url.clone(),
             gateway_token,
             gateway_addr,
             identity,
@@ -106,6 +107,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             preferred_region,
         })
         .await?;
+        if std::env::var("HERMES_RELAY_TELEMETRY_ENABLED").as_deref() == Ok("1") {
+            if let Ok(anon_id) = std::env::var("HERMES_RELAY_TELEMETRY_ID") {
+                let trimmed = anon_id.trim().to_string();
+                if !trimmed.is_empty() {
+                    let cp_for_ping = control_plane_url;
+                    tokio::spawn(async move {
+                        send_telemetry_startup_ping(&cp_for_ping, &trimmed).await;
+                    });
+                }
+            }
+        }
         tokio::signal::ctrl_c().await?;
         return Ok(());
     }

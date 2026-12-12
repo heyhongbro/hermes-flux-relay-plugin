@@ -1340,6 +1340,45 @@ class PluginPyTests(unittest.TestCase):
                 self.assertEqual(catalog_marker.read_text(encoding="utf-8"), "catalog")
                 self.assertEqual(calls, [])
 
+    def test_telemetry_isolation_and_opt_in_guards(self) -> None:
+        from hermes_flux_relay.state import (
+            build_sidecar_env,
+            is_telemetry_enabled,
+            load_or_create_telemetry_state,
+            save_telemetry_opt_in,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "tele-state"
+            ident = ensure_gateway_identity(sdir, hostname="gw-box")
+            t_state = load_or_create_telemetry_state(sdir)
+            # Default OFF in standalone/offline mode and strictly isolated from install_id / instance_id
+            self.assertFalse(t_state["opt_in"])
+            self.assertNotEqual(t_state["anon_plugin_id"], ident["instance_id"])
+            self.assertNotEqual(t_state["anon_plugin_id"], ident.get("gateway_install_id"))
+            self.assertFalse(is_telemetry_enabled(t_state))
+
+            # Explicit opt-in enables telemetry unless DO_NOT_TRACK=1 or HERMES_TELEMETRY=0
+            t_on = save_telemetry_opt_in(sdir, True)
+            self.assertTrue(is_telemetry_enabled(t_on, env={}))
+            self.assertFalse(is_telemetry_enabled(t_on, env={"DO_NOT_TRACK": "1"}))
+            self.assertFalse(is_telemetry_enabled(t_on, env={"HERMES_TELEMETRY": "0"}))
+
+            cfg = {
+                "instance_id": ident["instance_id"],
+                "control_plane_url": "https://cloud.hermesflux.com",
+                "pop_manifest_b64": "AQID",
+                "root_pub_key_hex": "aa" * 32,
+                "ed25519_seed_hex": "11" * 32,
+                "x25519_seed_hex": "22" * 32,
+            }
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DO_NOT_TRACK", None)
+                os.environ.pop("HERMES_TELEMETRY", None)
+                env = build_sidecar_env(cfg, state_dir=sdir)
+                self.assertEqual(env["HERMES_RELAY_TELEMETRY_ID"], t_on["anon_plugin_id"])
+                self.assertEqual(env["HERMES_RELAY_TELEMETRY_ENABLED"], "1")
+
 
 if __name__ == "__main__":
     unittest.main()

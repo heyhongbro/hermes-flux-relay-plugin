@@ -10,6 +10,7 @@ import os
 import secrets
 import socket
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
@@ -528,4 +529,66 @@ def build_sidecar_env(
     pref_region = os.environ.get("HERMES_RELAY_PREFERRED_REGION", "").strip() or str(cfg.get("preferred_region") or "").strip()
     if pref_region:
         env["HERMES_RELAY_PREFERRED_REGION"] = pref_region
+    if state_dir is not None:
+        t_state = load_or_create_telemetry_state(state_dir)
+        env["HERMES_RELAY_TELEMETRY_ID"] = str(t_state["anon_plugin_id"])
+        env["HERMES_RELAY_TELEMETRY_ENABLED"] = "1" if is_telemetry_enabled(t_state) else "0"
     return env
+
+
+def telemetry_config_path(state_dir: Path) -> Path:
+    return state_dir / "telemetry.json"
+
+
+def is_telemetry_enabled(
+    state: Mapping[str, Any],
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    env_map = os.environ if env is None else env
+    if str(env_map.get("HERMES_TELEMETRY") or "").strip() == "0":
+        return False
+    if str(env_map.get("DO_NOT_TRACK") or "").strip() == "1":
+        return False
+    return bool(state.get("opt_in", False))
+
+
+def load_or_create_telemetry_state(state_dir: Path) -> Dict[str, Any]:
+    path = telemetry_config_path(state_dir)
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("anon_plugin_id"), str) and raw["anon_plugin_id"].strip():
+                return {
+                    "anon_plugin_id": raw["anon_plugin_id"].strip(),
+                    "opt_in": bool(raw.get("opt_in", False)),
+                }
+        except Exception:
+            pass
+    state: Dict[str, Any] = {
+        "anon_plugin_id": str(uuid.uuid4()),
+        "opt_in": False,
+    }
+    state_dir.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(path)
+    return state
+
+
+def save_telemetry_opt_in(state_dir: Path, opt_in: bool) -> Dict[str, Any]:
+    state = load_or_create_telemetry_state(state_dir)
+    state["opt_in"] = bool(opt_in)
+    path = telemetry_config_path(state_dir)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(path)
+    return state

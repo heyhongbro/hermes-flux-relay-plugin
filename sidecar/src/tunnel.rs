@@ -1914,7 +1914,18 @@ pub async fn request_pop_assignment_with_hints(
         "device_id": "gw-dev",
         "preferred_pop_id": preferred_pop_id,
         "exclude_pop_ids": exclude_pop_ids,
+        "sidecar_version": env!("CARGO_PKG_VERSION"),
+        "gateway_os": std::env::consts::OS,
+        "gateway_arch": std::env::consts::ARCH,
     });
+    if let Ok(gw_ver) = std::env::var("HERMES_GATEWAY_VERSION") {
+        let trimmed_ver = gw_ver.trim();
+        if !trimmed_ver.is_empty() {
+            if let Some(obj) = body_json.as_object_mut() {
+                obj.insert("gateway_version".to_string(), serde_json::json!(trimmed_ver));
+            }
+        }
+    }
     if let Some(region) = region_hint.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(obj) = body_json.as_object_mut() {
             obj.insert("region_hint".to_string(), serde_json::json!(region));
@@ -1940,6 +1951,29 @@ pub async fn request_pop_assignment_with_hints(
         .and_then(decode_base64)
         .and_then(|raw| SignedEnvelope::decode(raw.as_slice()).ok());
     Ok((pop_id, ticket, fresh_manifest))
+}
+
+pub async fn send_telemetry_startup_ping(cp_url: &str, anon_id: &str) {
+    let trimmed = cp_url.trim_end_matches('/');
+    let url = format!("{trimmed}/v1/telemetry/ingest");
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
+        "arm" => "arm",
+        _ => "unknown",
+    };
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "anon_id": anon_id,
+        "entity_type": "plugin",
+        "platform": "gateway_host",
+        "arch": arch,
+        "os_major": std::env::consts::OS,
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "gateway_version": std::env::var("HERMES_GATEWAY_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
+    });
+    let _ = control_plane_http_json(&url, "POST", None, Some(&payload)).await;
 }
 
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
