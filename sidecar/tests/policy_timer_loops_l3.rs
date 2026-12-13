@@ -1035,6 +1035,17 @@ async fn tc_plug_p1_03_three_timestamp_data_suppression_and_rtt_floor() {
         1,
         "QuotaState control frame must not suppress PingPong"
     );
+    for _ in 0..200 {
+        if handle.current_median_rtt_ms().is_some() {
+            break;
+        }
+        yield_steps(8).await;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        handle.current_median_rtt_ms().is_some(),
+        "Pong #1 must be ingested into last_rtt_sample_at before Phase 2 advances past ping_timeout_ms"
+    );
 
     // Phase 2: inbound SessionCredit data frames every 4s DO suppress Ping until rtt_sample_floor_ms=25s elapses!
     for _ in 0..4 {
