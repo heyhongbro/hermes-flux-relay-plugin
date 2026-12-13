@@ -166,7 +166,18 @@ impl SidecarStateStore {
     }
 
     pub fn save_anti_rollback(&self, state: &AntiRollbackState) -> Result<(), IdentityError> {
-        self.atomic_write("anti_rollback.json", &serde_json::to_vec_pretty(state)?)
+        let existing = self.load_anti_rollback().unwrap_or_default();
+        let merged = AntiRollbackState {
+            manifest_version: existing.manifest_version.max(state.manifest_version),
+            last_applied_cmd_epoch: existing
+                .last_applied_cmd_epoch
+                .max(state.last_applied_cmd_epoch),
+            pinned_root_vk_hex: state
+                .pinned_root_vk_hex
+                .clone()
+                .or(existing.pinned_root_vk_hex),
+        };
+        self.atomic_write("anti_rollback.json", &serde_json::to_vec_pretty(&merged)?)
     }
 
     /// Persist last known good signed PopManifest (base64 protobuf) for offline startup during CP outage.
