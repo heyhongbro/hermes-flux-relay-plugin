@@ -9,11 +9,13 @@ use hermes_relay_protocol::{
     prologue::{encode_prologue, PrologueFields},
     wire::{
         decode_length_prefixed, encode_length_prefixed, substream_frame, tunnel_frame,
-        CmdMigratePop, ControlCommand, DelegatedSigningKey, HttpReqHead, PingPong, PopEndpoint,
-        PopManifest, SignedEnvelope, SubstreamFrame, TunnelFrame,
+        CmdMigratePop, CmdReprobeNow, CmdUpdatePolicy, ControlCommand, DelegatedSigningKey,
+        HttpReqHead, PingPong, PopEndpoint, PopManifest, SignedEnvelope, SubstreamFrame,
+        TunnelFrame,
     },
-    DOMAIN_CONTROL_CMD, DOMAIN_POP_MANIFEST, MAX_NOISE_PLAINTEXT_LEN, WS_CLOSE_AUTH_FAILED,
-    WS_CLOSE_CREDIT_VIOLATION, WS_CLOSE_DEVICE_REVOKED, WS_CLOSE_SESSION_DISPLACED,
+    DOMAIN_CONTROL_CMD, DOMAIN_POP_MANIFEST, DOMAIN_RUNTIME_POLICY, MAX_NOISE_PLAINTEXT_LEN,
+    WS_CLOSE_AUTH_FAILED, WS_CLOSE_CREDIT_VIOLATION, WS_CLOSE_DEVICE_REVOKED,
+    WS_CLOSE_SESSION_DISPLACED,
 };
 use prost::Message;
 use serde::Deserialize;
@@ -382,6 +384,59 @@ fn l1_pop_manifest_region_pin_pingpong_and_close_codes_parity() {
     };
     let encoded_cmd = cmd.encode_to_vec();
     assert_eq!(ControlCommand::decode(encoded_cmd.as_slice()).unwrap(), cmd);
+
+    let policy_cmd = ControlCommand {
+        instance_id: "inst_cn".into(),
+        gw_pub_key: vec![0x77u8; 32],
+        cmd_epoch: 10,
+        issued_at_ms: 1_700_000_001_000,
+        expires_at_ms: 1_700_000_061_000,
+        command: Some(hermes_relay_protocol::wire::control_command::Command::UpdatePolicy(
+            CmdUpdatePolicy {
+                policy_version: 3,
+                policy_json: r#"{"probeMode":"passive_only"}"#.into(),
+            },
+        )),
+    };
+    let encoded_policy_cmd = policy_cmd.encode_to_vec();
+    assert_eq!(
+        ControlCommand::decode(encoded_policy_cmd.as_slice()).unwrap(),
+        policy_cmd
+    );
+
+    let reprobe_cmd = ControlCommand {
+        instance_id: "inst_cn".into(),
+        gw_pub_key: vec![0x77u8; 32],
+        cmd_epoch: 11,
+        issued_at_ms: 1_700_000_002_000,
+        expires_at_ms: 1_700_000_062_000,
+        command: Some(hermes_relay_protocol::wire::control_command::Command::ReprobeNow(
+            CmdReprobeNow {
+                jitter_max_ms: 2500,
+                candidate_pop_ids: vec!["pop-cn-1".into(), "pop-cn-2".into()],
+                reason: "canary_pop_online".into(),
+            },
+        )),
+    };
+    let encoded_reprobe_cmd = reprobe_cmd.encode_to_vec();
+    assert_eq!(
+        ControlCommand::decode(encoded_reprobe_cmd.as_slice()).unwrap(),
+        reprobe_cmd
+    );
+
+    let policy_env = sign_envelope(
+        &manifest_sk,
+        "kms-1",
+        DOMAIN_RUNTIME_POLICY,
+        br#"{"policyVersion":3}"#.to_vec(),
+    );
+    verify_envelope_raw(
+        &manifest_sk.verifying_key(),
+        DOMAIN_RUNTIME_POLICY,
+        &policy_env,
+    )
+    .unwrap();
+    assert_eq!(policy_env.payload_bytes, br#"{"policyVersion":3}"#);
 }
 
 fn command_type_alias(cmd: CmdMigratePop) -> hermes_relay_protocol::wire::control_command::Command {

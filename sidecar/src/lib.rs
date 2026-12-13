@@ -1,6 +1,9 @@
 pub mod guard;
+pub mod health;
 pub mod identity;
 pub mod mux;
+pub mod policy;
 pub mod proxy;
+pub mod telemetry;
 pub mod tuf;
 pub mod tunnel;

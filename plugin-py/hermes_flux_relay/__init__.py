@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Optional
 
 from .bootstrap import resolve_sidecar_binary
 from .cli import handle_hermes_cli_args, setup_hermes_cli_parser
+from .telemetry import report_plugin_error, start_stderr_drain_thread
 from .platform_adapter import (
     PLATFORM_LABEL,
     PLATFORM_NAME,
@@ -64,6 +65,7 @@ class SidecarLifecycleManager:
         self._stopped: bool = False
         self._running_change_cb: Optional[Callable[[bool], None]] = None
         self._fallback_timer: Optional[threading.Timer] = None
+        self._stderr_tail = None
         self._lock = threading.Lock()
 
     def set_running_change_callback(self, cb: Optional[Callable[[bool], None]]) -> None:
@@ -178,7 +180,11 @@ class SidecarLifecycleManager:
             env["HERMES_RELAY_INSTANCE_ID"] = str(cfg["instance_id"])
         # Never pass auth tokens or pre-auth keys via command-line argv
         popen = self._popen_fn or subprocess.Popen
-        self._proc = popen([str(bin_path)], env=env)
+        try:
+            self._proc = popen([str(bin_path)], env=env, stderr=subprocess.PIPE)
+        except TypeError:
+            self._proc = popen([str(bin_path)], env=env)
+        self._stderr_tail = start_stderr_drain_thread(self._proc)
         self._record_config_stat(state_dir)
         return self._proc
 
@@ -205,12 +211,30 @@ class SidecarLifecycleManager:
                     with self._lock:
                         prev_proc = self._proc
                         prev_rc = prev_proc.poll() if prev_proc is not None else None
+                        stderr_lines = (
+                            self._stderr_tail.snapshot()
+                            if self._stderr_tail is not None
+                            else []
+                        )
+                        cfg_snapshot = dict(self._startup_ctx)
+                    state_dir_for_watch = self._resolve_state_dir(cfg_snapshot)
                     if prev_proc is not None and prev_rc is not None:
                         self._notify_running_change(False)
                         _logger.warning(
                             "Sidecar exited unexpectedly (code=%s); attempting restart",
                             prev_rc,
                         )
+                        if prev_rc != 0:
+                            has_crash = (state_dir_for_watch / "last_crash_report.json").exists()
+                            report_plugin_error(
+                                state_dir_for_watch,
+                                code="SIDECAR_EXIT_WITH_CRASH_REPORT"
+                                if has_crash
+                                else "SIDECAR_UNEXPECTED_EXIT",
+                                stage="plugin_host",
+                                exit_code=int(prev_rc),
+                                stderr_lines=stderr_lines,
+                            )
                     try:
                         proc = self.check_config_and_reload()
                         if proc is not None:
@@ -218,9 +242,22 @@ class SidecarLifecycleManager:
                     except GatewayDiscoveryError as exc:
                         consecutive_failures += 1
                         _logger.warning("Waiting for local Hermes Gateway discovery: %s", exc)
+                        report_plugin_error(
+                            state_dir_for_watch,
+                            code="GATEWAY_DISCOVERY_WAIT",
+                            stage="bootstrap",
+                            exc=exc,
+                        )
                     except Exception as exc:  # noqa: BLE001
                         consecutive_failures += 1
                         _logger.warning("Sidecar watcher check failed: %s", exc)
+                        report_plugin_error(
+                            state_dir_for_watch,
+                            code="SIDECAR_WATCH_START_FAILED",
+                            stage="bootstrap",
+                            exc=exc,
+                            os_errno=getattr(exc, "errno", None),
+                        )
 
             t = threading.Thread(target=_watch_loop, name="hermes-flux-relay-config-watch", daemon=True)
             self._watch_thread = t
@@ -283,7 +320,22 @@ class SidecarLifecycleManager:
                     watch_interval = float(raw_watch) if raw_watch is not None else None
                 except GatewayDiscoveryError as exc:
                     _logger.warning("Delaying sidecar start until local Hermes Gateway is ready: %s", exc)
+                    report_plugin_error(
+                        state_dir,
+                        code="GATEWAY_DISCOVERY_WAIT",
+                        stage="bootstrap",
+                        exc=exc,
+                    )
                     watch_interval = float(raw_watch) if raw_watch is not None else 2.0
+                except Exception as exc:
+                    report_plugin_error(
+                        state_dir,
+                        code="SIDECAR_STARTUP_FAILED",
+                        stage="bootstrap",
+                        exc=exc,
+                        os_errno=getattr(exc, "errno", None),
+                    )
+                    raise
             else:
                 watch_interval = float(raw_watch) if raw_watch is not None else None
 

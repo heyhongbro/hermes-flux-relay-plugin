@@ -21,8 +21,33 @@ use crate::guard::{
     validate_http_request_path, validate_loopback_target, validate_ws_path, CookieJarMap,
 };
 use crate::mux::{PrioritizedMuxSender, StreamDispatchTable, SubstreamFrameReader};
+use crate::telemetry::{DiagnosticContext, SidecarTelemetryCollector};
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_substream_handler(
+    stream_id: u32,
+    rx: mpsc::Receiver<(Bytes, bool)>,
+    mux: PrioritizedMuxSender,
+    streams: Arc<StreamDispatchTable>,
+    gateway_addr: SocketAddr,
+    client_pub_key: [u8; 32],
+    cookie_jars: Arc<CookieJarMap>,
+) {
+    run_substream_handler_with_telemetry(
+        stream_id,
+        rx,
+        mux,
+        streams,
+        gateway_addr,
+        client_pub_key,
+        cookie_jars,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_substream_handler_with_telemetry(
     stream_id: u32,
     mut rx: mpsc::Receiver<(Bytes, bool)>,
     mux: PrioritizedMuxSender,
@@ -30,6 +55,7 @@ pub async fn run_substream_handler(
     gateway_addr: SocketAddr,
     client_pub_key: [u8; 32],
     cookie_jars: Arc<CookieJarMap>,
+    telemetry: Option<Arc<SidecarTelemetryCollector>>,
 ) {
     if validate_loopback_target(gateway_addr).is_err() {
         let _ = mux.send_rst(stream_id).await;
@@ -57,6 +83,7 @@ pub async fn run_substream_handler(
                         gateway_addr,
                         client_pub_key,
                         cookie_jars,
+                        telemetry,
                     )
                     .await;
                     return;
@@ -89,6 +116,7 @@ async fn handle_dispatched_stream(
     gateway_addr: SocketAddr,
     client_pub_key: [u8; 32],
     cookie_jars: Arc<CookieJarMap>,
+    telemetry: Option<Arc<SidecarTelemetryCollector>>,
 ) {
     match first.payload {
         Some(Payload::HttpReqHead(head)) => {
@@ -104,6 +132,7 @@ async fn handle_dispatched_stream(
                 gateway_addr,
                 client_pub_key,
                 cookie_jars,
+                telemetry,
             )
             .await;
         }
@@ -119,6 +148,7 @@ async fn handle_dispatched_stream(
                 gateway_addr,
                 client_pub_key,
                 cookie_jars,
+                telemetry,
             )
             .await;
         }
@@ -141,6 +171,7 @@ async fn handle_http_req(
     gateway_addr: SocketAddr,
     client_pub_key: [u8; 32],
     cookie_jars: Arc<CookieJarMap>,
+    telemetry: Option<Arc<SidecarTelemetryCollector>>,
 ) {
     let valid_path = match validate_http_request_path(&head.method, &head.path) {
         Ok(p) => p,
@@ -196,9 +227,24 @@ async fn handle_http_req(
         }
     };
 
+    let t_loopback = std::time::Instant::now();
     let stream = match TcpStream::connect(gateway_addr).await {
         Ok(s) => s,
         Err(e) => {
+            if let Some(ref tel) = telemetry {
+                tel.record_error(
+                    "sidecar_proxy_error",
+                    "LOOPBACK_HTTP_CONNECT_FAIL",
+                    vec!["PROXY_HTTP_CONNECT".into()],
+                    DiagnosticContext {
+                        stage: Some("proxy".into()),
+                        http_status: Some(502),
+                        os_errno: e.raw_os_error(),
+                        ..Default::default()
+                    },
+                    true,
+                );
+            }
             let _ = send_http_error_status(&mux, stream_id, 502, &e.to_string()).await;
             return;
         }
@@ -207,6 +253,19 @@ async fn handle_http_req(
     let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
         Ok(pair) => pair,
         Err(e) => {
+            if let Some(ref tel) = telemetry {
+                tel.record_error(
+                    "sidecar_proxy_error",
+                    "LOOPBACK_HTTP_HANDSHAKE_FAIL",
+                    vec!["PROXY_HTTP_HANDSHAKE".into()],
+                    DiagnosticContext {
+                        stage: Some("proxy".into()),
+                        http_status: Some(502),
+                        ..Default::default()
+                    },
+                    true,
+                );
+            }
             let _ = send_http_error_status(&mux, stream_id, 502, &e.to_string()).await;
             return;
         }
@@ -250,8 +309,29 @@ async fn handle_http_req(
     };
 
     let mut res = match sender.send_request(req).await {
-        Ok(r) => r,
+        Ok(r) => {
+            if let Some(ref tel) = telemetry {
+                tel.record_perf(
+                    "sidecar_loopback_rtt_ms",
+                    t_loopback.elapsed().as_millis() as u64,
+                );
+            }
+            r
+        }
         Err(e) => {
+            if let Some(ref tel) = telemetry {
+                tel.record_error(
+                    "sidecar_proxy_error",
+                    "LOOPBACK_HTTP_SEND_FAIL",
+                    vec!["PROXY_HTTP_SEND".into()],
+                    DiagnosticContext {
+                        stage: Some("proxy".into()),
+                        http_status: Some(502),
+                        ..Default::default()
+                    },
+                    true,
+                );
+            }
             let _ = send_http_error_status(&mux, stream_id, 502, &e.to_string()).await;
             return;
         }
@@ -334,6 +414,7 @@ async fn handle_ws_tunnel(
     gateway_addr: SocketAddr,
     client_pub_key: [u8; 32],
     cookie_jars: Arc<CookieJarMap>,
+    telemetry: Option<Arc<SidecarTelemetryCollector>>,
 ) {
     if let Err(e) = validate_ws_path(&ws_open.path) {
         let ack = SubstreamFrame {
@@ -378,9 +459,28 @@ async fn handle_ws_tunnel(
         }
     }
 
+    let t_ws = std::time::Instant::now();
     let (ws_stream, _) = match tokio_tungstenite::connect_async(req).await {
-        Ok(pair) => pair,
+        Ok(pair) => {
+            if let Some(ref tel) = telemetry {
+                tel.record_perf("sidecar_loopback_rtt_ms", t_ws.elapsed().as_millis() as u64);
+            }
+            pair
+        }
         Err(e) => {
+            if let Some(ref tel) = telemetry {
+                tel.record_error(
+                    "sidecar_proxy_error",
+                    "LOOPBACK_WS_CONNECT_FAIL",
+                    vec!["PROXY_WS_CONNECT".into()],
+                    DiagnosticContext {
+                        stage: Some("proxy".into()),
+                        http_status: Some(502),
+                        ..Default::default()
+                    },
+                    true,
+                );
+            }
             let ack = SubstreamFrame {
                 payload: Some(Payload::WsOpenAck(WsOpenAck {
                     ok: false,

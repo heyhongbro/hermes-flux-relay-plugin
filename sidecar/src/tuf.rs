@@ -1,14 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
 use ed25519_dalek::VerifyingKey;
-use hermes_relay_protocol::envelope::verify_and_decode;
+use hermes_relay_protocol::envelope::{verify_and_decode, verify_envelope_raw};
 use hermes_relay_protocol::wire::{
     control_command::Command, ControlCommand, DelegatedSigningKey, PopManifest, SignedEnvelope,
 };
-use hermes_relay_protocol::{DOMAIN_CONTROL_CMD, DOMAIN_POP_MANIFEST};
+use hermes_relay_protocol::{DOMAIN_CONTROL_CMD, DOMAIN_POP_MANIFEST, DOMAIN_RUNTIME_POLICY};
 use thiserror::Error;
 
 use crate::identity::AntiRollbackState;
+use crate::policy::SidecarRuntimePolicy;
 
 #[derive(Debug, Error)]
 pub enum TufError {
@@ -30,6 +31,28 @@ pub enum TufError {
     CommandEpochReplay,
     #[error("migrate target pop_id not present in verified PopManifest: {0}")]
     UntrustedTargetPop(String),
+    #[error("runtime policy validation failed: {0}")]
+    InvalidPolicy(String),
+    #[error("runtime policy version rollback detected")]
+    PolicyRollback,
+}
+
+impl TufError {
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidSignature => "TUF_INVALID_SIGNATURE",
+            Self::ManifestExpired => "TUF_MANIFEST_EXPIRED",
+            Self::ManifestRollback => "TUF_MANIFEST_ROLLBACK",
+            Self::UnknownKeyId(_) => "TUF_UNKNOWN_KEY_ID",
+            Self::SigningKeyExpired => "TUF_SIGNING_KEY_EXPIRED",
+            Self::TargetMismatch => "TUF_TARGET_MISMATCH",
+            Self::CommandExpired => "TUF_COMMAND_EXPIRED",
+            Self::CommandEpochReplay => "TUF_CMD_EPOCH_REPLAY",
+            Self::UntrustedTargetPop(_) => "TUF_UNTRUSTED_TARGET_POP",
+            Self::InvalidPolicy(_) => "TUF_INVALID_POLICY",
+            Self::PolicyRollback => "TUF_POLICY_ROLLBACK",
+        }
+    }
 }
 
 pub fn format_url_host(host: &str) -> String {
@@ -151,6 +174,21 @@ impl TufVerifier {
         &self.state
     }
 
+    pub fn sync_anti_rollback_floor(&mut self, disk: &AntiRollbackState) {
+        self.state.manifest_version = self.state.manifest_version.max(disk.manifest_version);
+        self.state.last_applied_cmd_epoch = self
+            .state
+            .last_applied_cmd_epoch
+            .max(disk.last_applied_cmd_epoch);
+        self.state.last_applied_policy_version = self
+            .state
+            .last_applied_policy_version
+            .max(disk.last_applied_policy_version);
+        if self.state.pinned_root_vk_hex.is_none() {
+            self.state.pinned_root_vk_hex = disk.pinned_root_vk_hex.clone();
+        }
+    }
+
     pub fn apply_manifest(
         &mut self,
         envelope: &SignedEnvelope,
@@ -258,7 +296,68 @@ impl TufVerifier {
                 return Err(TufError::UntrustedTargetPop(m.target_pop_id.clone()));
             }
         }
+        if let Some(Command::UpdatePolicy(up)) = &cmd.command {
+            let parsed = SidecarRuntimePolicy::parse_and_clamp(&up.policy_json)
+                .map_err(TufError::InvalidPolicy)?;
+            let eff_ver = up.policy_version.max(parsed.policy_version);
+            if eff_ver < self.state.last_applied_policy_version {
+                return Err(TufError::PolicyRollback);
+            }
+            self.state.last_applied_policy_version = eff_ver;
+        }
         self.state.last_applied_cmd_epoch = cmd.cmd_epoch;
         Ok(cmd)
+    }
+
+    pub fn verify_runtime_policy(
+        &mut self,
+        envelope: &SignedEnvelope,
+        now_ms: u64,
+    ) -> Result<SidecarRuntimePolicy, TufError> {
+        let (vk, not_before, expires) = self
+            .delegated_keys
+            .get(&envelope.key_id)
+            .ok_or_else(|| TufError::UnknownKeyId(envelope.key_id.clone()))?;
+        if now_ms < *not_before || now_ms > *expires {
+            return Err(TufError::SigningKeyExpired);
+        }
+        verify_envelope_raw(vk, DOMAIN_RUNTIME_POLICY, envelope)
+            .map_err(|_| TufError::InvalidSignature)?;
+        let raw_str = std::str::from_utf8(&envelope.payload_bytes)
+            .map_err(|e| TufError::InvalidPolicy(e.to_string()))?;
+        let policy = SidecarRuntimePolicy::parse_and_clamp(raw_str)
+            .map_err(TufError::InvalidPolicy)?;
+        if policy.policy_version < self.state.last_applied_policy_version {
+            return Err(TufError::PolicyRollback);
+        }
+        self.state.last_applied_policy_version = policy.policy_version;
+        Ok(policy)
+    }
+
+    pub fn verify_cached_policy_command(
+        &self,
+        envelope: &SignedEnvelope,
+    ) -> Result<SidecarRuntimePolicy, TufError> {
+        let (vk, _, _) = self
+            .delegated_keys
+            .get(&envelope.key_id)
+            .ok_or_else(|| TufError::UnknownKeyId(envelope.key_id.clone()))?;
+        let cmd: ControlCommand = verify_and_decode(vk, DOMAIN_CONTROL_CMD, envelope)
+            .map_err(|_| TufError::InvalidSignature)?;
+        if cmd.instance_id != self.expected_instance_id
+            || cmd.gw_pub_key.as_slice() != self.expected_gw_pub_key
+        {
+            return Err(TufError::TargetMismatch);
+        }
+        let Some(Command::UpdatePolicy(up)) = cmd.command else {
+            return Err(TufError::InvalidPolicy("cached command is not UpdatePolicy".into()));
+        };
+        let mut parsed = SidecarRuntimePolicy::parse_and_clamp(&up.policy_json)
+            .map_err(TufError::InvalidPolicy)?;
+        parsed.policy_version = up.policy_version.max(parsed.policy_version);
+        if parsed.policy_version < self.state.last_applied_policy_version {
+            return Err(TufError::PolicyRollback);
+        }
+        Ok(parsed)
     }
 }

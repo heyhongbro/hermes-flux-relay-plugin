@@ -2,8 +2,10 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -610,16 +612,16 @@ class PluginPyTests(unittest.TestCase):
         sums_bytes = f"{hashlib.sha256(bin_bytes).hexdigest()}  {asset}\n".encode("utf-8")
         sig_bytes = sk.sign(sums_bytes)
 
-        with mock.patch.dict(os.environ, {"HERMES_RELAY_MIRRORS": "https://mirror1.codepower.cloud/relay, https://mirror2.example.com/"}, clear=False):
+        with mock.patch.dict(os.environ, {"HERMES_RELAY_MIRRORS": "https://mirror1.example.invalid/relay, https://mirror2.example.com/"}, clear=False):
             mirrors = resolve_mirrors()
-            self.assertEqual(mirrors[0], "https://mirror1.codepower.cloud/relay")
+            self.assertEqual(mirrors[0], "https://mirror1.example.invalid/relay")
             self.assertEqual(mirrors[1], "https://mirror2.example.com")
 
             seen_urls = []
 
             def fake_fetch(url: str) -> bytes:
                 seen_urls.append(url)
-                if url.startswith("https://mirror1.codepower.cloud/"):
+                if url.startswith("https://mirror1.example.invalid/"):
                     raise RuntimeError("mirror1 timeout")
                 if url.endswith("/SHA256SUMS"):
                     return sums_bytes
@@ -637,7 +639,7 @@ class PluginPyTests(unittest.TestCase):
                     fetcher=fake_fetch,
                 )
                 self.assertEqual(out.read_bytes(), bin_bytes)
-                self.assertTrue(seen_urls[0].startswith("https://mirror1.codepower.cloud/relay/"))
+                self.assertTrue(seen_urls[0].startswith("https://mirror1.example.invalid/relay/"))
                 self.assertTrue(any(u.startswith("https://mirror2.example.com/") for u in seen_urls))
 
     def test_cli_main_formats_clean_errors_without_traceback(self) -> None:
@@ -1378,6 +1380,172 @@ class PluginPyTests(unittest.TestCase):
                 env = build_sidecar_env(cfg, state_dir=sdir)
                 self.assertEqual(env["HERMES_RELAY_TELEMETRY_ID"], t_on["anon_plugin_id"])
                 self.assertEqual(env["HERMES_RELAY_TELEMETRY_ENABLED"], "1")
+
+    def test_plugin_py_error_telemetry_scrubbing_rate_limit_and_optout(self) -> None:
+        from hermes_flux_relay.bootstrap import _default_fetch
+        from hermes_flux_relay.state import save_telemetry_opt_in
+        from hermes_flux_relay.telemetry import (
+            _clear_rate_limit_cache_for_tests,
+            report_plugin_error,
+            scrub_py_traceback,
+            scrub_stderr_code,
+        )
+
+        # 1. Traceback scrubber strips user home / absolute paths and caps frames at 32
+        try:
+            def _boom() -> None:
+                raise RuntimeError("secret token sk-live-xyz in message should never appear")
+
+            _boom()
+        except RuntimeError as exc:
+            frames = scrub_py_traceback(exc=exc, max_frames=32)
+            self.assertGreaterEqual(len(frames), 1)
+            for f in frames:
+                self.assertNotIn("\\Users\\", f["file"])
+                self.assertNotIn("/home/", f["file"])
+                self.assertNotIn("sk-live-xyz", json.dumps(f))
+
+        self.assertEqual(
+            scrub_stderr_code(["ok started", "FATAL ERROR SPKI_PIN_MISMATCH on pop-1"]),
+            "SPKI_PIN_MISMATCH",
+        )
+
+        # 2. Telemetry opt-in, DO_NOT_TRACK=1, and 10-min per-fingerprint rate limit
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "py-tel-state"
+            save_telemetry_opt_in(sdir, True)
+            posted = []
+
+            def fake_post(url: str, payload: dict, timeout_sec: float) -> None:
+                posted.append((url, payload, timeout_sec))
+
+            _clear_rate_limit_cache_for_tests()
+            with mock.patch.dict(os.environ, {"DO_NOT_TRACK": "1"}, clear=False):
+                sent_blocked = report_plugin_error(
+                    sdir,
+                    code="SIDECAR_UNEXPECTED_EXIT",
+                    stage="plugin_host",
+                    cp_url="https://cloud.hermesflux.com",
+                    async_send=False,
+                    poster_fn=fake_post,
+                )
+                self.assertFalse(sent_blocked)
+                self.assertEqual(posted, [])
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DO_NOT_TRACK", None)
+                os.environ.pop("HERMES_TELEMETRY", None)
+                ok1 = report_plugin_error(
+                    sdir,
+                    code="SIDECAR_UNEXPECTED_EXIT",
+                    stage="plugin_host",
+                    exit_code=137,
+                    stderr_lines=["WARN transient", "err: TUF_COMMAND_REJECTED bad epoch"],
+                    cp_url="https://cloud.hermesflux.com",
+                    async_send=False,
+                    poster_fn=fake_post,
+                )
+                # Duplicate fingerprint inside 10 min window must be rate-limited
+                ok2 = report_plugin_error(
+                    sdir,
+                    code="SIDECAR_UNEXPECTED_EXIT",
+                    stage="plugin_host",
+                    exit_code=137,
+                    stderr_lines=["WARN transient", "err: TUF_COMMAND_REJECTED bad epoch"],
+                    cp_url="https://cloud.hermesflux.com",
+                    async_send=False,
+                    poster_fn=fake_post,
+                )
+                self.assertTrue(ok1)
+                self.assertFalse(ok2)
+                self.assertEqual(len(posted), 1)
+                url, payload, timeout_val = posted[0]
+                self.assertEqual(url, "https://cloud.hermesflux.com/v1/telemetry/ingest")
+                self.assertLessEqual(timeout_val, 3.0)
+                self.assertEqual(payload["errors"][0]["category"], "plugin_py_error")
+                self.assertEqual(payload["errors"][0]["code"], "TUF_COMMAND_REJECTED")
+                self.assertEqual(payload["errors"][0]["context"]["exit_code"], 137)
+
+        # 3. Bootstrap _default_fetch uses 60s timeout
+        captured_timeouts = []
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b"ok"
+
+        def fake_urlopen(_req, timeout=None):
+            captured_timeouts.append(timeout)
+            return FakeResp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            self.assertEqual(_default_fetch("https://example.invalid/SHA256SUMS"), b"ok")
+            self.assertEqual(captured_timeouts, [60])
+
+    def test_sidecar_lifecycle_watcher_captures_stderr_on_nonzero_exit(self) -> None:
+        import time
+        from hermes_flux_relay import SidecarLifecycleManager
+        from hermes_flux_relay.state import save_telemetry_opt_in
+        from hermes_flux_relay.telemetry import _clear_rate_limit_cache_for_tests
+
+        _clear_rate_limit_cache_for_tests()
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "watch-tel"
+            save_telemetry_opt_in(sdir, True)
+            fake_bin = Path(tmp) / "fake_sidecar.cmd"
+            fake_bin.write_text("@echo off\r\n", encoding="utf-8")
+            reported = []
+            evt = threading.Event()
+
+            def capture_report(state_dir, **kwargs):
+                reported.append((state_dir, kwargs))
+                evt.set()
+                return True
+
+            class Exit17Child:
+                def __init__(self, _cmd, env=None, stderr=None):
+                    self._proc = subprocess.Popen(
+                        [sys.executable, "-c", "import sys; sys.stderr.write('ERR SPKI_PIN_MISMATCH\\n'); sys.stderr.flush(); sys.exit(17)"],
+                        env=env,
+                        stderr=stderr,
+                    )
+                    self.stderr = self._proc.stderr
+
+                def poll(self):
+                    return self._proc.poll()
+
+                def wait(self, timeout=None):
+                    return self._proc.wait(timeout=timeout)
+
+                def terminate(self):
+                    self._proc.terminate()
+
+                def kill(self):
+                    self._proc.kill()
+
+            mgr = SidecarLifecycleManager(popen_fn=Exit17Child, watch_interval_sec=0.05)
+            try:
+                with mock.patch("hermes_flux_relay.report_plugin_error", side_effect=capture_report):
+                    mgr.on_gateway_startup({
+                        "state_dir": str(sdir),
+                        "sidecar_bin": str(fake_bin),
+                        "instance_id": "inst-watch-err",
+                        "gateway_addr": "127.0.0.1:9119",
+                        "watch_interval_sec": 0.05,
+                    })
+                    self.assertTrue(evt.wait(timeout=4.0), "watcher must capture non-zero child exit and call report_plugin_error")
+            finally:
+                mgr.on_gateway_shutdown()
+
+            self.assertGreaterEqual(len(reported), 1)
+            _, kw = reported[0]
+            self.assertEqual(kw["exit_code"], 17)
+            self.assertTrue(any("SPKI_PIN_MISMATCH" in line for line in kw.get("stderr_lines", [])))
 
 
 if __name__ == "__main__":

@@ -62,18 +62,37 @@ jobs:
         working-directory: sidecar
         env:
           HERMES_RELAY_PINNED_ROOT_VK_HEX: ${{ vars.HERMES_RELAY_PINNED_ROOT_VK_HEX }}
+          HERMES_RELAY_BUILD_ID: ${{ github.sha }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo build --release --target ${{ matrix.target }}
-      - name: Stage release binary
+      - name: Stage release binary & debug symbols
         shell: bash
         run: |
-          mkdir -p dist
-          cp "sidecar/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+          mkdir -p dist dist-symbols
+          BIN_PATH="sidecar/target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          cp "$BIN_PATH" "dist/${{ matrix.asset }}"
+          if [[ "${{ matrix.bin }}" == *.exe ]]; then
+            PDB_PATH="sidecar/target/${{ matrix.target }}/release/hermes_flux_relay_sidecar.pdb"
+            if [[ -f "$PDB_PATH" ]]; then
+              cp "$PDB_PATH" "dist-symbols/${{ matrix.asset }}.pdb"
+            fi
+          elif [[ "${{ runner.os }}" == "macOS" ]] && command -v dsymutil >/dev/null 2>&1; then
+            dsymutil "$BIN_PATH" -o "dist-symbols/${{ matrix.asset }}.dSYM"
+            tar -czf "dist-symbols/${{ matrix.asset }}.dSYM.tar.gz" -C dist-symbols "${{ matrix.asset }}.dSYM"
+            rm -rf "dist-symbols/${{ matrix.asset }}.dSYM"
+          elif command -v objcopy >/dev/null 2>&1; then
+            objcopy --only-keep-debug "$BIN_PATH" "dist-symbols/${{ matrix.asset }}.debug" || true
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: sidecar-${{ matrix.target }}
           path: dist/${{ matrix.asset }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-symbols-${{ matrix.target }}
+          if-no-files-found: ignore
+          path: dist-symbols/*
 
   build-python-wheel:
     runs-on: ubuntu-24.04

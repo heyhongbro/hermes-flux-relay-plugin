@@ -1,11 +1,17 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::VerifyingKey;
 use hermes_flux_relay_sidecar::identity::{SidecarIdentity, SidecarStateStore};
+use hermes_flux_relay_sidecar::telemetry::{
+    install_panic_hook, is_telemetry_effectively_enabled, take_pending_crash_report,
+    SharedRuntimeDiag, SidecarTelemetryCollector,
+};
 use hermes_flux_relay_sidecar::tunnel::{
-    decode_base64, send_telemetry_startup_ping, start_sidecar, start_sidecar_supervisor,
-    SidecarConfig, SidecarSupervisorConfig,
+    decode_base64, send_telemetry_startup_ping, start_sidecar,
+    start_sidecar_supervisor_with_options, SidecarConfig, SidecarSupervisorConfig,
+    SupervisorOptions,
 };
 use hermes_relay_protocol::wire::SignedEnvelope;
 use prost::Message;
@@ -66,7 +72,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         _ => Arc::new(SidecarIdentity::generate()),
     };
+    let state_dir_path = PathBuf::from(&state_dir);
     let state_store = Arc::new(SidecarStateStore::new(state_dir)?);
+    let telemetry_enabled = is_telemetry_effectively_enabled();
+    let telemetry_id = std::env::var("HERMES_RELAY_TELEMETRY_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let shared_diag = Arc::new(Mutex::new(SharedRuntimeDiag::default()));
+    if telemetry_enabled {
+        install_panic_hook(state_dir_path.clone(), Arc::clone(&shared_diag));
+    }
     let gateway_token = std::env::var("HERMES_RELAY_GATEWAY_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -75,14 +91,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let manifest_b64 = std::env::var("HERMES_RELAY_POP_MANIFEST_B64")?;
         let manifest_raw = decode_base64(&manifest_b64).ok_or("invalid HERMES_RELAY_POP_MANIFEST_B64")?;
         let initial_manifest = SignedEnvelope::decode(manifest_raw.as_slice())?;
-        let heartbeat_interval_ms: u64 = std::env::var("HERMES_RELAY_HEARTBEAT_MS")
+        let hb_override_ms: Option<u64> = std::env::var("HERMES_RELAY_HEARTBEAT_MS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(10_000);
-        let blackhole_timeout_ms: u64 = std::env::var("HERMES_RELAY_BLACKHOLE_TIMEOUT_MS")
+            .filter(|&v| v > 0);
+        let bh_override_ms: Option<u64> = std::env::var("HERMES_RELAY_BLACKHOLE_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(30_000);
+            .filter(|&v| v > 0);
         let preferred_pop_id = std::env::var("HERMES_RELAY_PREFERRED_POP")
             .ok()
             .map(|v| v.trim().to_string())
@@ -92,33 +108,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
 
-        let _sup = start_sidecar_supervisor(SidecarSupervisorConfig {
-            instance_id,
-            control_plane_url: control_plane_url.clone(),
-            gateway_token,
-            gateway_addr,
-            identity,
-            state_store,
-            root_verifying_key,
-            initial_manifest,
-            heartbeat_interval_ms,
-            blackhole_timeout_ms,
-            preferred_pop_id,
-            preferred_region,
-        })
+        let telemetry_collector = SidecarTelemetryCollector::new(
+            Some(control_plane_url.clone()),
+            telemetry_id.clone(),
+            telemetry_enabled,
+        );
+        let had_pending_crash = if telemetry_enabled {
+            if let Some(crash) = take_pending_crash_report(&state_dir_path) {
+                telemetry_collector.record_pending_crash(crash);
+                true
+            } else {
+                false
+            }
+        } else {
+            let _ = take_pending_crash_report(&state_dir_path);
+            false
+        };
+
+        let sup = start_sidecar_supervisor_with_options(
+            SidecarSupervisorConfig {
+                instance_id,
+                control_plane_url: control_plane_url.clone(),
+                gateway_token,
+                gateway_addr,
+                identity,
+                state_store,
+                root_verifying_key,
+                initial_manifest,
+                heartbeat_interval_ms: hb_override_ms.unwrap_or(0),
+                blackhole_timeout_ms: bh_override_ms.unwrap_or(0),
+                preferred_pop_id,
+                preferred_region,
+            },
+            SupervisorOptions {
+                hb_override_ms,
+                bh_override_ms,
+                telemetry: Some(Arc::clone(&telemetry_collector)),
+                shared_diag: Some(Arc::clone(&shared_diag)),
+                skip_cold_start_probe_if_unseeded: true,
+                ..Default::default()
+            },
+        )
         .await?;
-        if std::env::var("HERMES_RELAY_TELEMETRY_ENABLED").as_deref() == Ok("1") {
-            if let Ok(anon_id) = std::env::var("HERMES_RELAY_TELEMETRY_ID") {
-                let trimmed = anon_id.trim().to_string();
-                if !trimmed.is_empty() {
-                    let cp_for_ping = control_plane_url;
-                    tokio::spawn(async move {
-                        send_telemetry_startup_ping(&cp_for_ping, &trimmed).await;
-                    });
-                }
+
+        let (tel_shutdown_tx, tel_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        telemetry_collector.spawn_flush_loop(sup.policy_watch(), tel_shutdown_rx);
+
+        if telemetry_enabled {
+            if had_pending_crash {
+                let pol = sup.current_policy();
+                let tc = Arc::clone(&telemetry_collector);
+                tokio::spawn(async move {
+                    tc.flush_now(pol.telemetry.max_unique_errors_per_flush, pol.telemetry.include_backtrace)
+                        .await;
+                });
+            }
+            if let Some(anon_id) = telemetry_id {
+                let cp_for_ping = control_plane_url;
+                tokio::spawn(async move {
+                    send_telemetry_startup_ping(&cp_for_ping, &anon_id).await;
+                });
             }
         }
         tokio::signal::ctrl_c().await?;
+        let _ = tel_shutdown_tx.send(());
+        sup.shutdown();
         return Ok(());
     }
 

@@ -116,7 +116,7 @@ def _default_fetch(url: str) -> bytes:
         url,
         headers={"User-Agent": f"hermes-flux-relay-cli/{PLUGIN_VERSION}"},
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
+    with urllib.request.urlopen(req, timeout=60) as resp:  # noqa: S310
         return resp.read()
 
 

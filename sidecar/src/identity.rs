@@ -22,12 +22,19 @@ pub struct AntiRollbackState {
     pub manifest_version: u64,
     pub last_applied_cmd_epoch: u64,
     #[serde(default)]
+    pub last_applied_policy_version: u64,
+    #[serde(default)]
     pub pinned_root_vk_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedManifestRecord {
     manifest_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedPolicyRecord {
+    envelope_b64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -172,6 +179,9 @@ impl SidecarStateStore {
             last_applied_cmd_epoch: existing
                 .last_applied_cmd_epoch
                 .max(state.last_applied_cmd_epoch),
+            last_applied_policy_version: existing
+                .last_applied_policy_version
+                .max(state.last_applied_policy_version),
             pinned_root_vk_hex: state
                 .pinned_root_vk_hex
                 .clone()
@@ -198,6 +208,25 @@ impl SidecarStateStore {
             return Ok(None);
         }
         Ok(Some(rec.manifest_b64))
+    }
+
+    pub fn save_cached_policy(&self, envelope_b64: &str) -> Result<(), IdentityError> {
+        let rec = CachedPolicyRecord {
+            envelope_b64: envelope_b64.to_string(),
+        };
+        self.atomic_write("runtime_policy.json", &serde_json::to_vec_pretty(&rec)?)
+    }
+
+    pub fn load_cached_policy(&self) -> Result<Option<String>, IdentityError> {
+        let path = self.state_dir.join("runtime_policy.json");
+        if !path.exists() {
+            return Ok(None);
+        }
+        let rec: CachedPolicyRecord = serde_json::from_str(&fs::read_to_string(path)?)?;
+        if rec.envelope_b64.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(rec.envelope_b64))
     }
 
     pub fn state_dir(&self) -> &Path {

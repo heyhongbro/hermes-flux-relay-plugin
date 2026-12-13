@@ -250,7 +250,7 @@ pub struct ControlCommand {
     pub issued_at_ms: u64,
     #[prost(uint64, tag = "5")]
     pub expires_at_ms: u64,
-    #[prost(oneof = "control_command::Command", tags = "10, 11, 12, 13")]
+    #[prost(oneof = "control_command::Command", tags = "10, 11, 12, 13, 14, 15")]
     pub command: Option<control_command::Command>,
 }
 
@@ -267,6 +267,10 @@ pub mod control_command {
         UpdateStandby(CmdUpdateStandby),
         #[prost(message, tag = "13")]
         DisconnectRevoked(CmdDisconnectRevoked),
+        #[prost(message, tag = "14")]
+        UpdatePolicy(CmdUpdatePolicy),
+        #[prost(message, tag = "15")]
+        ReprobeNow(CmdReprobeNow),
     }
 }
 
@@ -302,6 +306,24 @@ pub struct CmdDisconnectRevoked {
     pub client_pub_key: Vec<u8>,
     #[prost(uint64, tag = "2")]
     pub revocation_epoch: u64,
+    #[prost(string, tag = "3")]
+    pub reason: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CmdUpdatePolicy {
+    #[prost(uint64, tag = "1")]
+    pub policy_version: u64,
+    #[prost(string, tag = "2")]
+    pub policy_json: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CmdReprobeNow {
+    #[prost(uint32, tag = "1")]
+    pub jitter_max_ms: u32,
+    #[prost(string, repeated, tag = "2")]
+    pub candidate_pop_ids: Vec<String>,
     #[prost(string, tag = "3")]
     pub reason: String,
 }

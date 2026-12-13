@@ -27,6 +27,7 @@ pub const DOMAIN_PROLOGUE: &[u8] = b"hermes-flux-noise-ik-v1\0";
 pub const DOMAIN_POP_MANIFEST: &[u8] = b"hermes-flux-pop-manifest-v1\0";
 pub const DOMAIN_POP_LIVE: &[u8] = b"hermes-flux-pop-live-v1\0";
 pub const DOMAIN_CONTROL_CMD: &[u8] = b"hermes-flux-cmd-v1\0";
+pub const DOMAIN_RUNTIME_POLICY: &[u8] = b"hermes-flux-policy-v1\0";
 pub const DOMAIN_PKCE_CHALLENGE: &[u8] = b"hermes-flux-pkce-v1\0";
 pub const DOMAIN_PKCE_POP: &[u8] = b"hermes-flux-pkce-pop-v1\0";
 pub const V2_SUBKEY_INFO: &[u8] = b"hermes-flux-v2-subkey";

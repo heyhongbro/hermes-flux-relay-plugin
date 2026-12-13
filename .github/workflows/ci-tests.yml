@@ -60,6 +60,9 @@ jobs:
           assert callable(fn)
           print("Verified entry-point hermes_agent.plugins:", names)
           PY
+      - name: Verify crash symbolizer CLI entrypoint
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+        run: python scripts/symbolize_crash.py --help
 
   rust-protocol-and-sidecar-tests:
     runs-on: ubuntu-24.04

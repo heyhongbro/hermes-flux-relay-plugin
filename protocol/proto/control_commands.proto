@@ -21,6 +21,8 @@ message ControlCommand {
     CmdForceReconnect force_reconnect = 11;
     CmdUpdateStandby update_standby = 12;
     CmdDisconnectRevoked disconnect_revoked = 13;
+    CmdUpdatePolicy update_policy = 14;
+    CmdReprobeNow reprobe_now = 15;
   }
 }
 
@@ -43,5 +45,16 @@ message CmdUpdateStandby {
 message CmdDisconnectRevoked {
   bytes client_pub_key = 1; // 32-byte X25519 client static public key
   uint64 revocation_epoch = 2;
+  string reason = 3;
+}
+
+message CmdUpdatePolicy {
+  uint64 policy_version = 1;
+  string policy_json = 2; // Canonical JSON policy payload (<= 16 KB)
+}
+
+message CmdReprobeNow {
+  uint32 jitter_max_ms = 1;
+  repeated string candidate_pop_ids = 2;
   string reason = 3;
 }
