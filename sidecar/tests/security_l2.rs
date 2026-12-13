@@ -1164,3 +1164,89 @@ async fn l2_probe_ipv6_loopback_pop_and_spoofed_connect_req_stays_idle() {
     gw_task.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn tc_plug_p2_02_root_keyring_rotation_and_manifest_expiry_rollback_rejection() {
+    use hermes_flux_relay_sidecar::tuf::TufError;
+    use hermes_flux_relay_sidecar::tunnel::verify_or_pin_root_vk_with_keyring;
+
+    let root_v1_sk = SigningKey::from_bytes(&[0x71u8; 32]);
+    let root_v2_sk = SigningKey::from_bytes(&[0x72u8; 32]);
+    let rogue_sk = SigningKey::from_bytes(&[0x73u8; 32]);
+    let root_v1_vk = root_v1_sk.verifying_key();
+    let root_v2_vk = root_v2_sk.verifying_key();
+    let rogue_vk = rogue_sk.verifying_key();
+    let now = 1_700_000_000_000u64;
+
+    let mut ar = AntiRollbackState::default();
+    verify_or_pin_root_vk_with_keyring(&mut ar, &root_v1_vk, &[root_v1_vk, root_v2_vk]).unwrap();
+    assert_eq!(
+        ar.pinned_root_vk_hex.as_deref(),
+        Some(hex::encode(root_v1_vk.to_bytes()).as_str())
+    );
+    // Unapproved rogue root swap is still rejected even with an explicit keyring
+    assert!(verify_or_pin_root_vk_with_keyring(&mut ar, &rogue_vk, &[root_v1_vk, root_v2_vk]).is_err());
+    // Approved root_v2 in offline Root Keyring rotates the pin cleanly
+    verify_or_pin_root_vk_with_keyring(&mut ar, &root_v2_vk, &[root_v1_vk, root_v2_vk]).unwrap();
+    assert_eq!(
+        ar.pinned_root_vk_hex.as_deref(),
+        Some(hex::encode(root_v2_vk.to_bytes()).as_str())
+    );
+
+    let mut tuf = TufVerifier::new(
+        root_v1_vk,
+        "inst-p2-keyring".into(),
+        [0x88u8; 32],
+        AntiRollbackState::default(),
+    )
+    .with_root_keyring(vec![root_v2_vk]);
+
+    let make_manifest = |version: u64, expires_at_ms: u64, sk: &SigningKey, kid: &str| {
+        let m = PopManifest {
+            manifest_version: version,
+            issued_at_ms: now - 10_000,
+            expires_at_ms,
+            pops: vec![PopEndpoint {
+                pop_id: format!("pop-v{version}"),
+                region_id: "cn-east".into(),
+                wss_host: "pop.relay.hermesflux.com".into(),
+                port: 443,
+                spki_pin_sha256: String::new(),
+            }],
+            cmd_signing_keys: vec![],
+        };
+        sign_envelope(sk, kid, DOMAIN_POP_MANIFEST, m.encode_to_vec())
+    };
+
+    // v1 accepted under root_v1
+    tuf.apply_manifest(&make_manifest(1, now + 60_000, &root_v1_sk, "root-v1"), now)
+        .unwrap();
+    assert!(tuf.has_pop("pop-v1"));
+
+    // v2 signed by rogue root rejected
+    assert!(matches!(
+        tuf.apply_manifest(&make_manifest(2, now + 60_000, &rogue_sk, "rogue"), now),
+        Err(TufError::InvalidSignature)
+    ));
+
+    // v2 signed by rotated root_v2 in keyring accepted
+    tuf.apply_manifest(&make_manifest(2, now + 60_000, &root_v2_sk, "root-v2"), now)
+        .unwrap();
+    assert!(tuf.has_pop("pop-v2"));
+
+    // Equal or older manifest version rejected as rollback
+    assert!(matches!(
+        tuf.apply_manifest(&make_manifest(2, now + 60_000, &root_v2_sk, "root-v2"), now),
+        Err(TufError::ManifestRollback)
+    ));
+    assert!(matches!(
+        tuf.apply_manifest(&make_manifest(1, now + 60_000, &root_v1_sk, "root-v1"), now),
+        Err(TufError::ManifestRollback)
+    ));
+
+    // Expired manifest rejected even with valid version increment & keyring signature
+    assert!(matches!(
+        tuf.apply_manifest(&make_manifest(3, now - 1, &root_v2_sk, "root-v2"), now),
+        Err(TufError::ManifestExpired)
+    ));
+}

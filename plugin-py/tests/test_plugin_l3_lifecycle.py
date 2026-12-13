@@ -959,6 +959,127 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
             cp_srv.shutdown()
             cp_srv.server_close()
 
+    def test_tc_plug_p2_01_serve_sigterm_terminates_sidecar_without_orphans(self) -> None:
+        """TC-PLUG-P2-01 (Bug #10): SIGTERM forwarded to child sidecar with zero orphan survivors."""
+        import signal
+        import subprocess
+        from hermes_flux_relay.cli import _terminate_sidecar_proc, run_cli
+
+        # 1. Verify timeout fallback escalates terminate -> kill
+        class HangingProc:
+            def __init__(self) -> None:
+                self.terminated = False
+                self.killed = False
+                self.wait_calls = 0
+
+            def poll(self):
+                return 0 if self.killed else None
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def kill(self) -> None:
+                self.killed = True
+
+            def wait(self, timeout=None):  # noqa: ARG002
+                self.wait_calls += 1
+                if self.wait_calls == 1 and not self.killed:
+                    raise subprocess.TimeoutExpired(cmd="sidecar", timeout=5)
+                return -9
+
+        hanging = HangingProc()
+        _terminate_sidecar_proc(hanging, wait_timeout=0.01)
+        self.assertTrue(hanging.terminated)
+        self.assertTrue(hanging.killed)
+
+        # 2. Real sleeping subprocess spawned through CLI `serve` killed cleanly on SIGTERM
+        class GatewayHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/api/status":
+                    body = json.dumps({"overall": "ok", "install_id": "gw_sigterm_l3"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002, ANN001
+                return
+
+        gw_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GatewayHandler)
+        gw_addr = f"127.0.0.1:{gw_srv.server_address[1]}"
+        gw_thread = threading.Thread(target=gw_srv.serve_forever, daemon=True)
+        gw_thread.start()
+
+        real_procs: list[subprocess.Popen] = []
+        child_script = "import time; time.sleep(60)"
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                state_dir = tmp_path / "relay"
+                state_dir.mkdir(parents=True, exist_ok=True)
+                fake_bin = tmp_path / "hermes-flux-relay-sidecar"
+                fake_bin.write_text("#!/bin/sh\nsleep 60\n", encoding="utf-8")
+                (state_dir / "config.json").write_text(
+                    json.dumps(
+                        {
+                            "instance_id": "inst_sigterm_l3",
+                            "gateway_install_id": "gw_sigterm_l3",
+                            "control_plane_url": "http://127.0.0.1:4100",
+                            "gateway_addr": gw_addr,
+                            "pop_manifest_b64": "AQID",
+                            "root_pub_key_hex": "11" * 32,
+                            "ed25519_seed_hex": "22" * 32,
+                            "x25519_seed_hex": "33" * 32,
+                            "gw_identity_pub_key_hex": "44" * 32,
+                            "gw_pub_key_hex": "55" * 32,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                def _spawn_real_sleeper(_cmd, env=None):
+                    p = subprocess.Popen([sys.executable, "-c", child_script], env=env)
+                    real_procs.append(p)
+                    return p
+
+                def _fire_sigterm() -> None:
+                    deadline = time.monotonic() + 3.0
+                    while not real_procs and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    signal.raise_signal(signal.SIGTERM)
+
+                timer = threading.Timer(0.15, _fire_sigterm)
+                timer.start()
+                rc = run_cli(
+                    [
+                        "--state-dir",
+                        str(state_dir),
+                        "serve",
+                        "--gateway-addr",
+                        gw_addr,
+                        "--sidecar-bin",
+                        str(fake_bin),
+                    ],
+                    popen_fn=_spawn_real_sleeper,
+                )
+                timer.join(timeout=2.0)
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(real_procs), 1)
+                self.assertIsNotNone(real_procs[0].poll(), "child sidecar must not survive parent SIGTERM")
+        finally:
+            for p in real_procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=2)
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

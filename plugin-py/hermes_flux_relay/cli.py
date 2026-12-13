@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -44,6 +45,73 @@ from .state import (
 )
 
 _SECRET_PATTERN = re.compile(r"(hf_pre_[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+)")
+
+
+def _terminate_sidecar_proc(proc: Any, wait_timeout: float = 5.0) -> None:
+    poll_fn = getattr(proc, "poll", None)
+    if callable(poll_fn) and poll_fn() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=wait_timeout)
+    except subprocess.TimeoutExpired:
+        kill_fn = getattr(proc, "kill", None)
+        if callable(kill_fn):
+            try:
+                kill_fn()
+            except OSError:
+                return
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def _wait_sidecar_with_signals(proc: Any) -> int:
+    terminated_signal: Dict[str, Optional[int]] = {"code": None}
+    prev_handlers: Dict[int, Any] = {}
+    is_main = threading.current_thread() is threading.main_thread()
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        if terminated_signal["code"] is None:
+            terminated_signal["code"] = signum
+        _terminate_sidecar_proc(proc)
+
+    if is_main:
+        for sig_name in ("SIGTERM", "SIGINT"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    prev_handlers[int(sig)] = signal.getsignal(sig)
+                    signal.signal(sig, _on_signal)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+
+    try:
+        while True:
+            if terminated_signal["code"] is not None:
+                _terminate_sidecar_proc(proc)
+                return 0
+            try:
+                rc = proc.wait(timeout=0.25)
+                if terminated_signal["code"] is not None:
+                    return 0
+                return int(rc or 0)
+            except subprocess.TimeoutExpired:
+                continue
+    except KeyboardInterrupt:
+        _terminate_sidecar_proc(proc)
+        return 0
+    finally:
+        if is_main:
+            for sig_val, prev in prev_handlers.items():
+                try:
+                    signal.signal(sig_val, prev)
+                except (OSError, RuntimeError, ValueError):
+                    pass
 
 
 def redact_secrets(text: str) -> str:
@@ -615,11 +683,7 @@ def _dispatch_args(
         )
         bin_path = resolve_sidecar_binary(explicit_path=args.sidecar_bin)
         proc = (popen_fn or subprocess.Popen)([str(bin_path)], env=env)
-        try:
-            return proc.wait()
-        except KeyboardInterrupt:
-            proc.terminate()
-            return proc.wait(timeout=5)
+        return _wait_sidecar_with_signals(proc)
 
     if command == "devices":
         cfg = load_config(state_dir)

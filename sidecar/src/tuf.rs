@@ -42,6 +42,7 @@ pub fn format_url_host(host: &str) -> String {
 
 pub struct TufVerifier {
     root_pub_key: VerifyingKey,
+    extra_root_pub_keys: Vec<VerifyingKey>,
     expected_instance_id: String,
     expected_gw_pub_key: [u8; 32],
     state: AntiRollbackState,
@@ -61,6 +62,7 @@ impl TufVerifier {
     ) -> Self {
         Self {
             root_pub_key,
+            extra_root_pub_keys: Vec::new(),
             expected_instance_id,
             expected_gw_pub_key,
             state: initial_state,
@@ -69,6 +71,19 @@ impl TufVerifier {
             pop_regions: HashMap::new(),
             pop_pins: HashMap::new(),
             delegated_keys: HashMap::new(),
+        }
+    }
+
+    pub fn with_root_keyring(mut self, keys: Vec<VerifyingKey>) -> Self {
+        for vk in keys {
+            self.add_trusted_root_key(vk);
+        }
+        self
+    }
+
+    pub fn add_trusted_root_key(&mut self, vk: VerifyingKey) {
+        if vk != self.root_pub_key && !self.extra_root_pub_keys.contains(&vk) {
+            self.extra_root_pub_keys.push(vk);
         }
     }
 
@@ -158,9 +173,10 @@ impl TufVerifier {
         now_ms: u64,
         allow_equal_version: bool,
     ) -> Result<PopManifest, TufError> {
-        let manifest: PopManifest =
-            verify_and_decode(&self.root_pub_key, DOMAIN_POP_MANIFEST, envelope)
-                .map_err(|_| TufError::InvalidSignature)?;
+        let manifest: PopManifest = std::iter::once(&self.root_pub_key)
+            .chain(self.extra_root_pub_keys.iter())
+            .find_map(|vk| verify_and_decode(vk, DOMAIN_POP_MANIFEST, envelope).ok())
+            .ok_or(TufError::InvalidSignature)?;
         if now_ms > manifest.expires_at_ms {
             return Err(TufError::ManifestExpired);
         }

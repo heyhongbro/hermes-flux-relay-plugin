@@ -344,13 +344,15 @@ pub async fn start_sidecar_with_heartbeat_and_extra_root(
     info!(?probe, "verified local Hermes Gateway via /api/status");
 
     let mut anti_rollback = config.state_store.load_anti_rollback()?;
-    verify_or_pin_root_vk(&mut anti_rollback, &config.root_verifying_key)?;
+    let keyring = parse_env_root_keyring();
+    verify_or_pin_root_vk_with_keyring(&mut anti_rollback, &config.root_verifying_key, &keyring)?;
     let mut tuf = TufVerifier::new(
         config.root_verifying_key,
         config.instance_id.clone(),
         config.identity.noise_static_pub_bytes(),
         anti_rollback,
-    );
+    )
+    .with_root_keyring(keyring);
     if let Some(env) = &config.initial_manifest {
         tuf.load_bootstrap_manifest(env, now_ms())?;
     }
@@ -1159,13 +1161,15 @@ pub async fn start_sidecar_supervisor(
     cfg: SidecarSupervisorConfig,
 ) -> Result<SidecarSupervisorHandle, Box<dyn std::error::Error + Send + Sync>> {
     let mut anti_rollback = cfg.state_store.load_anti_rollback()?;
-    verify_or_pin_root_vk(&mut anti_rollback, &cfg.root_verifying_key)?;
+    let keyring = parse_env_root_keyring();
+    verify_or_pin_root_vk_with_keyring(&mut anti_rollback, &cfg.root_verifying_key, &keyring)?;
     let mut tuf = TufVerifier::new(
         cfg.root_verifying_key,
         cfg.instance_id.clone(),
         cfg.identity.noise_static_pub_bytes(),
         anti_rollback,
-    );
+    )
+    .with_root_keyring(keyring);
     let mut active_manifest = cfg.initial_manifest.clone();
     let mut bootstrap_res = tuf.load_bootstrap_manifest(&active_manifest, now_ms());
     if let Err(ref e) = bootstrap_res {
@@ -1663,19 +1667,48 @@ async fn control_plane_http_json(
     Ok(serde_json::from_slice(&raw)?)
 }
 
-pub fn verify_or_pin_root_vk(
+pub fn parse_env_root_keyring() -> Vec<VerifyingKey> {
+    let Ok(raw) = std::env::var("HERMES_RELAY_ROOT_KEYRING_HEX") else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .filter_map(|item| {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let bytes = hex::decode(trimmed).ok()?;
+            let arr = <[u8; 32]>::try_from(bytes.as_slice()).ok()?;
+            VerifyingKey::from_bytes(&arr).ok()
+        })
+        .collect()
+}
+
+pub fn verify_or_pin_root_vk_with_keyring(
     state: &mut crate::identity::AntiRollbackState,
     root_vk: &VerifyingKey,
+    allowed_keyring: &[VerifyingKey],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let vk_hex = hex::encode(root_vk.to_bytes());
     if let Some(ref pinned) = state.pinned_root_vk_hex {
         if !pinned.eq_ignore_ascii_case(&vk_hex) {
+            if allowed_keyring.contains(root_vk) {
+                state.pinned_root_vk_hex = Some(vk_hex);
+                return Ok(());
+            }
             return Err("TUF root verifying key mismatch against pinned key".into());
         }
     } else {
         state.pinned_root_vk_hex = Some(vk_hex);
     }
     Ok(())
+}
+
+pub fn verify_or_pin_root_vk(
+    state: &mut crate::identity::AntiRollbackState,
+    root_vk: &VerifyingKey,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    verify_or_pin_root_vk_with_keyring(state, root_vk, &[])
 }
 
 pub fn apply_cp_device_list(
