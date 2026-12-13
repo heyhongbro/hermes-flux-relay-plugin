@@ -15,7 +15,7 @@ use hermes_relay_protocol::envelope::sign_envelope;
 use hermes_relay_protocol::spki::encode_spki_pin_sha256;
 use hermes_relay_protocol::wire::{
     control_command::Command, tunnel_frame::Body, AuthAck, CmdForceReconnect, CmdMigratePop,
-    ControlCommand, DelegatedSigningKey, PopEndpoint, PopManifest, TunnelFrame,
+    ControlCommand, DelegatedSigningKey, PopEndpoint, PopManifest, SignedEnvelope, TunnelFrame,
 };
 use hermes_relay_protocol::{DOMAIN_CONTROL_CMD, DOMAIN_POP_MANIFEST};
 use prost::Message;
