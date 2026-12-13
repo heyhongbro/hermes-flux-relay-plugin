@@ -56,6 +56,13 @@ async fn yield_steps(n: usize) {
     }
 }
 
+async fn flush_loopback_io() {
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(2));
+        yield_steps(8).await;
+    }
+}
+
 async fn spawn_mock_gw() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let gw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_addr = gw.local_addr().unwrap();
@@ -571,7 +578,13 @@ async fn tc_plug_p1_03_passive_only_2h_zero_probes_then_3x_high_rtt_switches_via
         }
         .encode_to_vec(),
     );
-    yield_steps(10).await;
+    for _ in 0..200 {
+        if sup.current_policy().policy_version == 5 {
+            break;
+        }
+        yield_steps(8).await;
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(sup.current_policy().policy_version, 5);
 
     // Advance in 1s virtual ticks so every 300ms pong returns before ping_timeout_ms (5s),
@@ -999,6 +1012,7 @@ async fn tc_plug_p1_03_three_timestamp_data_suppression_and_rtt_floor() {
     .await
     .unwrap();
     yield_steps(10).await;
+    flush_loopback_io().await;
 
     let push_tx = pop.ws_push_tx.lock().unwrap().clone().expect("push tx");
     // Phase 1: non-data QuotaState frames every 4s must NOT suppress 10s Ping (still updates last_any_inbound_at)
@@ -1014,7 +1028,7 @@ async fn tc_plug_p1_03_three_timestamp_data_suppression_and_rtt_floor() {
             }
             .encode_to_vec(),
         );
-        yield_steps(6).await;
+        flush_loopback_io().await;
     }
     assert_eq!(
         pop.ws_ping_rx_hits.load(Ordering::SeqCst),
@@ -1037,7 +1051,7 @@ async fn tc_plug_p1_03_three_timestamp_data_suppression_and_rtt_floor() {
             }
             .encode_to_vec(),
         );
-        yield_steps(6).await;
+        flush_loopback_io().await;
     }
     assert_eq!(
         pop.ws_ping_rx_hits.load(Ordering::SeqCst),
@@ -1061,7 +1075,7 @@ async fn tc_plug_p1_03_three_timestamp_data_suppression_and_rtt_floor() {
             }
             .encode_to_vec(),
         );
-        yield_steps(6).await;
+        flush_loopback_io().await;
     }
     assert!(
         pop.ws_ping_rx_hits.load(Ordering::SeqCst) >= 2,
