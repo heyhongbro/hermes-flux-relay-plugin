@@ -1,0 +1,36 @@
+name: Dispatch Real Cloud E2E
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  dispatch-cloud-e2e:
+    name: Trigger Real Cloud+POP+Gateway E2E
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch repository_dispatch to flux-cloud-platform
+        shell: bash
+        env:
+          DISPATCH_TOKEN: ${{ secrets.FLUX_CLOUD_DISPATCH_TOKEN || '' }}
+          TARGET_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TARGET_REF: ${{ github.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DISPATCH_TOKEN" ]; then
+            echo "ERROR: FLUX_CLOUD_DISPATCH_TOKEN secret is not configured. See flux-cloud-platform/docs/REAL_E2E_AND_RELEASE_GUIDE.md." >&2
+            exit 1
+          fi
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer $DISPATCH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/heyhongbro/flux-cloud-platform/dispatches" \
+            -d "{\"event_type\":\"e2e-plugin-pr\",\"client_payload\":{\"repo\":\"${TARGET_REPO}\",\"sha\":\"${TARGET_SHA}\",\"ref\":\"${TARGET_REF}\",\"pr_number\":\"${PR_NUMBER}\"}}"
+          echo "Dispatched e2e-plugin-pr for ${TARGET_REPO}@${TARGET_SHA}."

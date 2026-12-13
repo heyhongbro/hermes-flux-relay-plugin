@@ -109,6 +109,22 @@ jobs:
           python-version: '3.12'
       - name: Install cryptography for release signing
         run: pip install cryptography
+      - name: Classify tag channel (stable vs pre-release)
+        id: tag_meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "channel=stable" >> "$GITHUB_OUTPUT"
+          elif [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-(pre|rc|alpha|beta)\.[0-9A-Za-z.-]+$ ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "channel=prerelease" >> "$GITHUB_OUTPUT"
+          else
+            echo "ERROR: Invalid release tag '$TAG'. Expected vX.Y.Z or vX.Y.Z-pre.N" >&2
+            exit 1
+          fi
       - name: Generate SHA256SUMS and sign SHA256SUMS.sig
         working-directory: artifacts
         env:
@@ -130,8 +146,11 @@ jobs:
           PY
       - uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ steps.tag_meta.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.tag_meta.outputs.is_prerelease != 'true' }}
           files: artifacts/*
-      - name: Trigger website deploy hook
+      - name: Trigger website deploy hook (stable releases only)
+        if: steps.tag_meta.outputs.is_prerelease != 'true'
         env:
           WEBSITE_DEPLOY_HOOK: ${{ secrets.WEBSITE_DEPLOY_HOOK || '' }}
         run: |

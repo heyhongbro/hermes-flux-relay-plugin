@@ -181,8 +181,19 @@ pub fn build_tls_client_config(
     expected_pin: Option<&str>,
     allow_resumption: bool,
 ) -> Result<rustls::ClientConfig, Box<dyn std::error::Error + Send + Sync>> {
+    build_tls_client_config_with_extra_root(expected_pin, allow_resumption, None)
+}
+
+pub fn build_tls_client_config_with_extra_root(
+    expected_pin: Option<&str>,
+    allow_resumption: bool,
+    extra_root_ca_der: Option<&[u8]>,
+) -> Result<rustls::ClientConfig, Box<dyn std::error::Error + Send + Sync>> {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(ca_der) = extra_root_ca_der {
+        root_store.add(rustls::pki_types::CertificateDer::from(ca_der.to_vec()))?;
+    }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls_cfg = if let Some(pin) = expected_pin.map(str::trim).filter(|s| !s.is_empty()) {
         let _ = decode_spki_pin_sha256(pin).ok_or("invalid spki_pin_sha256 in PopManifest")?;
@@ -234,6 +245,8 @@ pub struct SidecarConfig {
     pub initial_manifest: Option<SignedEnvelope>,
     pub control_plane_url: Option<String>,
     pub gateway_token: Option<String>,
+    /// Test-only extra Root CA DER appended to WebPKI roots (never wired from CLI/env in production).
+    pub extra_root_ca_der: Option<Vec<u8>>,
 }
 
 enum ClientSessionState {
@@ -321,7 +334,11 @@ pub async fn start_sidecar_with_heartbeat(
     let expected_pin = tuf.pop_pin_for_ws_url(&config.pop_ws_url).map(str::to_string);
 
     let (ws_stream, _) = if config.pop_ws_url.starts_with("wss://") {
-        let tls_cfg = build_tls_client_config(expected_pin.as_deref(), true)?;
+        let tls_cfg = build_tls_client_config_with_extra_root(
+            expected_pin.as_deref(),
+            true,
+            config.extra_root_ca_der.as_deref(),
+        )?;
         let (stream, resp) = tokio_tungstenite::connect_async_tls_with_config(
             &config.pop_ws_url,
             None,
@@ -1477,6 +1494,7 @@ fn build_supervisor_sidecar_config(
         initial_manifest: Some(active_manifest.clone()),
         control_plane_url: Some(cfg.control_plane_url.clone()),
         gateway_token: cfg.gateway_token.clone(),
+        extra_root_ca_der: None,
     }
 }
 
@@ -1746,6 +1764,18 @@ async fn probe_single_pop_sample(
     expected_pin: Option<&str>,
     sample_budget: std::time::Duration,
 ) -> Option<u32> {
+    probe_single_pop_sample_with_extra_root(host, port, use_tls, expected_pin, None, sample_budget)
+        .await
+}
+
+pub async fn probe_single_pop_sample_with_extra_root(
+    host: &str,
+    port: u16,
+    use_tls: bool,
+    expected_pin: Option<&str>,
+    extra_root_ca_der: Option<&[u8]>,
+    sample_budget: std::time::Duration,
+) -> Option<u32> {
     use rustls::pki_types::ServerName;
 
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
@@ -1761,7 +1791,9 @@ async fn probe_single_pop_sample(
                 continue;
             };
             if use_tls {
-                let Ok(tls_cfg) = build_tls_client_config(expected_pin, false) else {
+                let Ok(tls_cfg) =
+                    build_tls_client_config_with_extra_root(expected_pin, false, extra_root_ca_der)
+                else {
                     return None;
                 };
                 let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
