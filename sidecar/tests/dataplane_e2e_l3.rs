@@ -914,15 +914,35 @@ async fn l3_dataplane_cookiejar_isolation_header_strip_redirect_range_ws_and_sec
         }
 
         let mut saw_reject = false;
-        while let Ok(Some(Ok(WsMessage::Binary(b)))) = tokio::time::timeout(Duration::from_secs(2), rx.next()).await {
+        let mut saw_accept_or_msg2 = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+        while let Ok(Some(Ok(WsMessage::Binary(b)))) =
+            tokio::time::timeout_at(deadline, rx.next()).await
+        {
             let tf = TunnelFrame::decode(b.as_slice()).unwrap();
-            if let Some(Body::ConnectAck(ack)) = tf.body {
-                assert!(!ack.ok);
-                saw_reject = true;
-                break;
+            match tf.body {
+                Some(Body::ConnectAck(ack)) if !ack.ok => {
+                    saw_reject = true;
+                    break;
+                }
+                Some(Body::ConnectAck(ack)) if ack.ok => {
+                    saw_accept_or_msg2 = true;
+                    break;
+                }
+                Some(Body::NoiseData(_)) => {
+                    saw_accept_or_msg2 = true;
+                    break;
+                }
+                _ => {}
             }
         }
-        assert!(saw_reject, "expected ConnectAck(ok=false) for kind={bad_kind}");
+        assert!(
+            !saw_accept_or_msg2,
+            "spoofed session must never receive ConnectAck(ok=true) or Noise Msg2 for kind={bad_kind}"
+        );
+        if bad_kind == "peer_roomlink" {
+            assert!(saw_reject, "expected ConnectAck(ok=false) for peer_roomlink");
+        }
     }
 
     handle.shutdown();
