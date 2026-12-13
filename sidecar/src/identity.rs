@@ -25,6 +25,11 @@ pub struct AntiRollbackState {
     pub pinned_root_vk_hex: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedManifestRecord {
+    manifest_b64: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RevokedDeviceRecord {
     pub client_pub_key_hex: String,
@@ -162,6 +167,26 @@ impl SidecarStateStore {
 
     pub fn save_anti_rollback(&self, state: &AntiRollbackState) -> Result<(), IdentityError> {
         self.atomic_write("anti_rollback.json", &serde_json::to_vec_pretty(state)?)
+    }
+
+    /// Persist last known good signed PopManifest (base64 protobuf) for offline startup during CP outage.
+    pub fn save_cached_manifest(&self, manifest_b64: &str) -> Result<(), IdentityError> {
+        let rec = CachedManifestRecord {
+            manifest_b64: manifest_b64.to_string(),
+        };
+        self.atomic_write("last_known_good_catalog.json", &serde_json::to_vec_pretty(&rec)?)
+    }
+
+    pub fn load_cached_manifest(&self) -> Result<Option<String>, IdentityError> {
+        let path = self.state_dir.join("last_known_good_catalog.json");
+        if !path.exists() {
+            return Ok(None);
+        }
+        let rec: CachedManifestRecord = serde_json::from_str(&fs::read_to_string(path)?)?;
+        if rec.manifest_b64.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(rec.manifest_b64))
     }
 
     pub fn state_dir(&self) -> &Path {

@@ -22,7 +22,7 @@ use rand_core::{OsRng, RngCore};
 use tokio::sync::{mpsc, oneshot, Notify, RwLock};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::Connector;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::guard::{probe_hermes_gateway_status, validate_loopback_target, CookieJarMap};
 use crate::identity::{RevokedDeviceRecord, SidecarIdentity, SidecarStateStore};
@@ -42,6 +42,10 @@ pub const ACTIVE_BLACKHOLE_TIMEOUT_MS: u64 = 12_000;
 
 fn next_random_u64() -> u64 {
     OsRng.next_u64()
+}
+
+fn is_terminal_close_reason(reason: &str) -> bool {
+    reason.starts_with("terminal_close:")
 }
 
 pub fn is_tunnel_active(
@@ -538,8 +542,15 @@ pub async fn start_sidecar_with_heartbeat_and_extra_root(
                     last_inbound_at = tokio::time::Instant::now();
                     let raw = match msg {
                         WsMessage::Binary(b) => b,
-                        WsMessage::Close(_) => {
-                            disconnect_reason = Some("ws_closed".into());
+                        WsMessage::Close(frame_opt) => {
+                            let code = frame_opt.as_ref().map(|cf| u16::from(cf.code));
+                            disconnect_reason = Some(match code {
+                                Some(4003) => "terminal_close:4003:DEVICE_REVOKED".into(),
+                                Some(4009) => "terminal_close:4009:SESSION_DISPLACED".into(),
+                                Some(4010) => "terminal_close:4010:CREDIT_VIOLATION".into(),
+                                Some(c) => format!("ws_closed:{c}"),
+                                None => "ws_closed".into(),
+                            });
                             break;
                         }
                         _ => continue,
@@ -1186,6 +1197,9 @@ pub async fn start_sidecar_supervisor(
         bootstrap_res?;
     }
     cfg.state_store.save_anti_rollback(tuf.anti_rollback_state())?;
+    let _ = cfg
+        .state_store
+        .save_cached_manifest(&encode_base64(&active_manifest.encode_to_vec()));
     let first_ws_url = tuf
         .resolve_pop_ws_url(&current_pop_id)
         .ok_or_else(|| format!("untrusted initial POP from scheduler: {current_pop_id}"))?;
@@ -1211,6 +1225,7 @@ pub async fn start_sidecar_supervisor(
         enum FailoverAction {
             None,
             Failover { exclude_current: bool },
+            StopTerminal,
         }
 
         loop {
@@ -1340,8 +1355,13 @@ pub async fn start_sidecar_supervisor(
                     let action = match ev_opt {
                         None => FailoverAction::Failover { exclude_current: true },
                         Some(SidecarEvent::Disconnected { reason }) => {
-                            warn!(pop = %current_pop_id, %reason, "POP disconnected; failing over to standby POP");
-                            FailoverAction::Failover { exclude_current: true }
+                            if is_terminal_close_reason(&reason) {
+                                error!(pop = %current_pop_id, %reason, "received terminal POP close code; stopping supervisor without failover");
+                                FailoverAction::StopTerminal
+                            } else {
+                                warn!(pop = %current_pop_id, %reason, "POP disconnected; failing over to standby POP");
+                                FailoverAction::Failover { exclude_current: true }
+                            }
                         }
                         Some(SidecarEvent::ForceReconnectRequested { jitter_max_ms }) => {
                             let delay_ms = migration_jitter_delay_ms(jitter_max_ms, 0);
@@ -1417,6 +1437,10 @@ pub async fn start_sidecar_supervisor(
                         Some(_) => FailoverAction::None,
                     };
 
+                    if let FailoverAction::StopTerminal = action {
+                        current_handle.shutdown();
+                        break;
+                    }
                     if let FailoverAction::Failover { exclude_current } = action {
                         current_handle.shutdown();
                         let mut attempt: u32 = 0;
@@ -1733,6 +1757,11 @@ fn try_apply_refreshed_manifest(
                 if let Err(e) = state_store.save_anti_rollback(tuf.anti_rollback_state()) {
                     warn!(error = %e, "failed to persist refreshed anti-rollback state");
                 }
+                if let Err(e) =
+                    state_store.save_cached_manifest(&encode_base64(&active_manifest.encode_to_vec()))
+                {
+                    warn!(error = %e, "failed to persist last_known_good_catalog");
+                }
             }
             Err(e) => {
                 warn!(error = %e, "ignoring invalid/stale popManifestB64 from scheduler assign");
@@ -2025,6 +2054,29 @@ pub async fn send_telemetry_startup_ping(cp_url: &str, anon_id: &str) {
         "gateway_version": std::env::var("HERMES_GATEWAY_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
     });
     let _ = control_plane_http_json(&url, "POST", None, Some(&payload)).await;
+}
+
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
