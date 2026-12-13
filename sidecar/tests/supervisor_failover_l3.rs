@@ -6,7 +6,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
 use hermes_flux_relay_sidecar::identity::{SidecarIdentity, SidecarStateStore};
 use hermes_flux_relay_sidecar::tunnel::{
-    probe_single_pop_sample_with_extra_root, start_sidecar, SidecarConfig, SidecarEvent,
+    probe_single_pop_sample_with_extra_root, start_sidecar_with_extra_root, SidecarConfig,
+    SidecarEvent,
 };
 use hermes_relay_protocol::envelope::sign_envelope;
 use hermes_relay_protocol::spki::encode_spki_pin_sha256;
@@ -277,19 +278,21 @@ async fn l3_live_wss_tls_webpki_and_spki_pinning_on_tunnel_and_rtt_probe() {
 
     // 2a. Valid pin + trusted test CA -> Authenticated
     let store_ok = Arc::new(SidecarStateStore::new(tmp_base.join("ok")).unwrap());
-    let handle_ok = start_sidecar(SidecarConfig {
-        instance_id: "inst-tls-l3".into(),
-        pop_ws_url: wss_url.clone(),
-        pop_ticket: b"tls-ticket".to_vec(),
-        gateway_addr: gw_addr,
-        identity: Arc::clone(&sidecar_id),
-        state_store: store_ok,
-        root_verifying_key: root_sk.verifying_key(),
-        initial_manifest: Some(make_manifest(&leaf_pin)),
-        control_plane_url: None,
-        gateway_token: None,
-        extra_root_ca_der: Some(ca_der.clone()),
-    })
+    let handle_ok = start_sidecar_with_extra_root(
+        SidecarConfig {
+            instance_id: "inst-tls-l3".into(),
+            pop_ws_url: wss_url.clone(),
+            pop_ticket: b"tls-ticket".to_vec(),
+            gateway_addr: gw_addr,
+            identity: Arc::clone(&sidecar_id),
+            state_store: store_ok,
+            root_verifying_key: root_sk.verifying_key(),
+            initial_manifest: Some(make_manifest(&leaf_pin)),
+            control_plane_url: None,
+            gateway_token: None,
+        },
+        Some(ca_der.clone()),
+    )
     .await
     .expect("wss start_sidecar with valid CA+SPKI must succeed");
     let mut ev_ok = handle_ok.take_events_rx().unwrap();
@@ -305,37 +308,41 @@ async fn l3_live_wss_tls_webpki_and_spki_pinning_on_tunnel_and_rtt_probe() {
 
     // 2b. Wrong SPKI pin -> rejected
     let store_bad_pin = Arc::new(SidecarStateStore::new(tmp_base.join("badpin")).unwrap());
-    let res_bad_pin = start_sidecar(SidecarConfig {
-        instance_id: "inst-tls-l3".into(),
-        pop_ws_url: wss_url.clone(),
-        pop_ticket: b"tls-ticket".to_vec(),
-        gateway_addr: gw_addr,
-        identity: Arc::clone(&sidecar_id),
-        state_store: store_bad_pin,
-        root_verifying_key: root_sk.verifying_key(),
-        initial_manifest: Some(make_manifest(wrong_pin)),
-        control_plane_url: None,
-        gateway_token: None,
-        extra_root_ca_der: Some(ca_der),
-    })
+    let res_bad_pin = start_sidecar_with_extra_root(
+        SidecarConfig {
+            instance_id: "inst-tls-l3".into(),
+            pop_ws_url: wss_url.clone(),
+            pop_ticket: b"tls-ticket".to_vec(),
+            gateway_addr: gw_addr,
+            identity: Arc::clone(&sidecar_id),
+            state_store: store_bad_pin,
+            root_verifying_key: root_sk.verifying_key(),
+            initial_manifest: Some(make_manifest(wrong_pin)),
+            control_plane_url: None,
+            gateway_token: None,
+        },
+        Some(ca_der),
+    )
     .await;
     assert!(res_bad_pin.is_err(), "wss start_sidecar with wrong SPKI pin must fail");
 
     // 2c. Valid SPKI pin but missing CA root -> WebPKI rejects
     let store_no_ca = Arc::new(SidecarStateStore::new(tmp_base.join("noca")).unwrap());
-    let res_no_ca = start_sidecar(SidecarConfig {
-        instance_id: "inst-tls-l3".into(),
-        pop_ws_url: wss_url,
-        pop_ticket: b"tls-ticket".to_vec(),
-        gateway_addr: gw_addr,
-        identity: sidecar_id,
-        state_store: store_no_ca,
-        root_verifying_key: root_sk.verifying_key(),
-        initial_manifest: Some(make_manifest(&leaf_pin)),
-        control_plane_url: None,
-        gateway_token: None,
-        extra_root_ca_der: None,
-    })
+    let res_no_ca = start_sidecar_with_extra_root(
+        SidecarConfig {
+            instance_id: "inst-tls-l3".into(),
+            pop_ws_url: wss_url,
+            pop_ticket: b"tls-ticket".to_vec(),
+            gateway_addr: gw_addr,
+            identity: sidecar_id,
+            state_store: store_no_ca,
+            root_verifying_key: root_sk.verifying_key(),
+            initial_manifest: Some(make_manifest(&leaf_pin)),
+            control_plane_url: None,
+            gateway_token: None,
+        },
+        None,
+    )
     .await;
     assert!(res_no_ca.is_err(), "wss start_sidecar without trusted CA must fail WebPKI");
 

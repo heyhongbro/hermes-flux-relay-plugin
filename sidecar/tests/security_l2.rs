@@ -751,7 +751,6 @@ async fn l2_heartbeat_pingpong_tracks_rolling_median_rtt() {
         initial_manifest: None,
         control_plane_url: None,
         gateway_token: None,
-        extra_root_ca_der: None,
     };
 
     let handle = start_sidecar_with_heartbeat(cfg, 30, 3000).await.unwrap();
@@ -1147,7 +1146,6 @@ async fn l2_probe_ipv6_loopback_pop_and_spoofed_connect_req_stays_idle() {
             initial_manifest: None,
             control_plane_url: None,
             gateway_token: None,
-            extra_root_ca_der: None,
         },
         DEFAULT_IDLE_HEARTBEAT_MS,
         DEFAULT_IDLE_BLACKHOLE_TIMEOUT_MS,

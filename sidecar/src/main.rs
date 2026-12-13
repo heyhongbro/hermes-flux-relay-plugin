@@ -137,7 +137,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         initial_manifest: None,
         control_plane_url: None,
         gateway_token,
-        extra_root_ca_der: None,
     })
     .await?;
 

@@ -245,8 +245,6 @@ pub struct SidecarConfig {
     pub initial_manifest: Option<SignedEnvelope>,
     pub control_plane_url: Option<String>,
     pub gateway_token: Option<String>,
-    /// Test-only extra Root CA DER appended to WebPKI roots (never wired from CLI/env in production).
-    pub extra_root_ca_der: Option<Vec<u8>>,
 }
 
 enum ClientSessionState {
@@ -309,10 +307,32 @@ pub async fn start_sidecar(config: SidecarConfig) -> Result<SidecarHandle, Box<d
     start_sidecar_with_heartbeat(config, 0, 0).await
 }
 
+pub async fn start_sidecar_with_extra_root(
+    config: SidecarConfig,
+    extra_root_ca_der: Option<Vec<u8>>,
+) -> Result<SidecarHandle, Box<dyn std::error::Error + Send + Sync>> {
+    start_sidecar_with_heartbeat_and_extra_root(config, 0, 0, extra_root_ca_der).await
+}
+
 pub async fn start_sidecar_with_heartbeat(
     config: SidecarConfig,
     heartbeat_interval_ms: u64,
     blackhole_timeout_ms: u64,
+) -> Result<SidecarHandle, Box<dyn std::error::Error + Send + Sync>> {
+    start_sidecar_with_heartbeat_and_extra_root(
+        config,
+        heartbeat_interval_ms,
+        blackhole_timeout_ms,
+        None,
+    )
+    .await
+}
+
+pub async fn start_sidecar_with_heartbeat_and_extra_root(
+    config: SidecarConfig,
+    heartbeat_interval_ms: u64,
+    blackhole_timeout_ms: u64,
+    extra_root_ca_der: Option<Vec<u8>>,
 ) -> Result<SidecarHandle, Box<dyn std::error::Error + Send + Sync>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     validate_loopback_target(config.gateway_addr)?;
@@ -337,7 +357,7 @@ pub async fn start_sidecar_with_heartbeat(
         let tls_cfg = build_tls_client_config_with_extra_root(
             expected_pin.as_deref(),
             true,
-            config.extra_root_ca_der.as_deref(),
+            extra_root_ca_der.as_deref(),
         )?;
         let (stream, resp) = tokio_tungstenite::connect_async_tls_with_config(
             &config.pop_ws_url,
@@ -1494,7 +1514,6 @@ fn build_supervisor_sidecar_config(
         initial_manifest: Some(active_manifest.clone()),
         control_plane_url: Some(cfg.control_plane_url.clone()),
         gateway_token: cfg.gateway_token.clone(),
-        extra_root_ca_der: None,
     }
 }
 

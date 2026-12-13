@@ -449,7 +449,7 @@ struct MockRelayClient {
     ws_rx: futures_util::stream::SplitStream<
         tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     >,
-    tx_state: hermes_relay_protocol::noise::NoiseTransportState,
+    tx_state: hermes_relay_protocol::noise::TransportState,
     parser: YamuxParser,
     stream_readers: HashMap<u32, SubstreamFrameReader>,
     next_stream_id: u32,
@@ -720,7 +720,6 @@ async fn l3_dataplane_cookiejar_isolation_header_strip_redirect_range_ws_and_sec
         initial_manifest: Some(manifest_env),
         control_plane_url: None,
         gateway_token: None,
-        extra_root_ca_der: None,
     })
     .await
     .unwrap();
