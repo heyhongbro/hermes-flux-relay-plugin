@@ -763,7 +763,7 @@ async fn tc_plug_p1_02_signed_migrate_force_reconnect_and_cmd_epoch_persistence(
         control_plane_url: cp_url2,
         gateway_token: Some("tok".into()),
         gateway_addr: gw_addr,
-        identity: sidecar_id,
+        identity: Arc::clone(&sidecar_id),
         state_store: Arc::clone(&state_store),
         root_verifying_key: root_sk.verifying_key(),
         initial_manifest: manifest_env,
