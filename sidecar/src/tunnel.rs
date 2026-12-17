@@ -2746,6 +2746,7 @@ pub fn apply_cp_device_list(
 ) -> Result<Vec<[u8; 32]>, Box<dyn std::error::Error + Send + Sync>> {
     let mut auth_changed = false;
     let mut newly_revoked = Vec::new();
+    let mut cp_active = HashSet::new();
     for item in list {
         let Some(hex_pk) = item.get("clientPubKeyHex").and_then(|v| v.as_str()) else {
             continue;
@@ -2775,8 +2776,24 @@ pub fn apply_cp_device_list(
             }
             continue;
         }
-        if !revoked_hex.contains(&pk_lower) && authorized.insert(arr) {
+        if !revoked_hex.contains(&pk_lower) {
+            cp_active.insert(arr);
+            if authorized.insert(arr) {
+                auth_changed = true;
+            }
+        }
+    }
+    let stale_keys: Vec<[u8; 32]> = authorized
+        .iter()
+        .copied()
+        .filter(|pk| !cp_active.contains(pk))
+        .collect();
+    for pk in stale_keys {
+        if authorized.remove(&pk) {
             auth_changed = true;
+        }
+        if !newly_revoked.contains(&pk) {
+            newly_revoked.push(pk);
         }
     }
     if auth_changed {
