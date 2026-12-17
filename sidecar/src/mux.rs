@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     atomic::{AtomicU32, AtomicUsize, Ordering},
     Arc, Mutex,
@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use hermes_relay_protocol::wire::{substream_frame::Payload, SubstreamFrame};
 use hermes_relay_protocol::{DEFAULT_CHUNK_LEN, THROTTLED_CHUNK_LEN};
 use prost::Message;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
 
 pub const YAMUX_VERSION: u8 = 0;
 pub const YAMUX_TYPE_DATA: u8 = 0;
@@ -149,11 +149,282 @@ impl SubstreamFrameReader {
     }
 }
 
+pub const FAIR_LOW_PER_STREAM_CAP: usize = 8;
+pub const FAIR_LOW_QUANTUM_BYTES: usize = 16 * 1024;
+
+struct PerStreamQueue {
+    frames: VecDeque<(YamuxFrame, OwnedSemaphorePermit)>,
+    sem: Arc<Semaphore>,
+}
+
+struct FairLowInner {
+    queues: HashMap<u32, PerStreamQueue>,
+    rr_order: VecDeque<u32>,
+    in_rr: HashSet<u32>,
+    sender_count: usize,
+    closed: bool,
+}
+
+pub struct FairLowSender {
+    inner: Arc<Mutex<FairLowInner>>,
+    item_notify: Arc<Notify>,
+    per_stream_cap: usize,
+}
+
+impl Clone for FairLowSender {
+    fn clone(&self) -> Self {
+        {
+            let mut guard = self.inner.lock().expect("fair_low");
+            guard.sender_count = guard.sender_count.saturating_add(1);
+        }
+        Self {
+            inner: Arc::clone(&self.inner),
+            item_notify: Arc::clone(&self.item_notify),
+            per_stream_cap: self.per_stream_cap,
+        }
+    }
+}
+
+impl Drop for FairLowSender {
+    fn drop(&mut self) {
+        let should_notify = {
+            let mut guard = self.inner.lock().expect("fair_low");
+            guard.sender_count = guard.sender_count.saturating_sub(1);
+            guard.sender_count == 0
+        };
+        if should_notify {
+            self.item_notify.notify_waiters();
+        }
+    }
+}
+
+impl FairLowSender {
+    #[allow(clippy::result_unit_err)]
+    pub async fn send(&self, yf: YamuxFrame) -> Result<(), ()> {
+        let stream_id = yf.stream_id;
+        let sem = {
+            let mut guard = self.inner.lock().expect("fair_low");
+            if guard.closed {
+                return Err(());
+            }
+            let cap = self.per_stream_cap;
+            let entry = guard
+                .queues
+                .entry(stream_id)
+                .or_insert_with(|| PerStreamQueue {
+                    frames: VecDeque::new(),
+                    sem: Arc::new(Semaphore::new(cap)),
+                });
+            Arc::clone(&entry.sem)
+        };
+        let permit = sem.acquire_owned().await.map_err(|_| ())?;
+        {
+            let mut guard = self.inner.lock().expect("fair_low");
+            if guard.closed {
+                return Err(());
+            }
+            let cap = self.per_stream_cap;
+            let entry = guard
+                .queues
+                .entry(stream_id)
+                .or_insert_with(|| PerStreamQueue {
+                    frames: VecDeque::new(),
+                    sem: Arc::new(Semaphore::new(cap)),
+                });
+            entry.frames.push_back((yf, permit));
+            if guard.in_rr.insert(stream_id) {
+                guard.rr_order.push_back(stream_id);
+            }
+        }
+        self.item_notify.notify_one();
+        Ok(())
+    }
+
+    pub fn drop_stream(&self, stream_id: u32) {
+        let mut guard = self.inner.lock().expect("fair_low");
+        if let Some(q) = guard.queues.remove(&stream_id) {
+            q.sem.close();
+            drop(q.frames);
+        }
+    }
+}
+
+pub struct FairLowReceiver {
+    inner: Arc<Mutex<FairLowInner>>,
+    item_notify: Arc<Notify>,
+    current_stream: Option<u32>,
+    current_turn_bytes: usize,
+}
+
+impl Drop for FairLowReceiver {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().expect("fair_low");
+        guard.closed = true;
+        for (_, q) in guard.queues.drain() {
+            q.sem.close();
+        }
+        guard.rr_order.clear();
+        guard.in_rr.clear();
+    }
+}
+
+impl FairLowReceiver {
+    pub fn has_queued(&self) -> bool {
+        let guard = self.inner.lock().expect("fair_low");
+        if let Some(sid) = self.current_stream {
+            if guard.queues.get(&sid).is_some_and(|q| !q.frames.is_empty()) {
+                return true;
+            }
+        }
+        !guard.rr_order.is_empty()
+    }
+
+    fn pop_stream_frame(
+        guard: &mut FairLowInner,
+        sid: u32,
+    ) -> Option<(YamuxFrame, OwnedSemaphorePermit, bool)> {
+        let popped = {
+            let q = guard.queues.get_mut(&sid)?;
+            let item = q.frames.pop_front()?;
+            let still_has_more = !q.frames.is_empty();
+            let can_prune = !still_has_more && Arc::strong_count(&q.sem) == 1;
+            (item.0, item.1, still_has_more, can_prune)
+        };
+        if popped.3 {
+            guard.queues.remove(&sid);
+        }
+        Some((popped.0, popped.1, popped.2))
+    }
+
+    fn pop_next_locked(
+        current_stream: &mut Option<u32>,
+        current_turn_bytes: &mut usize,
+        guard: &mut FairLowInner,
+    ) -> Option<YamuxFrame> {
+        if let Some(sid) = *current_stream {
+            if *current_turn_bytes < FAIR_LOW_QUANTUM_BYTES {
+                if let Some((yf, permit, still_has_more)) = Self::pop_stream_frame(guard, sid) {
+                    drop(permit);
+                    *current_turn_bytes =
+                        current_turn_bytes.saturating_add(yf.data.len().max(1));
+                    if !still_has_more {
+                        *current_stream = None;
+                        *current_turn_bytes = 0;
+                    } else if *current_turn_bytes >= FAIR_LOW_QUANTUM_BYTES {
+                        if guard.in_rr.insert(sid) {
+                            guard.rr_order.push_back(sid);
+                        }
+                        *current_stream = None;
+                        *current_turn_bytes = 0;
+                    }
+                    return Some(yf);
+                }
+            } else if guard
+                .queues
+                .get(&sid)
+                .is_some_and(|q| !q.frames.is_empty())
+                && guard.in_rr.insert(sid)
+            {
+                guard.rr_order.push_back(sid);
+            }
+            *current_stream = None;
+            *current_turn_bytes = 0;
+        }
+
+        while let Some(sid) = guard.rr_order.pop_front() {
+            guard.in_rr.remove(&sid);
+            if let Some((yf, permit, still_has_more)) = Self::pop_stream_frame(guard, sid) {
+                drop(permit);
+                let bytes = yf.data.len().max(1);
+                if still_has_more {
+                    if bytes < FAIR_LOW_QUANTUM_BYTES {
+                        *current_stream = Some(sid);
+                        *current_turn_bytes = bytes;
+                    } else if guard.in_rr.insert(sid) {
+                        guard.rr_order.push_back(sid);
+                    }
+                }
+                return Some(yf);
+            }
+        }
+        None
+    }
+
+    /// 100% cancel-safe for `tokio::select!`.
+    pub async fn recv(&mut self) -> Option<YamuxFrame> {
+        loop {
+            let notified = self.item_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let mut guard = self.inner.lock().expect("fair_low");
+                if let Some(frame) = Self::pop_next_locked(
+                    &mut self.current_stream,
+                    &mut self.current_turn_bytes,
+                    &mut guard,
+                ) {
+                    return Some(frame);
+                }
+                if guard.sender_count == 0 {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+pub fn fair_low_channel(per_stream_cap: usize) -> (FairLowSender, FairLowReceiver) {
+    let inner = Arc::new(Mutex::new(FairLowInner {
+        queues: HashMap::new(),
+        rr_order: VecDeque::new(),
+        in_rr: HashSet::new(),
+        sender_count: 1,
+        closed: false,
+    }));
+    let item_notify = Arc::new(Notify::new());
+    (
+        FairLowSender {
+            inner: Arc::clone(&inner),
+            item_notify: Arc::clone(&item_notify),
+            per_stream_cap: per_stream_cap.max(1),
+        },
+        FairLowReceiver {
+            inner,
+            item_notify,
+            current_stream: None,
+            current_turn_bytes: 0,
+        },
+    )
+}
+
+#[derive(Clone)]
+enum LowSender {
+    Mpsc(mpsc::Sender<YamuxFrame>),
+    Fair(FairLowSender),
+}
+
+impl LowSender {
+    async fn send(&self, yf: YamuxFrame) -> Result<(), ()> {
+        match self {
+            LowSender::Mpsc(tx) => tx.send(yf).await.map_err(|_| ()),
+            LowSender::Fair(tx) => tx.send(yf).await,
+        }
+    }
+
+    fn drop_stream(&self, stream_id: u32) {
+        if let LowSender::Fair(tx) = self {
+            tx.drop_stream(stream_id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PrioritizedMuxSender {
     ctrl_tx: mpsc::Sender<YamuxFrame>,
     high_tx: mpsc::Sender<YamuxFrame>,
-    low_tx: mpsc::Sender<YamuxFrame>,
+    low_tx: LowSender,
     max_chunk_bytes: Arc<AtomicUsize>,
     bulk_window_bytes: Arc<AtomicU32>,
 }
@@ -167,10 +438,28 @@ impl PrioritizedMuxSender {
         Self {
             ctrl_tx,
             high_tx,
-            low_tx,
+            low_tx: LowSender::Mpsc(low_tx),
             max_chunk_bytes: Arc::new(AtomicUsize::new(DEFAULT_CHUNK_LEN)),
             bulk_window_bytes: Arc::new(AtomicU32::new(DEFAULT_INITIAL_WINDOW)),
         }
+    }
+
+    pub fn new_fair(
+        ctrl_tx: mpsc::Sender<YamuxFrame>,
+        high_tx: mpsc::Sender<YamuxFrame>,
+        low_tx: FairLowSender,
+    ) -> Self {
+        Self {
+            ctrl_tx,
+            high_tx,
+            low_tx: LowSender::Fair(low_tx),
+            max_chunk_bytes: Arc::new(AtomicUsize::new(DEFAULT_CHUNK_LEN)),
+            bulk_window_bytes: Arc::new(AtomicU32::new(DEFAULT_INITIAL_WINDOW)),
+        }
+    }
+
+    pub fn drop_low_stream(&self, stream_id: u32) {
+        self.low_tx.drop_stream(stream_id);
     }
 
     pub fn set_throttled(&self, throttled: bool, rec_chunk: Option<u32>, rec_window: Option<u32>) {
@@ -209,11 +498,6 @@ impl PrioritizedMuxSender {
         let encoded = hermes_relay_protocol::wire::encode_length_prefixed(frame).map_err(|_| ())?;
         // Reserve 12 bytes for Yamux header so serialized Yamux frame fits inside one Noise chunk!
         let max_data = self.max_chunk_bytes().saturating_sub(12).max(512);
-        let tx = if high_priority {
-            &self.high_tx
-        } else {
-            &self.low_tx
-        };
 
         let mut offset = 0usize;
         while offset < encoded.len() {
@@ -227,21 +511,53 @@ impl PrioritizedMuxSender {
                 length: (end - offset) as u32,
                 data: Bytes::copy_from_slice(&encoded[offset..end]),
             };
-            tx.send(yf).await.map_err(|_| ())?;
+            if high_priority {
+                self.high_tx.send(yf).await.map_err(|_| ())?;
+            } else {
+                self.low_tx.send(yf).await?;
+            }
             offset = end;
         }
         Ok(())
     }
 
-    pub async fn send_ack(&self, stream_id: u32) -> Result<(), ()> {
-        let yf = YamuxFrame {
+    pub fn try_send_ctrl_frame(
+        &self,
+        yf: YamuxFrame,
+    ) -> Result<(), mpsc::error::TrySendError<YamuxFrame>> {
+        self.ctrl_tx.try_send(yf)
+    }
+
+    #[allow(clippy::result_unit_err)]
+    pub async fn send_ctrl_frame(&self, yf: YamuxFrame) -> Result<(), ()> {
+        self.ctrl_tx.send(yf).await.map_err(|_| ())
+    }
+
+    pub fn make_ack_frame(stream_id: u32) -> YamuxFrame {
+        YamuxFrame {
             frame_type: YAMUX_TYPE_WINDOW_UPDATE,
             flags: YAMUX_FLAG_ACK,
             stream_id,
             length: 0,
             data: Bytes::new(),
-        };
-        self.ctrl_tx.send(yf).await.map_err(|_| ())
+        }
+    }
+
+    pub fn make_ping_ack_frame(length: u32) -> YamuxFrame {
+        YamuxFrame {
+            frame_type: YAMUX_TYPE_PING,
+            flags: YAMUX_FLAG_ACK,
+            stream_id: 0,
+            length,
+            data: Bytes::new(),
+        }
+    }
+
+    pub async fn send_ack(&self, stream_id: u32) -> Result<(), ()> {
+        self.ctrl_tx
+            .send(Self::make_ack_frame(stream_id))
+            .await
+            .map_err(|_| ())
     }
 
     pub async fn send_rst(&self, stream_id: u32) -> Result<(), ()> {
@@ -256,14 +572,10 @@ impl PrioritizedMuxSender {
     }
 
     pub async fn send_ping_ack(&self, length: u32) -> Result<(), ()> {
-        let yf = YamuxFrame {
-            frame_type: YAMUX_TYPE_PING,
-            flags: YAMUX_FLAG_ACK,
-            stream_id: 0,
-            length,
-            data: Bytes::new(),
-        };
-        self.ctrl_tx.send(yf).await.map_err(|_| ())
+        self.ctrl_tx
+            .send(Self::make_ping_ack_frame(length))
+            .await
+            .map_err(|_| ())
     }
 
     pub async fn send_fin(&self, stream_id: u32, high_priority: bool) -> Result<(), ()> {
@@ -274,8 +586,11 @@ impl PrioritizedMuxSender {
             length: 0,
             data: Bytes::new(),
         };
-        let tx = if high_priority { &self.high_tx } else { &self.low_tx };
-        tx.send(yf).await.map_err(|_| ())
+        if high_priority {
+            self.high_tx.send(yf).await.map_err(|_| ())
+        } else {
+            self.low_tx.send(yf).await
+        }
     }
 }
 
@@ -287,6 +602,7 @@ pub enum StreamKind {
 
 pub struct StreamDispatchTable {
     streams: Mutex<HashMap<u32, mpsc::Sender<(Bytes, bool)>>>,
+    cancels: Mutex<HashMap<u32, watch::Sender<bool>>>,
     kinds: Mutex<HashMap<u32, bool>>, // true = high_priority
 }
 
@@ -294,6 +610,7 @@ impl Default for StreamDispatchTable {
     fn default() -> Self {
         Self {
             streams: Mutex::new(HashMap::new()),
+            cancels: Mutex::new(HashMap::new()),
             kinds: Mutex::new(HashMap::new()),
         }
     }
@@ -301,20 +618,52 @@ impl Default for StreamDispatchTable {
 
 impl StreamDispatchTable {
     pub fn insert(&self, stream_id: u32, tx: mpsc::Sender<(Bytes, bool)>) {
+        let _ = self.insert_with_cancel(stream_id, tx);
+    }
+
+    pub fn insert_with_cancel(
+        &self,
+        stream_id: u32,
+        tx: mpsc::Sender<(Bytes, bool)>,
+    ) -> watch::Receiver<bool> {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         self.streams.lock().expect("streams").insert(stream_id, tx);
+        self.cancels
+            .lock()
+            .expect("cancels")
+            .insert(stream_id, cancel_tx);
+        cancel_rx
     }
 
     pub fn get(&self, stream_id: u32) -> Option<mpsc::Sender<(Bytes, bool)>> {
         self.streams.lock().expect("streams").get(&stream_id).cloned()
     }
 
+    /// Closes inbound request-body channel on client FIN while keeping stream cancellation active
+    /// until the response completes or YAMUX_FLAG_RST arrives.
+    pub fn close_inbound(&self, stream_id: u32) {
+        self.streams.lock().expect("streams").remove(&stream_id);
+    }
+
+    /// Triggers cancellation on YAMUX_FLAG_RST even if client already sent FIN on HttpReqHead.
+    pub fn cancel(&self, stream_id: u32) {
+        self.streams.lock().expect("streams").remove(&stream_id);
+        if let Some(cancel_tx) = self.cancels.lock().expect("cancels").remove(&stream_id) {
+            let _ = cancel_tx.send(true);
+        }
+        self.kinds.lock().expect("kinds").remove(&stream_id);
+    }
+
     pub fn remove(&self, stream_id: u32) {
         self.streams.lock().expect("streams").remove(&stream_id);
+        self.cancels.lock().expect("cancels").remove(&stream_id);
         self.kinds.lock().expect("kinds").remove(&stream_id);
     }
 
     pub fn active_count(&self) -> usize {
-        self.streams.lock().expect("streams").len()
+        let s = self.streams.lock().expect("streams").len();
+        let c = self.cancels.lock().expect("cancels").len();
+        s.max(c)
     }
 
     pub fn set_high_priority(&self, stream_id: u32, high: bool) {
