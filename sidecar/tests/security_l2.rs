@@ -239,6 +239,41 @@ fn l2_offline_revocation_sync_and_root_key_pinning() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[test]
+fn apply_cp_device_list_prunes_keys_absent_from_cp_active_list_and_returns_them_for_eviction() {
+    use std::collections::HashSet;
+    use hermes_flux_relay_sidecar::identity::SidecarStateStore;
+    use hermes_flux_relay_sidecar::tunnel::apply_cp_device_list;
+
+    let tmp_dir = std::env::temp_dir().join(format!("hermes-l2-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let store = SidecarStateStore::new(&tmp_dir).unwrap();
+
+    let pk_a = [0x11u8; 32];
+    let pk_b = [0x22u8; 32];
+    let mut authorized = HashSet::from([pk_a, pk_b]);
+    store.save_authorized_clients(&authorized).unwrap();
+    let mut revoked_hex = HashSet::new();
+
+    // Control plane returns only pk_a as active; pk_b disappeared (e.g., rotated/removed).
+    let cp_list = vec![serde_json::json!({
+        "clientPubKeyHex": hex::encode(pk_a),
+        "revokedAtMs": serde_json::Value::Null
+    })];
+    let evicted = apply_cp_device_list(&cp_list, &store, &mut authorized, &mut revoked_hex).unwrap();
+    assert!(
+        evicted.contains(&pk_b),
+        "pk_b absent from CP active list must be returned for session/cookie eviction"
+    );
+    assert!(authorized.contains(&pk_a));
+    assert!(!authorized.contains(&pk_b), "pk_b must be pruned from in-memory authorized set");
+    let persisted = store.load_authorized_clients().unwrap();
+    assert!(persisted.contains(&pk_a));
+    assert!(!persisted.contains(&pk_b), "pk_b must be pruned from persisted authorized_devices.json");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
 fn encode_base64_for_test(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
