@@ -151,6 +151,7 @@ impl SubstreamFrameReader {
 
 pub const FAIR_LOW_PER_STREAM_CAP: usize = 8;
 pub const FAIR_LOW_QUANTUM_BYTES: usize = 16 * 1024;
+const MAX_DROPPED_STREAM_TOMBSTONES: usize = 4096;
 
 struct PerStreamQueue {
     frames: VecDeque<(YamuxFrame, OwnedSemaphorePermit)>,
@@ -161,6 +162,8 @@ struct FairLowInner {
     queues: HashMap<u32, PerStreamQueue>,
     rr_order: VecDeque<u32>,
     in_rr: HashSet<u32>,
+    dropped_streams: HashSet<u32>,
+    dropped_order: VecDeque<u32>,
     sender_count: usize,
     closed: bool,
 }
@@ -204,7 +207,7 @@ impl FairLowSender {
         let stream_id = yf.stream_id;
         let sem = {
             let mut guard = self.inner.lock().expect("fair_low");
-            if guard.closed {
+            if guard.closed || guard.dropped_streams.contains(&stream_id) {
                 return Err(());
             }
             let cap = self.per_stream_cap;
@@ -220,7 +223,7 @@ impl FairLowSender {
         let permit = sem.acquire_owned().await.map_err(|_| ())?;
         {
             let mut guard = self.inner.lock().expect("fair_low");
-            if guard.closed {
+            if guard.closed || guard.dropped_streams.contains(&stream_id) {
                 return Err(());
             }
             let cap = self.per_stream_cap;
@@ -242,6 +245,16 @@ impl FairLowSender {
 
     pub fn drop_stream(&self, stream_id: u32) {
         let mut guard = self.inner.lock().expect("fair_low");
+        if guard.dropped_streams.insert(stream_id) {
+            guard.dropped_order.push_back(stream_id);
+            while guard.dropped_order.len() > MAX_DROPPED_STREAM_TOMBSTONES {
+                if let Some(evicted) = guard.dropped_order.pop_front() {
+                    guard.dropped_streams.remove(&evicted);
+                }
+            }
+        }
+        guard.in_rr.remove(&stream_id);
+        guard.rr_order.retain(|&id| id != stream_id);
         if let Some(q) = guard.queues.remove(&stream_id) {
             q.sem.close();
             drop(q.frames);
@@ -380,6 +393,8 @@ pub fn fair_low_channel(per_stream_cap: usize) -> (FairLowSender, FairLowReceive
         queues: HashMap::new(),
         rr_order: VecDeque::new(),
         in_rr: HashSet::new(),
+        dropped_streams: HashSet::new(),
+        dropped_order: VecDeque::new(),
         sender_count: 1,
         closed: false,
     }));

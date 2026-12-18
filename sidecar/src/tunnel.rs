@@ -12,8 +12,10 @@ use futures_util::{SinkExt, StreamExt};
 use hermes_relay_protocol::noise::{ResponderHandshake, TransportState};
 use hermes_relay_protocol::prologue::{encode_prologue, PrologueFields};
 use hermes_relay_protocol::wire::{
-    control_command::Command, tunnel_frame::Body, AuthHello, ConnectAck, NoiseData, SessionCredit,
-    SignedEnvelope, TunnelFrame,
+    clamp_agent_version, control_command::Command, decode_auth_ack_v2_frame,
+    encode_auth_hello_v2_frame, negotiate_transport_profile, tunnel_frame::Body, ConnectAck,
+    NoiseData, SessionCredit, SignedEnvelope, TunnelFrame, TRANSPORT_PROFILE_V1,
+    TRANSPORT_PROFILE_V2,
 };
 use hermes_relay_protocol::spki::{decode_spki_pin_sha256, spki_sha256_digest};
 use hermes_relay_protocol::{AEAD_TAG_LEN, MAX_NOISE_PLAINTEXT_LEN, PROTOCOL_VERSION};
@@ -40,6 +42,8 @@ use crate::tuf::TufVerifier;
 const CLIENT_CREDIT_WINDOW: u64 = 65_536;
 const CLIENT_CREDIT_WAIT_ABORT: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_CTRL_PENDING: usize = 4_096;
+const MAX_SESSION_SEND_CREDIT_CAP: i64 = 4 * 1024 * 1024;
+const UPLINK_CREDIT_TAIL_FLUSH_MS: u64 = 35;
 pub const DEFAULT_IDLE_HEARTBEAT_MS: u64 = 10_000;
 
 /// Computes the proportional credit reserve dedicated to `ctrl_mux` + `high_rx`, ensuring
@@ -60,6 +64,12 @@ struct CreditFlowTracker {
     delivery_samples_ring: VecDeque<f64>,
     last_credit_at: Option<tokio::time::Instant>,
     pending_sample_bytes: u64,
+    sent_bytes_total: u64,
+    acked_bytes_total: u64,
+    send_milestones: VecDeque<(tokio::time::Instant, u64)>,
+    min_rtt_sec: Option<f64>,
+    app_limited: bool,
+    sample_app_limited: bool,
 }
 
 impl CreditFlowTracker {
@@ -74,6 +84,31 @@ impl CreditFlowTracker {
             delivery_samples_ring: VecDeque::with_capacity(Self::BTLBW_WINDOW_SAMPLES),
             last_credit_at: None,
             pending_sample_bytes: 0,
+            sent_bytes_total: 0,
+            acked_bytes_total: 0,
+            send_milestones: VecDeque::with_capacity(64),
+            min_rtt_sec: None,
+            app_limited: false,
+            sample_app_limited: false,
+        }
+    }
+
+    fn on_bytes_sent(&mut self, wire_bytes: u64, now: tokio::time::Instant) {
+        self.app_limited = false;
+        if wire_bytes == 0 {
+            return;
+        }
+        self.sent_bytes_total = self.sent_bytes_total.saturating_add(wire_bytes);
+        if self.send_milestones.len() >= 64 {
+            self.send_milestones.pop_front();
+        }
+        self.send_milestones.push_back((now, self.sent_bytes_total));
+    }
+
+    fn mark_app_limited(&mut self) {
+        if self.sent_bytes_total > 0 || self.pending_sample_bytes > 0 {
+            self.app_limited = true;
+            self.sample_app_limited = true;
         }
     }
 
@@ -96,12 +131,68 @@ impl CreditFlowTracker {
         if delta_bytes == 0 {
             return;
         }
+        self.acked_bytes_total = self.acked_bytes_total.saturating_add(delta_bytes);
+        let mut latest_matched_sent: Option<tokio::time::Instant> = None;
+        while let Some(&(sent_at, milestone)) = self.send_milestones.front() {
+            if milestone <= self.acked_bytes_total {
+                self.send_milestones.pop_front();
+                latest_matched_sent = Some(sent_at);
+            } else {
+                break;
+            }
+        }
+        if let Some(sent_at) = latest_matched_sent {
+            let rtt_sec = now.saturating_duration_since(sent_at).as_secs_f64();
+            if (0.001..=5.0).contains(&rtt_sec) {
+                self.min_rtt_sec = Some(self.min_rtt_sec.map_or(rtt_sec, |prev| prev.min(rtt_sec)));
+            }
+        }
+
         let base_headroom = self
             .observed_window
             .saturating_sub(compute_high_reserve(self.observed_window));
-        // Slow-start ramp: before the first >=64 KiB delivery sample arrives, cap pre-sample
-        // growth at 160 KiB so a slow 4 Mbps WAN cannot be flooded past ~250ms on cold start.
-        // Once >=1 sample confirms fast WAN, ramp freely up to full base_headroom.
+        let mut instant_sample_rate: Option<f64> = None;
+        let mut was_app_limited = self.sample_app_limited;
+
+        if let Some(prev) = self.last_credit_at {
+            let dt = now.saturating_duration_since(prev).as_secs_f64();
+            if dt > 1.0 {
+                // Idle gap: reset anchor so idle time never poisons delivery rate.
+                self.pending_sample_bytes = 0;
+                self.last_credit_at = Some(now);
+                self.sample_app_limited = self.app_limited;
+            } else {
+                let total_bytes = self.pending_sample_bytes.saturating_add(delta_bytes);
+                if dt >= 0.100 && total_bytes >= 64 * 1024 {
+                    self.pending_sample_bytes = 0;
+                    self.last_credit_at = Some(now);
+                    was_app_limited = self.sample_app_limited;
+                    self.sample_app_limited = self.app_limited;
+                    instant_sample_rate = Some(total_bytes as f64 / dt);
+                } else {
+                    self.pending_sample_bytes = total_bytes;
+                }
+            }
+        } else {
+            self.last_credit_at = Some(now);
+            self.sample_app_limited = self.app_limited;
+        }
+
+        if let Some(sample_rate) = instant_sample_rate {
+            let accept_sample = !was_app_limited
+                || (!self.delivery_samples_ring.is_empty()
+                    && sample_rate > self.btl_bw_bytes_per_sec());
+            if accept_sample {
+                if self.delivery_samples_ring.len() >= Self::BTLBW_WINDOW_SAMPLES {
+                    self.delivery_samples_ring.pop_front();
+                }
+                self.delivery_samples_ring.push_back(sample_rate);
+            }
+        }
+
+        // Slow-start ramp: before the first >=64 KiB delivery sample arrives, cap pre-sample growth
+        // at 128 KiB so a slow WAN cannot be flooded past ~250ms on cold start. Once bandwidth
+        // estimation is active, ramp freely up to full base_headroom.
         let pre_sample_cap = base_headroom.min(128 * 1024);
         let cwnd_ceiling = if self.delivery_samples_ring.is_empty() {
             pre_sample_cap.max(Self::INITIAL_SLOW_START_CWND)
@@ -112,39 +203,13 @@ impl CreditFlowTracker {
             .cwnd_bytes
             .saturating_add(delta_bytes)
             .min(cwnd_ceiling);
-
-        if let Some(prev) = self.last_credit_at {
-            let dt = now.saturating_duration_since(prev).as_secs_f64();
-            if dt > 0.5 {
-                // Idle gap: reset anchor so idle time never poisons delivery rate.
-                self.pending_sample_bytes = 0;
-                self.last_credit_at = Some(now);
-                return;
-            }
-            let total_bytes = self.pending_sample_bytes.saturating_add(delta_bytes);
-            if dt >= 0.010 && total_bytes >= 64 * 1024 {
-                self.pending_sample_bytes = 0;
-                self.last_credit_at = Some(now);
-                let sample_rate = total_bytes as f64 / dt;
-                if self.delivery_samples_ring.len() >= Self::BTLBW_WINDOW_SAMPLES {
-                    self.delivery_samples_ring.pop_front();
-                }
-                self.delivery_samples_ring.push_back(sample_rate);
-            } else {
-                self.pending_sample_bytes = total_bytes;
-            }
-        } else {
-            self.last_credit_at = Some(now);
-        }
     }
 
     /// Returns `(low_allowed_wire_bytes, high_reserve, base_low_headroom)`.
     ///
-    /// Combines TCP slow-start (`128 KiB` initial cwnd) with a BBR-style windowed-max bottleneck
-    /// bandwidth filter (`btl_bw_bytes_per_sec` over the last 6 `>= 64 KiB` credit batches).
-    /// RTT silence gaps cannot drag down a windowed max, preventing high-RTT BDP collapse, while
-    /// a genuinely slow WAN (< 50% of POP quota) cannot exceed its physical rate and is capped
-    /// at `0.18 * btl_bw` (floor 64 KiB) to keep HoL <= ~200ms.
+    /// Combines TCP slow-start (`96 KiB` initial cwnd) with a BBR-style windowed-max bottleneck
+    /// bandwidth filter (`btl_bw_bytes_per_sec` over the last 6 non-app-limited `>= 64 KiB` credit batches)
+    /// and measured min-RTT BDP sizing so high-RTT WAN links keep the pipe full while capping queue bloat.
     fn low_allowed_bytes(&self, current_credit: i64, effective_bps: u64) -> (u64, u64, u64) {
         let cur = current_credit.max(0) as u64;
         let win = self.observed_window.max(cur);
@@ -157,8 +222,17 @@ impl CreditFlowTracker {
             && btl_bw > 0.0
             && btl_bw < effective_bytes_per_sec * 0.50;
         let max_low_inflight = if wan_is_bottleneck {
+            let target_window_sec = match self.min_rtt_sec {
+                Some(min_rtt) => (min_rtt * 1.15).clamp(0.12, 0.50),
+                None => 0.12,
+            };
+            let floor_bytes = if self.min_rtt_sec.is_some_and(|r| r >= 0.15) {
+                64.0 * 1024.0
+            } else {
+                48.0 * 1024.0
+            };
             let wan_cap =
-                (btl_bw * 0.12).clamp(48.0 * 1024.0, base_headroom as f64) as u64;
+                (btl_bw * target_window_sec).clamp(floor_bytes, base_headroom as f64) as u64;
             base_headroom.min(wan_cap)
         } else {
             base_headroom.min(self.cwnd_bytes)
@@ -168,6 +242,19 @@ impl CreditFlowTracker {
             .saturating_sub(in_flight)
             .min(cur.saturating_sub(high_reserve));
         (low_allowed, high_reserve, base_headroom)
+    }
+}
+
+fn saturating_add_send_credit(send_credit: &AtomicI64, delta: u64, cap: i64) -> (u64, i64) {
+    let clamped_delta = delta.min(cap as u64) as i64;
+    let mut cur = send_credit.load(Ordering::Acquire);
+    loop {
+        let base = cur.max(0);
+        let next = base.saturating_add(clamped_delta).min(cap);
+        match send_credit.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return (next.saturating_sub(base) as u64, next),
+            Err(actual) => cur = actual,
+        }
     }
 }
 
@@ -620,12 +707,25 @@ pub struct SidecarHandle {
     events_rx: Mutex<Option<mpsc::UnboundedReceiver<SidecarEvent>>>,
     ready: Arc<AtomicBool>,
     latest_median_rtt_ms: Arc<AtomicU32>,
+    negotiated_transport_profile: Arc<AtomicU32>,
+    pop_agent_version: Arc<Mutex<Option<String>>>,
     sessions: Arc<RwLock<HashMap<String, ClientSessionState>>>,
 }
 
 impl SidecarHandle {
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Relaxed)
+    }
+
+    pub fn negotiated_transport_profile(&self) -> u32 {
+        self.negotiated_transport_profile.load(Ordering::Acquire)
+    }
+
+    pub fn pop_agent_version(&self) -> Option<String> {
+        self.pop_agent_version
+            .lock()
+            .expect("pop_agent_version mutex")
+            .clone()
     }
 
     pub fn current_median_rtt_ms(&self) -> Option<u32> {
@@ -760,26 +860,24 @@ pub async fn start_sidecar_with_policy_and_cookies(
         let (stream, resp) = tokio_tungstenite::connect_async_tls_with_config(
             &config.pop_ws_url,
             None,
-            false,
+            true,
             Some(Connector::Rustls(Arc::new(tls_cfg))),
         )
         .await?;
         (stream, resp)
     } else {
-        tokio_tungstenite::connect_async(&config.pop_ws_url).await?
+        tokio_tungstenite::connect_async_with_config(&config.pop_ws_url, None, true).await?
     };
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-    // Send first-frame binary AUTH_HELLO
-    let hello = TunnelFrame {
-        version: 1,
-        client_id: String::new(),
-        transport_epoch: 0,
-        body: Some(Body::AuthHello(AuthHello {
-            pop_ticket: config.pop_ticket.clone(),
-        })),
-    };
-    ws_tx.send(WsMessage::Binary(hello.encode_to_vec())).await?;
+    // Send first-frame binary AUTH_HELLO with Part B hop capability advertisement
+    let advertised_agent_version = format!("sidecar/{}", env!("CARGO_PKG_VERSION"));
+    let hello_bytes = encode_auth_hello_v2_frame(
+        config.pop_ticket.clone(),
+        TRANSPORT_PROFILE_V2,
+        &advertised_agent_version,
+    );
+    ws_tx.send(WsMessage::Binary(hello_bytes)).await?;
 
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<TunnelFrame>(256);
     let (data_out_tx, mut data_out_rx) = mpsc::channel::<TunnelFrame>(256);
@@ -789,6 +887,10 @@ pub async fn start_sidecar_with_policy_and_cookies(
     let ready_clone = Arc::clone(&ready);
     let latest_median_rtt_ms = Arc::new(AtomicU32::new(0));
     let latest_median_rtt_clone = Arc::clone(&latest_median_rtt_ms);
+    let negotiated_transport_profile = Arc::new(AtomicU32::new(TRANSPORT_PROFILE_V1));
+    let negotiated_transport_profile_clone = Arc::clone(&negotiated_transport_profile);
+    let pop_agent_version: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let pop_agent_version_clone = Arc::clone(&pop_agent_version);
 
     let sessions: Arc<RwLock<HashMap<String, ClientSessionState>>> =
         Arc::new(RwLock::new(HashMap::new()));
@@ -1129,7 +1231,24 @@ pub async fn start_sidecar_with_policy_and_cookies(
                                 break;
                             }
                             cur_pop_id = Some(ack.pop_id.clone());
-                            ready_clone.store(true, Ordering::Relaxed);
+                            let (neg_profile, clamped_pop_ver) =
+                                match decode_auth_ack_v2_frame(&raw) {
+                                    Ok(v2) => (
+                                        negotiate_transport_profile(
+                                            TRANSPORT_PROFILE_V2,
+                                            v2.transport_profile,
+                                        ),
+                                        (!v2.agent_version.is_empty())
+                                            .then(|| clamp_agent_version(&v2.agent_version)),
+                                    ),
+                                    Err(_) => (TRANSPORT_PROFILE_V1, None),
+                                };
+                            *pop_agent_version_clone
+                                .lock()
+                                .expect("pop_agent_version mutex") = clamped_pop_ver;
+                            negotiated_transport_profile_clone
+                                .store(neg_profile, Ordering::Release);
+                            ready_clone.store(true, Ordering::Release);
                             let _ = events_tx.send(SidecarEvent::Authenticated { pop_id: ack.pop_id });
                         }
                         Some(Body::QuotaState(qs)) => {
@@ -1349,13 +1468,18 @@ pub async fn start_sidecar_with_policy_and_cookies(
                                     ..
                                 }) = map.get(&cid)
                                 {
-                                    let prev = send_credit.fetch_add(sc.credit_bytes as i64, Ordering::Release);
-                                    let new_credit = prev.saturating_add(sc.credit_bytes as i64);
-                                    credit_tracker
-                                        .lock()
-                                        .expect("ct")
-                                        .on_credit_received(sc.credit_bytes, new_credit, now_credit);
-                                    send_credit_notify.notify_waiters();
+                                    let (added, new_credit) = saturating_add_send_credit(
+                                        send_credit,
+                                        sc.credit_bytes,
+                                        MAX_SESSION_SEND_CREDIT_CAP,
+                                    );
+                                    if added > 0 {
+                                        credit_tracker
+                                            .lock()
+                                            .expect("ct")
+                                            .on_credit_received(added, new_credit, now_credit);
+                                        send_credit_notify.notify_waiters();
+                                    }
                                     handled = true;
                                 }
                             }
@@ -1367,8 +1491,13 @@ pub async fn start_sidecar_with_policy_and_cookies(
                                         credit_announced,
                                         ..
                                     }) => {
-                                        *pending_send_credit =
-                                            pending_send_credit.saturating_add(sc.credit_bytes as i64);
+                                        let delta_i64 = sc
+                                            .credit_bytes
+                                            .min(MAX_SESSION_SEND_CREDIT_CAP as u64)
+                                            as i64;
+                                        *pending_send_credit = pending_send_credit
+                                            .saturating_add(delta_i64)
+                                            .min(MAX_SESSION_SEND_CREDIT_CAP);
                                         *credit_announced = true;
                                     }
                                     Some(ClientSessionState::Active {
@@ -1377,14 +1506,18 @@ pub async fn start_sidecar_with_policy_and_cookies(
                                         credit_tracker,
                                         ..
                                     }) => {
-                                        let prev = send_credit
-                                            .fetch_add(sc.credit_bytes as i64, Ordering::Release);
-                                        let new_credit = prev.saturating_add(sc.credit_bytes as i64);
-                                        credit_tracker
-                                            .lock()
-                                            .expect("ct")
-                                            .on_credit_received(sc.credit_bytes, new_credit, now_credit);
-                                        send_credit_notify.notify_waiters();
+                                        let (added, new_credit) = saturating_add_send_credit(
+                                            send_credit,
+                                            sc.credit_bytes,
+                                            MAX_SESSION_SEND_CREDIT_CAP,
+                                        );
+                                        if added > 0 {
+                                            credit_tracker
+                                                .lock()
+                                                .expect("ct")
+                                                .on_credit_received(added, new_credit, now_credit);
+                                            send_credit_notify.notify_waiters();
+                                        }
                                     }
                                     None => {}
                                 }
@@ -1605,6 +1738,8 @@ pub async fn start_sidecar_with_policy_and_cookies(
         events_rx: Mutex::new(Some(events_rx)),
         ready,
         latest_median_rtt_ms,
+        negotiated_transport_profile,
+        pop_agent_version,
         sessions: sessions_handle,
     })
 }
@@ -1649,7 +1784,77 @@ fn spawn_client_session(
     tokio::spawn(async move {
         let mut parser = YamuxParser::new();
         let mut consumed_since_credit: u64 = 0;
-        'inbound: while let Some(ct) = inbound_rx.recv().await {
+        let mut tail_flush_deadline: Option<tokio::time::Instant> = None;
+
+        async fn flush_uplink_credit(
+            ctrl_out_rx_credit: &mpsc::Sender<TunnelFrame>,
+            cid_rx: &str,
+            consumed_since_credit: &mut u64,
+            tail_flush_deadline: &mut Option<tokio::time::Instant>,
+        ) -> bool {
+            if *consumed_since_credit == 0 {
+                *tail_flush_deadline = None;
+                return true;
+            }
+            let credit_frame = TunnelFrame {
+                version: 1,
+                client_id: cid_rx.to_string(),
+                transport_epoch: 0,
+                body: Some(Body::SessionCredit(SessionCredit {
+                    credit_bytes: *consumed_since_credit,
+                })),
+            };
+            // Only zero consumed_since_credit AFTER confirmed send (never leak uplink credit).
+            match ctrl_out_rx_credit.try_send(credit_frame) {
+                Ok(()) => {
+                    *consumed_since_credit = 0;
+                    *tail_flush_deadline = None;
+                    true
+                }
+                Err(mpsc::error::TrySendError::Full(frame)) => {
+                    if ctrl_out_rx_credit.send(frame).await.is_ok() {
+                        *consumed_since_credit = 0;
+                        *tail_flush_deadline = None;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            }
+        }
+
+        'inbound: loop {
+            let flush_at = tail_flush_deadline.unwrap_or_else(tokio::time::Instant::now);
+            let ct = tokio::select! {
+                biased;
+                maybe_ct = inbound_rx.recv() => match maybe_ct {
+                    Some(ct) => ct,
+                    None => {
+                        let _ = flush_uplink_credit(
+                            &ctrl_out_rx_credit,
+                            &cid_rx,
+                            &mut consumed_since_credit,
+                            &mut tail_flush_deadline,
+                        )
+                        .await;
+                        break 'inbound;
+                    }
+                },
+                _ = tokio::time::sleep_until(flush_at), if tail_flush_deadline.is_some() => {
+                    if !flush_uplink_credit(
+                        &ctrl_out_rx_credit,
+                        &cid_rx,
+                        &mut consumed_since_credit,
+                        &mut tail_flush_deadline,
+                    )
+                    .await
+                    {
+                        break 'inbound;
+                    }
+                    continue 'inbound;
+                }
+            };
             consumed_since_credit = consumed_since_credit.saturating_add(ct.len() as u64);
             let credit_threshold = if low_pace_bps_rx.load(Ordering::Relaxed) > 0 {
                 4_096
@@ -1657,30 +1862,21 @@ fn spawn_client_session(
                 16_384
             };
             if consumed_since_credit >= credit_threshold {
-                let credit_frame = TunnelFrame {
-                    version: 1,
-                    client_id: cid_rx.clone(),
-                    transport_epoch: 0,
-                    body: Some(Body::SessionCredit(SessionCredit {
-                        credit_bytes: consumed_since_credit,
-                    })),
-                };
-                // Only zero consumed_since_credit AFTER confirmed send (never leak uplink credit).
-                match ctrl_out_rx_credit.try_send(credit_frame) {
-                    Ok(()) => {
-                        consumed_since_credit = 0;
-                    }
-                    Err(mpsc::error::TrySendError::Full(frame)) => {
-                        if ctrl_out_rx_credit.send(frame).await.is_ok() {
-                            consumed_since_credit = 0;
-                        } else {
-                            break;
-                        }
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        break;
-                    }
+                if !flush_uplink_credit(
+                    &ctrl_out_rx_credit,
+                    &cid_rx,
+                    &mut consumed_since_credit,
+                    &mut tail_flush_deadline,
+                )
+                .await
+                {
+                    break 'inbound;
                 }
+            } else if tail_flush_deadline.is_none() {
+                tail_flush_deadline = Some(
+                    tokio::time::Instant::now()
+                        + std::time::Duration::from_millis(UPLINK_CREDIT_TAIL_FLUSH_MS),
+                );
             }
             let Ok(pt) = recv_cipher.decrypt_with_ad(b"", &ct) else {
                 break;
@@ -1835,6 +2031,10 @@ fn spawn_client_session(
                         }
                     }
                     ctrl_queue.pop_front();
+                    credit_tracker
+                        .lock()
+                        .expect("ct")
+                        .on_bytes_sent(wire_bytes as u64, now_inst);
                     if !encrypt_and_send_slice(&mut send_cipher, &data_out_tx, &cid_in, &encoded)
                         .await
                     {
@@ -1865,6 +2065,10 @@ fn spawn_client_session(
                                 }
                             }
                             let encoded = chunk_yf.encode();
+                            credit_tracker
+                                .lock()
+                                .expect("ct")
+                                .on_bytes_sent(wire_bytes as u64, now_inst);
                             if !encrypt_and_send_slice(
                                 &mut send_cipher,
                                 &data_out_tx,
@@ -1908,6 +2112,10 @@ fn spawn_client_session(
                                 }
                             }
                             let encoded = chunk_yf.encode();
+                            credit_tracker
+                                .lock()
+                                .expect("ct")
+                                .on_bytes_sent(wire_bytes as u64, now_inst);
                             if !encrypt_and_send_slice(
                                 &mut send_cipher,
                                 &data_out_tx,
@@ -1963,6 +2171,13 @@ fn spawn_client_session(
                 }
             } else {
                 credit_stalled_since = None;
+                if ctrl_queue.is_empty()
+                    && high_pending.is_none()
+                    && low_pending.is_none()
+                    && !low_rx.has_queued()
+                {
+                    credit_tracker.lock().expect("ct").mark_app_limited();
+                }
             }
 
             let credit_abort_at = credit_stalled_since
