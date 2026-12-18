@@ -8,7 +8,12 @@ import json
 import logging
 import os
 import secrets
+import shlex
+import signal
 import socket
+import subprocess
+import sys
+import time
 import urllib.request
 import uuid
 from pathlib import Path
@@ -592,3 +597,240 @@ def save_telemetry_opt_in(state_dir: Path, opt_in: bool) -> Dict[str, Any]:
         pass
     tmp.replace(path)
     return state
+
+
+def sidecar_pid_path(state_dir: Path) -> Path:
+    return state_dir / "sidecar.pid"
+
+
+def read_sidecar_pid_record(state_dir: Path) -> Optional[Dict[str, Any]]:
+    path = sidecar_pid_path(state_dir)
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    pid = raw.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    return raw
+
+
+def write_sidecar_pid_record(
+    state_dir: Path,
+    *,
+    pid: int,
+    bin_path: Optional[Path | str] = None,
+    instance_id: Optional[str] = None,
+) -> Path:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        raise ValueError(f"Invalid sidecar pid: {pid!r}")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(state_dir, 0o700)
+        except OSError:
+            pass
+    payload: Dict[str, Any] = {
+        "pid": pid,
+        "version": PLUGIN_VERSION,
+        "started_at": int(time.time()),
+    }
+    if bin_path is not None and str(bin_path).strip():
+        payload["bin_path"] = str(bin_path)
+    if instance_id is not None and str(instance_id).strip():
+        payload["instance_id"] = str(instance_id).strip()
+    target = sidecar_pid_path(state_dir)
+    tmp = state_dir / "sidecar.pid.tmp"
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    tmp.replace(target)
+    return target
+
+
+def clear_sidecar_pid_record(state_dir: Path, *, expected_pid: Optional[int] = None) -> bool:
+    path = sidecar_pid_path(state_dir)
+    if not path.exists():
+        return False
+    if expected_pid is not None:
+        rec = read_sidecar_pid_record(state_dir)
+        if rec is None or rec.get("pid") != expected_pid:
+            return False
+    try:
+        path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def is_pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            process_query_limited_information = 0x1000
+            still_active = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) == 0:
+                    return False
+                return exit_code.value == still_active
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
+    if sys.platform.startswith("linux"):
+        proc_dir = Path("/proc")
+        cmdline_path = proc_dir / str(pid) / "cmdline"
+        try:
+            raw = cmdline_path.read_bytes()
+        except OSError:
+            return None
+        if not raw:
+            return None
+        args = [arg.decode("utf-8", errors="ignore") for arg in raw.split(b"\x00") if arg]
+        return args or None
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if res.returncode != 0 or not res.stdout.strip():
+                return None
+            return shlex.split(res.stdout.strip())
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+    if os.name == "nt":
+        try:
+            res = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if res.returncode != 0 or not res.stdout.strip():
+                return None
+            line = res.stdout.strip().splitlines()[0]
+            if line.startswith("INFO:"):
+                return None
+            first = line.split(",")[0].strip().strip('"')
+            return [first] if first else None
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return None
+
+
+def _pid_matches_sidecar(pid: int, recorded_bin: Optional[str] = None) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
+        return False
+    argv = _read_pid_cmdline(pid)
+    if not argv:
+        return False
+    if any("hermes-flux-relay-sidecar" in arg.lower() for arg in argv):
+        return True
+    if recorded_bin:
+        rec_raw = str(recorded_bin).strip()
+        if rec_raw in argv:
+            return True
+        rec_name = Path(rec_raw).name.lower()
+        generic_names = {
+            "python",
+            "python3",
+            "python.exe",
+            "python3.exe",
+            "sh",
+            "bash",
+            "cmd",
+            "cmd.exe",
+            "pwsh",
+            "powershell",
+        }
+        if rec_name and rec_name not in generic_names:
+            if any(Path(arg).name.lower() == rec_name for arg in argv):
+                return True
+    return False
+
+
+def terminate_existing_sidecar(
+    state_dir: Path,
+    *,
+    exclude_pid: Optional[int] = None,
+    wait_timeout: float = 3.0,
+) -> Optional[int]:
+    """Terminate an active sidecar recorded in ``sidecar.pid`` unless PID was recycled."""
+    rec = read_sidecar_pid_record(state_dir)
+    if rec is None:
+        return None
+    pid = rec["pid"]
+    if pid == os.getpid() or (exclude_pid is not None and pid == exclude_pid):
+        return None
+    if not is_pid_alive(pid):
+        clear_sidecar_pid_record(state_dir, expected_pid=pid)
+        return None
+    if not _pid_matches_sidecar(pid, rec.get("bin_path")):
+        _logger.debug("Clearing stale sidecar.pid=%s (process does not match sidecar)", pid)
+        clear_sidecar_pid_record(state_dir, expected_pid=pid)
+        return None
+
+    _logger.warning("Terminating existing sidecar process pid=%s for single-instance handover", pid)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        clear_sidecar_pid_record(state_dir, expected_pid=pid)
+        return None
+
+    deadline = time.monotonic() + max(0.1, float(wait_timeout))
+    while is_pid_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    if is_pid_alive(pid) and os.name != "nt" and hasattr(signal, "SIGKILL"):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        kill_deadline = time.monotonic() + 1.0
+        while is_pid_alive(pid) and time.monotonic() < kill_deadline:
+            time.sleep(0.05)
+
+    clear_sidecar_pid_record(state_dir, expected_pid=pid)
+    return pid
+
+
+def is_recorded_sidecar_running(rec: Optional[Mapping[str, Any]]) -> bool:
+    """True only when a sidecar.pid record refers to a live verified sidecar process."""
+    if not rec:
+        return False
+    pid = rec.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    return is_pid_alive(pid) and _pid_matches_sidecar(pid, rec.get("bin_path"))
+
+

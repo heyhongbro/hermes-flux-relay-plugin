@@ -2331,6 +2331,7 @@ impl Default for SupervisorOptions {
 pub struct SidecarSupervisorHandle {
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     policy_rx: watch::Receiver<SidecarRuntimePolicy>,
+    terminal_stop_rx: watch::Receiver<Option<String>>,
 }
 
 impl SidecarSupervisorHandle {
@@ -2340,6 +2341,19 @@ impl SidecarSupervisorHandle {
 
     pub fn policy_watch(&self) -> watch::Receiver<SidecarRuntimePolicy> {
         self.policy_rx.clone()
+    }
+
+    pub async fn wait_terminal_stop(&self) -> Option<String> {
+        let mut rx = self.terminal_stop_rx.clone();
+        if let Some(reason) = rx.borrow().clone() {
+            return Some(reason);
+        }
+        while rx.changed().await.is_ok() {
+            if let Some(reason) = rx.borrow().clone() {
+                return Some(reason);
+            }
+        }
+        None
     }
 
     pub fn shutdown(&self) {
@@ -2547,6 +2561,7 @@ pub async fn start_sidecar_supervisor_with_options(
     let mut current_events = current_handle.take_events_rx().expect("events rx");
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let (terminal_stop_tx, terminal_stop_rx) = watch::channel::<Option<String>>(None);
     let policy_override_locked = opts.policy_override.is_some();
 
     let initial_ticket_cap_secs = extract_ticket_max_session_secs(&current_ticket)
@@ -2585,7 +2600,7 @@ pub async fn start_sidecar_supervisor_with_options(
         enum FailoverAction {
             None,
             Failover { exclude_current: bool },
-            StopTerminal,
+            StopTerminal(String),
         }
 
         loop {
@@ -3076,7 +3091,7 @@ pub async fn start_sidecar_supervisor_with_options(
                         Some(SidecarEvent::Disconnected { reason }) => {
                             if is_terminal_close_reason(&reason) {
                                 error!(pop = %current_pop_id, %reason, "received terminal POP close code; stopping supervisor without failover");
-                                FailoverAction::StopTerminal
+                                FailoverAction::StopTerminal(reason)
                             } else {
                                 warn!(pop = %current_pop_id, %reason, "POP disconnected; failing over to standby POP");
                                 FailoverAction::Failover { exclude_current: true }
@@ -3184,7 +3199,8 @@ pub async fn start_sidecar_supervisor_with_options(
                         Some(_) => FailoverAction::None,
                     };
 
-                    if let FailoverAction::StopTerminal = action {
+                    if let FailoverAction::StopTerminal(reason) = action {
+                        let _ = terminal_stop_tx.send(Some(reason));
                         current_handle.shutdown();
                         break;
                     }
@@ -3336,6 +3352,7 @@ pub async fn start_sidecar_supervisor_with_options(
     Ok(SidecarSupervisorHandle {
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
         policy_rx: sup_policy_rx,
+        terminal_stop_rx,
     })
 }
 

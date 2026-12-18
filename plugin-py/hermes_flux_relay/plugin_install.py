@@ -136,6 +136,25 @@ def find_installed_plugin_dir(hermes_home: Optional[str | Path] = None) -> Optio
     return None
 
 
+def find_all_installed_plugin_dirs(hermes_home: Optional[str | Path] = None) -> list[Path]:
+    """Return all plugin directories under ``$HERMES_HOME/plugins`` declaring ``hermes-flux-relay``."""
+    home = resolve_hermes_home(hermes_home)
+    plugins_root = home / "plugins"
+    if not plugins_root.is_dir():
+        return []
+    found: list[Path] = []
+    try:
+        candidates = sorted(plugins_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for entry in candidates:
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        if _manifest_declares_plugin(entry / "plugin.yaml", PLUGIN_DIR_NAME):
+            found.append(entry)
+    return found
+
+
 def _enable_hermes_plugin(
     *,
     home: Path,

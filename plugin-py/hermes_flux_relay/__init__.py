@@ -28,19 +28,38 @@ from .state import (
     PLUGIN_VERSION,
     GatewayDiscoveryError,
     build_sidecar_env,
+    clear_sidecar_pid_record,
     config_path,
     default_state_dir,
     discover_gateway_addr,
     load_config,
     resolve_hermes_home_dir,
     save_config,
+    terminate_existing_sidecar,
     validate_loopback_gateway_addr,
+    write_sidecar_pid_record,
 )
 
 _logger = logging.getLogger(__name__)
 
+SIDECAR_TERMINAL_STOP_EXIT_CODE = 78
 __version__ = PLUGIN_VERSION
-__all__ = ["SidecarLifecycleManager", "register", "__version__"]
+__all__ = [
+    "SIDECAR_TERMINAL_STOP_EXIT_CODE",
+    "SidecarLifecycleManager",
+    "register",
+    "__version__",
+]
+
+
+def _close_proc_pipes(proc: Any) -> None:
+    for attr in ("stdin", "stderr"):
+        pipe = getattr(proc, attr, None)
+        if pipe is not None and hasattr(pipe, "close"):
+            try:
+                pipe.close()
+            except OSError:
+                pass
 
 
 class SidecarLifecycleManager:
@@ -55,6 +74,9 @@ class SidecarLifecycleManager:
         self._popen_fn = popen_fn
         self._probe_status_fn = probe_status_fn
         self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._proc_pid: Optional[int] = None
+        self._proc_state_dir: Optional[Path] = None
+        self._terminal_stop_latched: bool = False
         self._startup_ctx: Dict[str, Any] = {}
         self._config_exists: bool = False
         self._config_mtime_ns: Optional[int] = None
@@ -179,11 +201,37 @@ class SidecarLifecycleManager:
         if cfg.get("instance_id"):
             env["HERMES_RELAY_INSTANCE_ID"] = str(cfg["instance_id"])
         # Never pass auth tokens or pre-auth keys via command-line argv
+        terminate_existing_sidecar(state_dir)
         popen = self._popen_fn or subprocess.Popen
+        env_with_stdin = dict(env)
+        env_with_stdin["HERMES_RELAY_WATCH_STDIN_EOF"] = "1"
         try:
-            self._proc = popen([str(bin_path)], env=env, stderr=subprocess.PIPE)
+            self._proc = popen(
+                [str(bin_path)],
+                env=env_with_stdin,
+                stdin=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
         except TypeError:
-            self._proc = popen([str(bin_path)], env=env)
+            try:
+                self._proc = popen([str(bin_path)], env=env, stderr=subprocess.PIPE)
+            except TypeError:
+                self._proc = popen([str(bin_path)], env=env)
+        raw_pid = getattr(self._proc, "pid", None)
+        pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0 else None
+        self._proc_pid = pid
+        self._proc_state_dir = state_dir
+        self._terminal_stop_latched = False
+        if pid is not None:
+            try:
+                write_sidecar_pid_record(
+                    state_dir,
+                    pid=pid,
+                    bin_path=bin_path,
+                    instance_id=str(cfg.get("instance_id") or saved_cfg.get("instance_id") or "").strip() or None,
+                )
+            except OSError:
+                pass
         self._stderr_tail = start_stderr_drain_thread(self._proc)
         self._record_config_stat(state_dir)
         return self._proc
@@ -210,7 +258,14 @@ class SidecarLifecycleManager:
                         continue
                     with self._lock:
                         prev_proc = self._proc
+                        prev_pid = self._proc_pid
                         prev_rc = prev_proc.poll() if prev_proc is not None else None
+                        if prev_proc is not None and prev_rc is not None:
+                            self._proc = None
+                            self._proc_pid = None
+                            if prev_rc == SIDECAR_TERMINAL_STOP_EXIT_CODE:
+                                self._terminal_stop_latched = True
+                        latched = self._terminal_stop_latched
                         stderr_lines = (
                             self._stderr_tail.snapshot()
                             if self._stderr_tail is not None
@@ -219,11 +274,20 @@ class SidecarLifecycleManager:
                         cfg_snapshot = dict(self._startup_ctx)
                     state_dir_for_watch = self._resolve_state_dir(cfg_snapshot)
                     if prev_proc is not None and prev_rc is not None:
+                        _close_proc_pipes(prev_proc)
+                        if prev_pid is not None:
+                            clear_sidecar_pid_record(state_dir_for_watch, expected_pid=prev_pid)
                         self._notify_running_change(False)
-                        _logger.warning(
-                            "Sidecar exited unexpectedly (code=%s); attempting restart",
-                            prev_rc,
-                        )
+                        if prev_rc == SIDECAR_TERMINAL_STOP_EXIT_CODE:
+                            _logger.warning(
+                                "Sidecar stopped terminally (code=%s); pausing auto-restart until config changes",
+                                prev_rc,
+                            )
+                        else:
+                            _logger.warning(
+                                "Sidecar exited unexpectedly (code=%s); attempting restart",
+                                prev_rc,
+                            )
                         if prev_rc != 0:
                             has_crash = (state_dir_for_watch / "last_crash_report.json").exists()
                             report_plugin_error(
@@ -235,6 +299,13 @@ class SidecarLifecycleManager:
                                 exit_code=int(prev_rc),
                                 stderr_lines=stderr_lines,
                             )
+                        if latched:
+                            continue
+                    elif latched:
+                        if not self.config_changed():
+                            continue
+                        with self._lock:
+                            self._terminal_stop_latched = False
                     try:
                         proc = self.check_config_and_reload()
                         if proc is not None:
@@ -382,6 +453,7 @@ class SidecarLifecycleManager:
         with self._lock:
             self._stopped = True
             self._started = False
+            self._terminal_stop_latched = False
             fallback_timer = self._fallback_timer
             self._fallback_timer = None
             self._watch_stop.set()
@@ -389,17 +461,31 @@ class SidecarLifecycleManager:
             self._watch_thread = None
             proc = self._proc
             self._proc = None
+            proc_pid = self._proc_pid
+            self._proc_pid = None
+            proc_state_dir = self._proc_state_dir
+            self._proc_state_dir = None
         if fallback_timer is not None:
             fallback_timer.cancel()
         if watch_thread is not None and watch_thread.is_alive() and watch_thread is not threading.current_thread():
             watch_thread.join(timeout=1.0)
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2)
+        if proc is not None:
+            stdin_pipe = getattr(proc, "stdin", None)
+            if stdin_pipe is not None and hasattr(stdin_pipe, "close"):
+                try:
+                    stdin_pipe.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+            _close_proc_pipes(proc)
+        if proc_state_dir is not None and proc_pid is not None:
+            clear_sidecar_pid_record(proc_state_dir, expected_pid=proc_pid)
         self._notify_running_change(False)
 
 

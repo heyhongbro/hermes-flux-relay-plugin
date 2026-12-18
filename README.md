@@ -1,30 +1,83 @@
-# hermes-flux-relay-plugin
+# Hermes Flux Relay (`hermes-flux-relay`)
 
-> **定位**：Hermes Gateway 官方开源中继接入插件、E2EE 隧道守护进程与跨端公共协议契约仓库（Open-Source / Zero-Trust Auditable）。
+Open-source zero-trust end-to-end encrypted (E2EE) relay plugin, public protocol contract, and Rust sidecar manager for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
-## 仓库目录结构
+## Repository Layout
 
 ```text
 hermes-flux-relay-plugin/
-├── AGENTS.md           # 本仓工程安全红线与开发纪律
-├── plugin.yaml         # Hermes Agent 原生插件清单
-├── __init__.py         # Hermes 插件 register(ctx) 入口桥接
-├── protocol/           # 公共协议契约（Protobuf/JSON Schema、Noise IK、CMD_* 帧、黄金测试向量）
-├── plugin-py/          # Python 插件壳与 CLI (hermes-flux-relay login/up/status/serve/revoke)
-└── sidecar/            # 开源 Rust 异步隧道守护进程（Noise IK、Yamux、Loopback-Only 守卫）
+├── AGENTS.md           # Host zero-trust safety rules and engineering workflow
+├── plugin.yaml         # Native Hermes Agent plugin manifest (kind: platform)
+├── __init__.py         # Hermes plugin register(ctx) bridge
+├── protocol/           # Shared protocol contract (Protobuf/JSON Schema, Noise IK, CMD_* frames, golden vectors)
+├── plugin-py/          # Python plugin shell & standalone CLI (hermes-flux-relay)
+├── sidecar/            # Open-source Rust async tunnel daemon (Noise IK, Yamux, Loopback-Only guard)
+└── docs/               # Architecture, roadmap, and catalog submission guide
 ```
 
-## 安装方式
+## Installation
 
-### 方式一：通过 Hermes Agent 安装（推荐）
+### Option 1: Install from the Hermes Plugin Catalog (Recommended)
+
+```bash
+hermes plugins install hermes-flux-relay --enable
+```
+
+### Option 2: Install Directly from GitHub
 
 ```bash
 hermes plugins install heyhongbro/hermes-flux-relay-plugin --enable
-# 如需在提交或升级前校验插件契约与依赖：
+# Validate manifest, capabilities, and dependencies locally:
 hermes plugins validate ~/.hermes/plugins/hermes-flux-relay --install-deps
 ```
 
-如需在官方 `nousresearch/hermes-agent:latest` 容器中一键跑通 `validate`、`install`、`hermes relay` 子命令与真实 Rust Sidecar 全链路（含崩溃自愈）：
+Once installed and enabled, manage pairing and relay status with `hermes relay <login|up|status|devices|revoke>`.
+
+### Option 3: Standalone CLI (`uv` / `pipx`)
+
+```bash
+pipx install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v0.1.9/hermes_flux_relay-0.1.9-py3-none-any.whl
+# or with uv:
+uv tool install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v0.1.9/hermes_flux_relay-0.1.9-py3-none-any.whl
+```
+
+## Quick Start
+
+```bash
+# Interactive PKCE pairing (opens browser and waits on loopback callback)
+hermes relay login
+
+# Headless enrollment via single-use pre-auth key on stdin
+printf '%s' 'hf_pre_xxx' | hermes relay up --auth-key-stdin
+
+# Inspect plugin status, enrolled instance ID, and active sidecar PID
+hermes relay status
+
+# List and revoke authorized client devices
+hermes relay devices
+hermes relay revoke --device-id <device-id>
+```
+
+## Core Security & Transport Features
+
+1. **Auditable Zero-Trust E2EE**: Gateway identity keys never leave the host; client traffic rides inside `Noise_IK_25519_AESGCM_SHA256` (1-RTT replay protection and canonical `prologue` binding) so relay POP nodes forward ciphertext only.
+2. **Loopback-Only Proxy Boundary**: The Rust sidecar proxies strictly to local loopback addresses (`127.0.0.1` / `[::1]`) verified via `/api/status`, enforces strict path allowlists, strips sensitive headers, and isolates `client_admin` and `peer_roomlink` (reserved) tunnels.
+3. **Phishing-Resistant PKCE + PoP Pairing**: `hermes relay login` binds PKCE challenges with `SHA256(... || gwPubKey)` and signs Ed25519 Proof-of-Possession over the gateway identity key.
+4. **Dual-Layer TUF Verification & Smooth Failover**: POP manifests and `CMD_*` control frames are verified against a pinned root key and delegated signing keys, with jittered Make-Before-Break migration.
+
+## Disclosure
+
+In accordance with the Hermes Plugin Catalog transparency guidelines:
+
+- **Background Sidecar Process & Lifecycle Guard**: Enabling the `flux_relay` platform adapter spawns a persistent local Rust daemon (`hermes-flux-relay-sidecar`) as a child process of the Hermes Gateway. On startup, the plugin enforces single-instance handover per state directory via `sidecar.pid` (only signaling verified `hermes-flux-relay-sidecar` processes) and watches parent stdin EOF so orphaned sidecars exit immediately if the gateway terminates unexpectedly.
+- **Loopback-Only Local Gateway Access**: The plugin probes local loopback addresses (`127.0.0.1` / `[::1]`) using `/api/status` (and optionally inspects Hermes' local `spawn-ledger.json` and `gateway_state.json`) to locate the running Hermes Gateway. It never binds public interfaces or forwards non-loopback hosts.
+- **Outbound Network Connections**: Once enrolled, the sidecar and CLI communicate over HTTPS/WSS with the Hermes Flux Control Plane (`https://cloud.hermesflux.com`, overrideable via `HERMES_RELAY_CONTROL_PLANE_URL`) and TUF-verified Relay POP endpoints to maintain the encrypted tunnel and fetch POP assignments.
+- **Version-Pinned Sidecar Binary Download**: If no local `HERMES_RELAY_SIDECAR_BIN` is provided, first run fetches the platform binary (`hermes-flux-relay-sidecar-<triple>`) from the version-pinned release mirror (`https://www.hermesflux.com/releases/relay/v<version>`, falling back to `https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v<version>`). The downloaded binary must pass embedded Ed25519 signature verification over `SHA256SUMS.sig` and SHA-256 verification before execution (tagged GitHub Releases also publish SLSA build provenance attestations). It never modifies or replaces the plugin's own Python source files.
+- **Local State & Credentials**: Enrollment state, generated Ed25519/X25519 gateway keys, anti-rollback counters, and `sidecar.pid` are stored with `0700`/`0600` permissions under `$HERMES_HOME/relay/` (or `~/.hermes-flux-relay/`). The plugin never reads credential stores belonging to other tools and never persists plaintext gateway passwords on disk.
+- **Interactive Browser Pairing**: Running `hermes relay login` starts a temporary loopback HTTP callback server (`127.0.0.1:0/cb`) with a finite timeout (default 300s) and launches the system browser unless `--no-browser` or `--no-wait` is passed. Unattended and cron workflows should use `hermes relay up --auth-key-stdin`.
+- **Opt-In Telemetry**: Diagnostic telemetry is disabled by default (`opt_in: false` in `telemetry.json`) and strictly honors `DO_NOT_TRACK=1` and `HERMES_TELEMETRY=0`.
+
+## Local Container Verification
 
 ```bash
 cargo build --manifest-path sidecar/Cargo.toml --bin hermes-flux-relay-sidecar
@@ -36,27 +89,10 @@ docker run --rm --entrypoint bash \
   -lc "python3 /plugin/scripts/verify_hermes_host.py --plugin-dir /plugin --sidecar-bin /sidecar/hermes-flux-relay-sidecar --require-hermes-host"
 ```
 
-安装并启用后，可通过原生子命令 `hermes relay <login|up|status|devices|revoke>` 管理配对与状态（与独立 CLI `hermes-flux-relay` 共用同一命令树）。
+## Documentation
 
-### 方式二：独立安装 CLI（`uv` / `pipx`，不污染系统 Python）
-
-```bash
-pipx install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download/hermes_flux_relay-0.1.9-py3-none-any.whl
-# 或使用 uv
-uv tool install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/latest/download/hermes_flux_relay-0.1.9-py3-none-any.whl
-```
-
-首次运行时插件会自动识别当前系统与架构（Windows / macOS Intel & Apple Silicon / Linux x86_64 & ARM64 静态 musl），自动下载对应 Rust Sidecar 并使用内置 Ed25519 公钥校验 `SHA256SUMS.sig`。
-
-## 核心特性
-
-1. **Zero-Trust True E2EE（可审计端到端加密）**：端侧私钥永不出机，基于单一 `Noise_IK_25519_AESGCM_SHA256`（1-RTT 防重放 + 规范化 `prologue` 强绑定）透传业务流，中继节点仅见密文；
-2. **Loopback-Only 物理安全边界**：守护进程强锁 `127.0.0.1` / `[::1]` 回环端口并执行路径白名单与 Typed 子流翻译，严格物理拆分 `client_admin` 与 `peer_roomlink`（预留）双隧道；
-3. **Google 式防钓鱼 PKCE 配对**：支持 `hermes relay login` 生成 Universal Link + ASCII 二维码，通过 `SHA256(... || gwPubKey)` + Ed25519 PoP 锁死目标主机公钥；
-4. **TUF 双层验签与平滑调度**：通过离线根公钥 + 在线委托签名验证 `PopManifest` 与 `CMD_*` 控制指令，执行 30s Make-Before-Break 平滑迁流。
-
-## 公共协议与开发规范
-
-- 开源架构设计规范见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)、开发路线图见 [`docs/ROADMAP.md`](./docs/ROADMAP.md)、当前进度见 [`docs/PROGRESS.md`](./docs/PROGRESS.md)；
-- 跨端公共协议契约、Noise `IK` 握手、下行 `CMD_*` 控制帧与黄金测试向量见 [`protocol/README.md`](./protocol/README.md)；
-- 宿主机零信任安全与工程开发红线见 [`AGENTS.md`](./AGENTS.md)。
+- Architecture: [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)
+- Roadmap & Progress: [`docs/ROADMAP.md`](./docs/ROADMAP.md) · [`docs/PROGRESS.md`](./docs/PROGRESS.md)
+- Protocol Contract & Golden Vectors: [`protocol/README.md`](./protocol/README.md)
+- Catalog Submission Guide: [`docs/CATALOG_SUBMISSION.md`](./docs/CATALOG_SUBMISSION.md)
+- Security & Engineering Rules: [`AGENTS.md`](./AGENTS.md)

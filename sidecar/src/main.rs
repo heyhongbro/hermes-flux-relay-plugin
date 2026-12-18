@@ -15,6 +15,51 @@ use hermes_flux_relay_sidecar::tunnel::{
 };
 use hermes_relay_protocol::wire::SignedEnvelope;
 use prost::Message;
+use tokio::io::AsyncReadExt;
+
+const EXIT_CODE_TERMINAL_STOP: i32 = 78;
+
+async fn wait_stdin_eof() {
+    let mut stdin = tokio::io::stdin();
+    let mut buf = [0u8; 64];
+    loop {
+        match stdin.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
+async fn wait_shutdown_signal(watch_stdin_eof: bool) -> &'static str {
+    #[cfg(unix)]
+    let mut term_sig =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => "ctrl_c",
+        _ = async {
+            #[cfg(unix)]
+            {
+                if let Some(ref mut sig) = term_sig {
+                    sig.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                std::future::pending::<()>().await;
+            }
+        } => "sigterm",
+        _ = async {
+            if watch_stdin_eof {
+                wait_stdin_eof().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => "stdin_eof",
+    }
+}
 
 fn resolve_root_vk_hex(
     pinned: Option<&str>,
@@ -42,6 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     tracing_subscriber::fmt::init();
 
+    let watch_stdin_eof = std::env::var("HERMES_RELAY_WATCH_STDIN_EOF").as_deref() == Ok("1");
     let instance_id = std::env::var("HERMES_RELAY_INSTANCE_ID")?;
     let gateway_addr: SocketAddr = std::env::var("HERMES_GATEWAY_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:9119".to_string())
@@ -170,17 +216,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 });
             }
         }
-        tokio::signal::ctrl_c().await?;
-        let _ = tel_shutdown_tx.send(());
-        sup.shutdown();
-        return Ok(());
+        tokio::select! {
+            sig_reason = wait_shutdown_signal(watch_stdin_eof) => {
+                tracing::info!(reason = sig_reason, "sidecar shutting down cleanly");
+                let _ = tel_shutdown_tx.send(());
+                sup.shutdown();
+                return Ok(());
+            }
+            term_reason = async {
+                match sup.wait_terminal_stop().await {
+                    Some(reason) => reason,
+                    None => std::future::pending::<String>().await,
+                }
+            } => {
+                tracing::error!(reason = %term_reason, "sidecar stopping with terminal exit code");
+                let _ = tel_shutdown_tx.send(());
+                sup.shutdown();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                std::process::exit(EXIT_CODE_TERMINAL_STOP);
+            }
+        }
     }
 
     let pop_ws_url = std::env::var("HERMES_RELAY_POP_WS_URL")?;
     let pop_ticket_hex = std::env::var("HERMES_RELAY_POP_TICKET_HEX")?;
     let pop_ticket = hex::decode(pop_ticket_hex)?;
 
-    let _handle = start_sidecar(SidecarConfig {
+    let handle = start_sidecar(SidecarConfig {
         instance_id,
         pop_ws_url,
         pop_ticket,
@@ -194,7 +256,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     })
     .await?;
 
-    tokio::signal::ctrl_c().await?;
+    let sig_reason = wait_shutdown_signal(watch_stdin_eof).await;
+    tracing::info!(reason = sig_reason, "direct sidecar shutting down cleanly");
+    handle.shutdown();
     Ok(())
 }
 
