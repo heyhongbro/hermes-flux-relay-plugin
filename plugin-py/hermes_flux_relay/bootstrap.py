@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import platform
+import re
 import urllib.request
 from pathlib import Path
 from typing import Callable, Iterable, Optional
@@ -13,6 +15,9 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .state import PLUGIN_VERSION
+
+_logger = logging.getLogger(__name__)
+_SEMVER_DIR_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
 
 # Default release Ed25519 verifying key (32-byte raw hex; overrideable via env/arg in tests)
 DEFAULT_RELEASE_ED25519_PUB_HEX = (
@@ -155,9 +160,71 @@ def download_sidecar_with_fallback(
     raise RuntimeError(f"Failed to download verified sidecar from all mirrors: {last_err}")
 
 
+def resolve_sidecar_cache_base_dir(cache_dir: Optional[Path] = None) -> Path:
+    if cache_dir is not None:
+        return Path(cache_dir)
+    hermes_home = os.environ.get("HERMES_HOME", "").strip()
+    root = Path(hermes_home) if hermes_home else (Path.home() / ".hermes")
+    return root / "relay" / "bin"
+
+
+def _parse_semver_dir_name(name: str) -> Optional[tuple[int, int, int, int, str]]:
+    match = _SEMVER_DIR_RE.match(name.strip())
+    if not match:
+        return None
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    pre = match.group(4) or ""
+    # Stable releases (pre == "") sort higher than prereleases of the same numeric tuple.
+    return (major, minor, patch, 1 if not pre else 0, pre)
+
+
+def find_latest_cached_sidecar_binary(
+    base_dir: Path,
+    asset_name: Optional[str] = None,
+) -> Optional[Path]:
+    if not base_dir.is_dir():
+        return None
+    name = asset_name or sidecar_asset_name()
+    candidates: list[tuple[tuple[int, int, int, int, str], Path]] = []
+    try:
+        entries = list(base_dir.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        parsed = _parse_semver_dir_name(entry.name)
+        if parsed is None:
+            continue
+        cand = entry / name
+        if cand.name.endswith(".tmp") or not cand.is_file():
+            continue
+        if os.name != "nt" and not os.access(cand, os.X_OK):
+            continue
+        candidates.append((parsed, cand))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def is_target_sidecar_binary(
+    bin_path: Path,
+    cache_dir: Optional[Path] = None,
+) -> bool:
+    base_dir = resolve_sidecar_cache_base_dir(cache_dir)
+    expected = base_dir / f"v{PLUGIN_VERSION}" / sidecar_asset_name()
+    try:
+        return bin_path.resolve(strict=False) == expected.resolve(strict=False)
+    except OSError:
+        return bin_path == expected
+
+
 def resolve_sidecar_binary(
     explicit_path: Optional[str] = None,
     cache_dir: Optional[Path] = None,
+    *,
+    allow_stale_fallback: bool = False,
 ) -> Path:
     override = explicit_path or os.environ.get("HERMES_RELAY_SIDECAR_BIN")
     if override:
@@ -166,14 +233,22 @@ def resolve_sidecar_binary(
             raise FileNotFoundError(f"HERMES_RELAY_SIDECAR_BIN not found: {p}")
         return p
 
-    if cache_dir is not None:
-        base_dir = Path(cache_dir)
-    else:
-        hermes_home = os.environ.get("HERMES_HOME", "").strip()
-        root = Path(hermes_home) if hermes_home else (Path.home() / ".hermes")
-        base_dir = root / "relay" / "bin"
+    base_dir = resolve_sidecar_cache_base_dir(cache_dir)
     target_dir = base_dir / f"v{PLUGIN_VERSION}"
     cached = target_dir / sidecar_asset_name()
     if cached.exists():
         return cached
-    return download_sidecar_with_fallback(target_dir)
+    try:
+        return download_sidecar_with_fallback(target_dir)
+    except Exception as exc:
+        if allow_stale_fallback:
+            fallback = find_latest_cached_sidecar_binary(base_dir)
+            if fallback is not None:
+                _logger.warning(
+                    "Failed to download sidecar v%s (%s); falling back to cached sidecar %s",
+                    PLUGIN_VERSION,
+                    exc,
+                    fallback,
+                )
+                return fallback
+        raise

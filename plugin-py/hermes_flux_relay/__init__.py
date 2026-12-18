@@ -8,9 +8,11 @@ import logging
 import os
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from . import bootstrap as _bootstrap
 from .bootstrap import resolve_sidecar_binary
 from .cli import handle_hermes_cli_args, setup_hermes_cli_parser
 from .telemetry import report_plugin_error, start_stderr_drain_thread
@@ -70,6 +72,7 @@ class SidecarLifecycleManager:
         popen_fn: Optional[Callable[..., subprocess.Popen[bytes]]] = None,
         watch_interval_sec: Optional[float] = None,
         probe_status_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+        stale_upgrade_interval_sec: float = 30.0,
     ) -> None:
         self._popen_fn = popen_fn
         self._probe_status_fn = probe_status_fn
@@ -77,6 +80,9 @@ class SidecarLifecycleManager:
         self._proc_pid: Optional[int] = None
         self._proc_state_dir: Optional[Path] = None
         self._terminal_stop_latched: bool = False
+        self._running_stale_sidecar: bool = False
+        self._last_stale_upgrade_attempt: float = 0.0
+        self._stale_upgrade_interval_sec: float = max(0.0, float(stale_upgrade_interval_sec))
         self._startup_ctx: Dict[str, Any] = {}
         self._config_exists: bool = False
         self._config_mtime_ns: Optional[int] = None
@@ -171,10 +177,25 @@ class SidecarLifecycleManager:
         saved_cfg: Dict[str, Any],
         state_dir: Path,
     ) -> subprocess.Popen[bytes]:
-        bin_path = resolve_sidecar_binary(
-            explicit_path=cfg.get("sidecar_bin"),
-            cache_dir=cfg.get("cache_dir"),
+        try:
+            bin_path = resolve_sidecar_binary(
+                explicit_path=cfg.get("sidecar_bin"),
+                cache_dir=cfg.get("cache_dir"),
+                allow_stale_fallback=True,
+            )
+        except TypeError as exc:
+            if "allow_stale_fallback" not in str(exc):
+                raise
+            bin_path = resolve_sidecar_binary(
+                explicit_path=cfg.get("sidecar_bin"),
+                cache_dir=cfg.get("cache_dir"),
+            )
+        has_explicit_bin = bool(cfg.get("sidecar_bin") or os.environ.get("HERMES_RELAY_SIDECAR_BIN"))
+        self._running_stale_sidecar = False if has_explicit_bin else (
+            not _bootstrap.is_target_sidecar_binary(bin_path, cache_dir=cfg.get("cache_dir"))
         )
+        if self._running_stale_sidecar:
+            self._last_stale_upgrade_attempt = time.monotonic()
         env = os.environ.copy()
         gateway_addr = self._resolve_gateway_addr(cfg, saved_cfg)
         if self._is_enrolled(saved_cfg):
@@ -236,6 +257,78 @@ class SidecarLifecycleManager:
         self._record_config_stat(state_dir)
         return self._proc
 
+    def _try_upgrade_stale_sidecar(self) -> bool:
+        """Attempts background download of v{PLUGIN_VERSION} sidecar and swaps once verified."""
+        now = time.monotonic()
+        with self._lock:
+            if self._stopped or not self._running_stale_sidecar or not self.is_running():
+                return False
+            if self._stale_upgrade_interval_sec > 0 and (
+                now - self._last_stale_upgrade_attempt < self._stale_upgrade_interval_sec
+            ):
+                return False
+            self._last_stale_upgrade_attempt = now
+            cfg_snapshot = dict(self._startup_ctx)
+        target_dir = _bootstrap.resolve_sidecar_cache_base_dir(cfg_snapshot.get("cache_dir")) / f"v{PLUGIN_VERSION}"
+        try:
+            _bootstrap.download_sidecar_with_fallback(target_dir)
+        except Exception as exc:  # noqa: BLE001
+            _logger.debug("Background target sidecar download still pending: %s", exc)
+            return False
+
+        upgraded = False
+        with self._lock:
+            if self._stopped:
+                return False
+            state_dir = self._resolve_state_dir(cfg_snapshot)
+            saved_cfg = load_config(state_dir)
+            if not (self._is_enrolled(saved_cfg) or (cfg_snapshot.get("sidecar_bin") and cfg_snapshot.get("instance_id"))):
+                return False
+            try:
+                self._resolve_gateway_addr(cfg_snapshot, saved_cfg)
+                if not (cfg_snapshot.get("sidecar_bin") or os.environ.get("HERMES_RELAY_SIDECAR_BIN")):
+                    resolved_target = resolve_sidecar_binary(
+                        explicit_path=cfg_snapshot.get("sidecar_bin"),
+                        cache_dir=cfg_snapshot.get("cache_dir"),
+                    )
+                    if not _bootstrap.is_target_sidecar_binary(resolved_target, cache_dir=cfg_snapshot.get("cache_dir")):
+                        return False
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning("Pre-check for stale sidecar upgrade failed; keeping running fallback sidecar: %s", exc)
+                return False
+            old_proc = self._proc
+            old_pid = self._proc_pid
+            old_state_dir = self._proc_state_dir
+            self._proc = None
+            self._proc_pid = None
+            self._proc_state_dir = None
+            if old_proc is not None:
+                stdin_pipe = getattr(old_proc, "stdin", None)
+                if stdin_pipe is not None and hasattr(stdin_pipe, "close"):
+                    try:
+                        stdin_pipe.close()
+                    except OSError:
+                        pass
+                if old_proc.poll() is None:
+                    old_proc.terminate()
+                    try:
+                        old_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        old_proc.kill()
+                        old_proc.wait(timeout=2)
+                _close_proc_pipes(old_proc)
+            if old_state_dir is not None and old_pid is not None:
+                clear_sidecar_pid_record(old_state_dir, expected_pid=old_pid)
+            try:
+                self._start_sidecar_locked(cfg_snapshot, saved_cfg, state_dir)
+                upgraded = True
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning("Failed to start upgraded target sidecar after stopping fallback: %s", exc)
+                return False
+        if upgraded:
+            self._notify_running_change(True)
+        return upgraded
+
     def start_config_watcher(self, interval_sec: float = 2.0) -> None:
         """Starts a background daemon watcher that brings sidecar online and restarts on crash."""
         if interval_sec <= 0:
@@ -255,6 +348,11 @@ class SidecarLifecycleManager:
                         return
                     if self.is_running():
                         consecutive_failures = 0
+                        if self._running_stale_sidecar:
+                            try:
+                                self._try_upgrade_stale_sidecar()
+                            except Exception as exc:  # noqa: BLE001
+                                _logger.warning("Background stale sidecar upgrade attempt failed: %s", exc)
                         continue
                     with self._lock:
                         prev_proc = self._proc
@@ -369,6 +467,7 @@ class SidecarLifecycleManager:
         watch_interval: Optional[float] = None
         proc: Optional[subprocess.Popen[bytes]] = None
         spawned_new = False
+        pending_exc: Optional[Exception] = None
         fallback_timer: Optional[threading.Timer] = None
         with self._lock:
             self._stopped = False
@@ -388,7 +487,12 @@ class SidecarLifecycleManager:
                 try:
                     proc = self._start_sidecar_locked(cfg, saved_cfg, state_dir)
                     spawned_new = True
-                    watch_interval = float(raw_watch) if raw_watch is not None else None
+                    if raw_watch is not None:
+                        watch_interval = float(raw_watch)
+                    elif self._running_stale_sidecar:
+                        watch_interval = 2.0
+                    else:
+                        watch_interval = None
                 except GatewayDiscoveryError as exc:
                     _logger.warning("Delaying sidecar start until local Hermes Gateway is ready: %s", exc)
                     report_plugin_error(
@@ -406,7 +510,15 @@ class SidecarLifecycleManager:
                         exc=exc,
                         os_errno=getattr(exc, "errno", None),
                     )
-                    raise
+                    if raw_watch is None or float(raw_watch) > 0:
+                        watch_interval = float(raw_watch) if raw_watch is not None else 2.0
+                        _logger.warning(
+                            "Sidecar startup failed (%s); scheduling background watcher recovery",
+                            exc,
+                        )
+                    else:
+                        watch_interval = None
+                        pending_exc = exc
             else:
                 watch_interval = float(raw_watch) if raw_watch is not None else None
 
@@ -416,6 +528,8 @@ class SidecarLifecycleManager:
             self._notify_running_change(True)
         if watch_interval is not None and watch_interval > 0:
             self.start_config_watcher(watch_interval)
+        if pending_exc is not None:
+            raise pending_exc
         return proc
 
     def reload_if_configured(self) -> Optional[subprocess.Popen[bytes]]:
