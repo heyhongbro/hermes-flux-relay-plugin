@@ -599,8 +599,10 @@ class PluginPyTests(unittest.TestCase):
             download_sidecar_with_fallback,
             resolve_mirrors,
         )
-        self.assertTrue(DEFAULT_MIRRORS[0].startswith("https://www.hermesflux.com/releases/relay/"))
-        self.assertTrue(any(m.startswith("https://github.com/heyhongbro/hermes-flux-relay-plugin/") for m in DEFAULT_MIRRORS))
+        self.assertEqual(len(DEFAULT_MIRRORS), 2)
+        self.assertTrue(DEFAULT_MIRRORS[0].startswith("https://www.hermesflux.com/releases/relay/v"))
+        self.assertTrue(DEFAULT_MIRRORS[1].startswith("https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v"))
+        self.assertFalse(any("/latest" in m for m in DEFAULT_MIRRORS))
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
         import hashlib
@@ -661,6 +663,7 @@ class PluginPyTests(unittest.TestCase):
         eps = data["project"]["entry-points"]["hermes_agent.plugins"]
         self.assertEqual(eps["hermes-flux-relay"], "hermes_flux_relay:register")
         self.assertIn("plugin.yaml", data["tool"]["setuptools"]["package-data"]["hermes_flux_relay"])
+        self.assertIn("cryptography>=42.0.0,<60.0.0", data["project"]["dependencies"])
 
         root_yaml = (repo_root / "plugin.yaml").read_text(encoding="utf-8")
         py_yaml = (py_root / "plugin.yaml").read_text(encoding="utf-8")
@@ -668,6 +671,7 @@ class PluginPyTests(unittest.TestCase):
         self.assertEqual(root_yaml, py_yaml)
         self.assertEqual(root_yaml, pkg_yaml)
         self.assertIn('version: "0.1.9"', root_yaml)
+        self.assertIn('"cryptography>=42.0.0,<60.0.0"', root_yaml)
         self.assertNotIn("entry_point:", root_yaml)
         self.assertIn("name: HERMES_RELAY_CONTROL_PLANE_URL", root_yaml)
         self.assertNotIn("name: HERMES_RELAY_CONTROL_PLANE\n", root_yaml)
@@ -1546,6 +1550,163 @@ class PluginPyTests(unittest.TestCase):
             _, kw = reported[0]
             self.assertEqual(kw["exit_code"], 17)
             self.assertTrue(any("SPKI_PIN_MISMATCH" in line for line in kw.get("stderr_lines", [])))
+
+    def test_sidecar_pid_registry_rejects_recycled_unrelated_pid(self) -> None:
+        from hermes_flux_relay.state import (
+            clear_sidecar_pid_record,
+            read_sidecar_pid_record,
+            terminate_existing_sidecar,
+            write_sidecar_pid_record,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "relay"
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                write_sidecar_pid_record(
+                    sdir,
+                    pid=proc.pid,
+                    bin_path="/tmp/hermes-flux-relay-sidecar",
+                    instance_id="inst_recycled_pid",
+                )
+                rec = read_sidecar_pid_record(sdir)
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["pid"], proc.pid)
+
+                killed = terminate_existing_sidecar(sdir)
+                self.assertIsNone(killed)
+                self.assertIsNone(proc.poll(), "unrelated live process must not be killed on PID reuse")
+                self.assertIsNone(read_sidecar_pid_record(sdir))
+
+                # expected_pid guard prevents old gateway from deleting a newer gateway's PID file
+                write_sidecar_pid_record(sdir, pid=999991, bin_path="/tmp/hermes-flux-relay-sidecar")
+                self.assertFalse(clear_sidecar_pid_record(sdir, expected_pid=proc.pid))
+                self.assertEqual(read_sidecar_pid_record(sdir)["pid"], 999991)
+                self.assertTrue(clear_sidecar_pid_record(sdir, expected_pid=999991))
+                self.assertIsNone(read_sidecar_pid_record(sdir))
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+
+    def test_sidecar_terminal_stop_exit_78_latches_until_config_change(self) -> None:
+        import time
+        from hermes_flux_relay import (
+            SIDECAR_TERMINAL_STOP_EXIT_CODE,
+            SidecarLifecycleManager,
+        )
+        from hermes_flux_relay.state import save_config
+
+        self.assertEqual(SIDECAR_TERMINAL_STOP_EXIT_CODE, 78)
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "relay"
+            cfg_data = {
+                "instance_id": "inst_term_latch",
+                "control_plane_url": "https://cloud.hermesflux.com",
+                "gateway_addr": "127.0.0.1:9119",
+                "pop_manifest_b64": "AQID",
+                "root_pub_key_hex": "11" * 32,
+                "ed25519_seed_hex": "22" * 32,
+                "x25519_seed_hex": "33" * 32,
+            }
+            save_config(sdir, cfg_data)
+            fake_bin = Path(tmp) / "hermes-flux-relay-sidecar"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+            spawn_count = 0
+
+            class Exit78OrAliveProc:
+                def __init__(self, _cmd, env=None, stdin=None, stderr=None):  # noqa: ARG002
+                    nonlocal spawn_count
+                    spawn_count += 1
+                    self.pid = 40000 + spawn_count
+                    self._rc = SIDECAR_TERMINAL_STOP_EXIT_CODE if spawn_count == 1 else None
+                    self.stdin = stdin
+                    self.stderr = stderr
+
+                def poll(self):
+                    return self._rc
+
+                def wait(self, timeout=None):  # noqa: ARG002
+                    return 0 if self._rc is None else self._rc
+
+                def terminate(self):
+                    self._rc = 0
+
+                def kill(self):
+                    self._rc = -9
+
+            mgr = SidecarLifecycleManager(popen_fn=Exit78OrAliveProc, watch_interval_sec=0.05)
+            try:
+                mgr.on_gateway_startup({
+                    "state_dir": str(sdir),
+                    "sidecar_bin": str(fake_bin),
+                    "instance_id": "inst_term_latch",
+                    "gateway_addr": "127.0.0.1:9119",
+                    "watch_interval_sec": 0.05,
+                })
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not getattr(mgr, "_terminal_stop_latched", False):
+                    time.sleep(0.02)
+                self.assertTrue(getattr(mgr, "_terminal_stop_latched", False))
+                self.assertEqual(spawn_count, 1)
+
+                # Must NOT thrash / respawn while latched
+                time.sleep(0.18)
+                self.assertEqual(spawn_count, 1)
+
+                # Updating config.json clears latch and resumes sidecar
+                cfg_data["pop_manifest_b64"] = "BAUG"
+                time.sleep(0.02)
+                save_config(sdir, cfg_data)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and spawn_count < 2:
+                    time.sleep(0.02)
+                self.assertEqual(spawn_count, 2)
+                self.assertFalse(getattr(mgr, "_terminal_stop_latched", True))
+            finally:
+                mgr.on_gateway_shutdown()
+
+    def test_status_reports_duplicate_plugin_dirs_and_sidecar_pid(self) -> None:
+        from hermes_flux_relay.plugin_install import find_all_installed_plugin_dirs
+        from hermes_flux_relay.state import write_sidecar_pid_record
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hermes_home = tmp_path / ".hermes"
+            plugins_dir = hermes_home / "plugins"
+            dir_a = plugins_dir / "hermes-flux-relay"
+            dir_b = plugins_dir / "hermes-flux-relay-plugin"
+            dir_a.mkdir(parents=True)
+            dir_b.mkdir(parents=True)
+            (dir_a / "plugin.yaml").write_text('name: hermes-flux-relay\nversion: "0.1.9"\n', encoding="utf-8")
+            (dir_b / "plugin.yaml").write_text('name: hermes-flux-relay\nversion: "0.1.8"\n', encoding="utf-8")
+
+            found = find_all_installed_plugin_dirs(hermes_home)
+            self.assertEqual(len(found), 2)
+
+            state_dir = tmp_path / "relay"
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)", "hermes-flux-relay-sidecar"]
+            )
+            try:
+                write_sidecar_pid_record(
+                    state_dir,
+                    pid=proc.pid,
+                    bin_path="/tmp/hermes-flux-relay-sidecar",
+                )
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
+                    rc = run_cli(["--state-dir", str(state_dir), "status"], stdout=buf)
+                self.assertEqual(rc, 0)
+                st = json.loads(buf.getvalue())
+                self.assertEqual(len(st["duplicatePluginDirs"]), 2)
+                self.assertEqual(st["sidecarPid"], proc.pid)
+                self.assertTrue(st["sidecarRunning"])
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=3)
 
 
 if __name__ == "__main__":

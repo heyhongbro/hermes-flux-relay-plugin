@@ -1080,6 +1080,112 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
             gw_srv.shutdown()
             gw_srv.server_close()
 
+    def test_single_instance_sidecar_handover_terminates_old_sidecar_and_preserves_new_pid(self) -> None:
+        import subprocess
+        from hermes_flux_relay.state import (
+            clear_sidecar_pid_record,
+            read_sidecar_pid_record,
+            write_sidecar_pid_record,
+        )
+
+        class GatewayHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/api/status":
+                    body = json.dumps({"overall": "ok", "install_id": "gw_handover_l3"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002, ANN001
+                return
+
+        gw_srv, gw_addr = _start_loopback_http_server(GatewayHandler)
+        real_procs: list[subprocess.Popen] = []
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                state_dir = tmp_path / "relay"
+                state_dir.mkdir(parents=True, exist_ok=True)
+                fake_bin = tmp_path / "hermes-flux-relay-sidecar"
+                fake_bin.write_text("#!/bin/sh\nsleep 60\n", encoding="utf-8")
+                (state_dir / "config.json").write_text(
+                    json.dumps(
+                        {
+                            "instance_id": "inst_handover_l3",
+                            "gateway_install_id": "gw_handover_l3",
+                            "control_plane_url": "http://127.0.0.1:4100",
+                            "gateway_addr": gw_addr,
+                            "pop_manifest_b64": "AQID",
+                            "root_pub_key_hex": "11" * 32,
+                            "ed25519_seed_hex": "22" * 32,
+                            "x25519_seed_hex": "33" * 32,
+                            "gw_identity_pub_key_hex": "44" * 32,
+                            "gw_pub_key_hex": "55" * 32,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                old_proc = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(60)", "hermes-flux-relay-sidecar"]
+                )
+                real_procs.append(old_proc)
+                write_sidecar_pid_record(
+                    state_dir,
+                    pid=old_proc.pid,
+                    bin_path=str(fake_bin),
+                    instance_id="inst_handover_l3",
+                )
+
+                def _spawn_new(_cmd, env=None, stdin=None, stderr=None):
+                    p = subprocess.Popen(
+                        [sys.executable, "-c", "import sys, time; sys.stdin.read(); time.sleep(60)", "hermes-flux-relay-sidecar"],
+                        env=env,
+                        stdin=stdin,
+                        stderr=stderr,
+                    )
+                    real_procs.append(p)
+                    return p
+
+                mgr = SidecarLifecycleManager(popen_fn=_spawn_new, watch_interval_sec=0)
+                try:
+                    new_proc = mgr.on_gateway_startup({
+                        "state_dir": str(state_dir),
+                        "sidecar_bin": str(fake_bin),
+                        "instance_id": "inst_handover_l3",
+                        "gateway_addr": gw_addr,
+                        "watch_interval_sec": 0,
+                    })
+                    self.assertIsNotNone(new_proc)
+                    # Old sidecar must have been terminated during handover
+                    old_rc = old_proc.wait(timeout=4)
+                    self.assertIsNotNone(old_rc)
+                    self.assertIsNone(new_proc.poll(), "new sidecar must remain alive")
+                    rec = read_sidecar_pid_record(state_dir)
+                    self.assertIsNotNone(rec)
+                    self.assertEqual(rec["pid"], new_proc.pid)
+
+                    # Old gateway late cleanup must NOT remove the new gateway's PID file
+                    self.assertFalse(clear_sidecar_pid_record(state_dir, expected_pid=old_proc.pid))
+                    self.assertEqual(read_sidecar_pid_record(state_dir)["pid"], new_proc.pid)
+                finally:
+                    mgr.on_gateway_shutdown()
+
+                self.assertIsNone(read_sidecar_pid_record(state_dir))
+                self.assertIsNotNone(new_proc.poll(), "new sidecar must exit cleanly on shutdown")
+        finally:
+            for p in real_procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=2)
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

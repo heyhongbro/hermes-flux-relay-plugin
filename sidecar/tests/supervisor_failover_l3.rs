@@ -941,3 +941,204 @@ async fn tc_sw_p1_02_sidecar_offline_catalog_and_cp_outage_isolation() {
     let _ = std::fs::remove_dir_all(&dir);
     gw_jh.abort();
 }
+
+#[tokio::test]
+async fn supervisor_reports_terminal_stop_on_ws_4009_session_displaced() {
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_jh = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = gw_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"overall":"ok","install_id":"gw-4009"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let pop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pop_port = pop_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = pop_listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                if let Some(Ok(WsMessage::Binary(_))) = ws.next().await {
+                    let ack = TunnelFrame {
+                        version: 1,
+                        client_id: String::new(),
+                        transport_epoch: 0,
+                        body: Some(Body::AuthAck(AuthAck {
+                            ok: true,
+                            pop_id: "pop-4009-1".into(),
+                            error_code: String::new(),
+                        })),
+                    };
+                    let _ = ws.send(WsMessage::Binary(ack.encode_to_vec())).await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let _ = ws
+                        .send(WsMessage::Close(Some(CloseFrame {
+                            code: CloseCode::Library(4009),
+                            reason: "SESSION_DISPLACED".into(),
+                        })))
+                        .await;
+                }
+            });
+        }
+    });
+
+    let root_sk = SigningKey::from_bytes(&[71u8; 32]);
+    let sidecar_id = Arc::new(SidecarIdentity::generate());
+    let manifest = PopManifest {
+        manifest_version: 2,
+        issued_at_ms: now_ms() - 1000,
+        expires_at_ms: now_ms() + 600_000,
+        pops: vec![PopEndpoint {
+            pop_id: "pop-4009-1".into(),
+            region_id: "local".into(),
+            wss_host: "127.0.0.1".into(),
+            port: pop_port as u32,
+            spki_pin_sha256: String::new(),
+        }],
+        cmd_signing_keys: vec![],
+    };
+    let manifest_env =
+        sign_envelope(&root_sk, "root", DOMAIN_POP_MANIFEST, manifest.encode_to_vec());
+    let (cp_url, _hits, stop_cp) = spawn_p1_mock_cp(
+        Arc::new(std::sync::Mutex::new("pop-4009-1".into())),
+        manifest_env.clone(),
+    )
+    .await;
+
+    let dir = std::env::temp_dir().join(format!("hermes-4009-stop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_store = Arc::new(SidecarStateStore::new(&dir).unwrap());
+    let sup = start_sidecar_supervisor(SidecarSupervisorConfig {
+        instance_id: "inst-4009-stop".into(),
+        control_plane_url: cp_url,
+        gateway_token: Some("tok".into()),
+        gateway_addr: gw_addr,
+        identity: Arc::clone(&sidecar_id),
+        state_store,
+        root_verifying_key: root_sk.verifying_key(),
+        initial_manifest: manifest_env,
+        heartbeat_interval_ms: 0,
+        blackhole_timeout_ms: 0,
+        preferred_pop_id: None,
+        preferred_region: None,
+    })
+    .await
+    .unwrap();
+
+    let reason = tokio::time::timeout(Duration::from_secs(4), sup.wait_terminal_stop())
+        .await
+        .expect("supervisor should emit terminal stop within 4s")
+        .expect("terminal stop reason must be Some");
+    assert!(
+        reason.contains("4009") && reason.contains("SESSION_DISPLACED"),
+        "unexpected terminal stop reason: {reason}"
+    );
+
+    sup.shutdown();
+    drop(stop_cp);
+    let _ = std::fs::remove_dir_all(&dir);
+    gw_jh.abort();
+}
+
+#[tokio::test]
+async fn sidecar_binary_exits_on_stdin_eof_when_enabled() {
+    use std::process::Stdio;
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_jh = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = gw_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"overall":"ok","install_id":"gw-stdin-eof"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let pop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pop_port = pop_listener.local_addr().unwrap().port();
+    let pop_jh = tokio::spawn(async move {
+        while let Ok((stream, _)) = pop_listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                if let Some(Ok(WsMessage::Binary(_))) = ws.next().await {
+                    let ack = TunnelFrame {
+                        version: 1,
+                        client_id: String::new(),
+                        transport_epoch: 0,
+                        body: Some(Body::AuthAck(AuthAck {
+                            ok: true,
+                            pop_id: "pop-eof-1".into(),
+                            error_code: String::new(),
+                        })),
+                    };
+                    let _ = ws.send(WsMessage::Binary(ack.encode_to_vec())).await;
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            });
+        }
+    });
+
+    let root_sk = SigningKey::from_bytes(&[73u8; 32]);
+    let dir = std::env::temp_dir().join(format!("hermes-stdin-eof-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_hermes-flux-relay-sidecar"));
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .env("HERMES_RELAY_INSTANCE_ID", "inst-stdin-eof")
+        .env("HERMES_GATEWAY_ADDR", gw_addr.to_string())
+        .env("HERMES_RELAY_STATE_DIR", &dir)
+        .env("HERMES_RELAY_ROOT_VK_HEX", hex::encode(root_sk.verifying_key().to_bytes()))
+        .env("HERMES_RELAY_POP_WS_URL", format!("ws://127.0.0.1:{pop_port}"))
+        .env("HERMES_RELAY_POP_TICKET_HEX", "01020304")
+        .env("HERMES_RELAY_WATCH_STDIN_EOF", "1");
+
+    let mut child = cmd.spawn().expect("spawn sidecar binary");
+    // Give child time to enter wait_shutdown_signal
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(child.try_wait().unwrap().is_none(), "sidecar should still be running while stdin is open");
+
+    // Close stdin pipe (simulates parent crash/SIGKILL) -> sidecar must exit promptly
+    drop(child.stdin.take());
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("sidecar binary must exit promptly on stdin EOF")
+        .expect("wait child");
+    assert!(status.success(), "expected clean exit on stdin EOF, got {status}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    pop_jh.abort();
+    gw_jh.abort();
+}

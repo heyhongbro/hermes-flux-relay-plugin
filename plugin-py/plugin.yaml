@@ -7,7 +7,7 @@ requires_hermes: ">=0.21.6"
 provides_tools: []
 provides_hooks: []
 python_dependencies:
-  - "cryptography>=42.0.0"
+  - "cryptography>=42.0.0,<60.0.0"
 description: "Open-source zero-trust E2EE relay plugin and Rust sidecar manager for Hermes Gateway."
 author: heyhongbro
 homepage: https://github.com/heyhongbro/hermes-flux-relay-plugin

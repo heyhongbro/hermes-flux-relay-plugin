@@ -23,6 +23,7 @@ from .bootstrap import detect_platform_triple, resolve_sidecar_binary, sidecar_a
 from .pkce import compute_canonical_pkce_challenge, sign_gateway_pop
 from .plugin_install import (
     PLUGIN_DIR_NAME,
+    find_all_installed_plugin_dirs,
     find_installed_plugin_dir,
     install_plugin_dir,
     resolve_hermes_home,
@@ -34,14 +35,19 @@ from .state import (
     PLUGIN_VERSION,
     GatewayDiscoveryError,
     build_sidecar_env,
+    clear_sidecar_pid_record,
     default_state_dir,
     discover_gateway_addr,
     ensure_gateway_identity,
+    is_recorded_sidecar_running,
     load_config,
     probe_gateway_install_id,
     read_local_install_id,
+    read_sidecar_pid_record,
     save_config,
+    terminate_existing_sidecar,
     validate_loopback_gateway_addr,
+    write_sidecar_pid_record,
 )
 
 _SECRET_PATTERN = re.compile(r"(hf_pre_[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+)")
@@ -208,8 +214,8 @@ def _start_loopback_callback_server() -> tuple[http.server.HTTPServer, Dict[str,
             result["error"] = (qs.get("error") or [None])[0]
             body = (
                 "<!doctype html><html><body style='font-family:sans-serif;padding:32px;'>"
-                "<h2>Hermes Flux Relay 授权完成</h2>"
-                "<p>可以关闭此页面并返回终端。</p>"
+                "<h2>Hermes Flux Relay Authorized</h2>"
+                "<p>You can close this tab and return to your terminal.</p>"
                 "</body></html>"
             ).encode("utf-8")
             self.send_response(200)
@@ -357,8 +363,11 @@ def _dispatch_args(
     if command == "status":
         triple = detect_platform_triple()
         cfg = load_config(state_dir)
+        all_plugin_dirs = find_all_installed_plugin_dirs()
         detected_plugin_dir = find_installed_plugin_dir()
         plugin_dir = detected_plugin_dir or (resolve_hermes_home() / "plugins" / PLUGIN_DIR_NAME)
+        duplicate_dirs = [str(p) for p in all_plugin_dirs] if len(all_plugin_dirs) > 1 else []
+        pid_rec = read_sidecar_pid_record(state_dir)
         detected_addr: Optional[str] = None
         try:
             detected_addr = discover_gateway_addr(saved_cfg=cfg)
@@ -373,6 +382,9 @@ def _dispatch_args(
                     "stateDir": str(state_dir),
                     "pluginDir": str(plugin_dir),
                     "pluginInstalled": detected_plugin_dir is not None,
+                    "duplicatePluginDirs": duplicate_dirs,
+                    "sidecarPid": pid_rec["pid"] if pid_rec else None,
+                    "sidecarRunning": is_recorded_sidecar_running(pid_rec),
                     "configured": bool(cfg.get("pop_manifest_b64") and cfg.get("instance_id")),
                     "instanceId": cfg.get("instance_id"),
                     "controlPlaneUrl": cfg.get("control_plane_url") or base,
@@ -647,10 +659,23 @@ def _dispatch_args(
                 )
             )
             bin_path = resolve_sidecar_binary(explicit_path=args.sidecar_bin)
+            terminate_existing_sidecar(state_dir)
             proc = (popen_fn or subprocess.Popen)([str(bin_path)], env=env)
             out_payload["started"] = True
-            if getattr(proc, "pid", None) is not None:
-                out_payload["pid"] = proc.pid
+            raw_pid = getattr(proc, "pid", None)
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+                out_payload["pid"] = raw_pid
+                try:
+                    write_sidecar_pid_record(
+                        state_dir,
+                        pid=raw_pid,
+                        bin_path=bin_path,
+                        instance_id=env.get("HERMES_RELAY_INSTANCE_ID"),
+                    )
+                except OSError:
+                    pass
+            elif raw_pid is not None:
+                out_payload["pid"] = raw_pid
 
         out_stream.write(redact_secrets(json.dumps(out_payload)) + "\n")
         return 0
@@ -682,8 +707,37 @@ def _dispatch_args(
             )
         )
         bin_path = resolve_sidecar_binary(explicit_path=args.sidecar_bin)
-        proc = (popen_fn or subprocess.Popen)([str(bin_path)], env=env)
-        return _wait_sidecar_with_signals(proc)
+        terminate_existing_sidecar(state_dir)
+        popen = popen_fn or subprocess.Popen
+        env_with_stdin = dict(env)
+        env_with_stdin["HERMES_RELAY_WATCH_STDIN_EOF"] = "1"
+        try:
+            proc = popen([str(bin_path)], env=env_with_stdin, stdin=subprocess.PIPE)
+        except TypeError:
+            proc = popen([str(bin_path)], env=env)
+        raw_pid = getattr(proc, "pid", None)
+        proc_pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0 else None
+        if proc_pid is not None:
+            try:
+                write_sidecar_pid_record(
+                    state_dir,
+                    pid=proc_pid,
+                    bin_path=bin_path,
+                    instance_id=env.get("HERMES_RELAY_INSTANCE_ID"),
+                )
+            except OSError:
+                pass
+        try:
+            return _wait_sidecar_with_signals(proc)
+        finally:
+            stdin_pipe = getattr(proc, "stdin", None)
+            if stdin_pipe is not None and hasattr(stdin_pipe, "close"):
+                try:
+                    stdin_pipe.close()
+                except OSError:
+                    pass
+            if proc_pid is not None:
+                clear_sidecar_pid_record(state_dir, expected_pid=proc_pid)
 
     if command == "devices":
         cfg = load_config(state_dir)
