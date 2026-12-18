@@ -86,6 +86,12 @@ jobs:
       - name: Run L2 security & sidecar tests
         working-directory: sidecar
         run: cargo test
+      - name: Run PR review risk regression tests
+        working-directory: sidecar
+        run: cargo test --test review_risks_red_l3
+      - name: Run Part B transport profile compatibility tests
+        working-directory: sidecar
+        run: cargo test --test transport_profile_compat_l3
       - name: Build Linux sidecar binary for Hermes container E2E
         working-directory: sidecar
         run: cargo build --bin hermes-flux-relay-sidecar

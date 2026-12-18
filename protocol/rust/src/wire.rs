@@ -3,6 +3,139 @@ use prost::{Enumeration, Message, Oneof};
 use crate::ProtocolError;
 
 pub const MAX_SUBSTREAM_FRAME_LEN: usize = 1024 * 1024; // 1 MiB safety cap per proto frame
+pub const TRANSPORT_PROFILE_V1: u32 = 1;
+pub const TRANSPORT_PROFILE_V2: u32 = 2;
+pub const MAX_AGENT_VERSION_LEN: usize = 64;
+
+/// Clamp and sanitize an advertised agent version string to <= 64 UTF-8 bytes without control chars.
+pub fn clamp_agent_version(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_AGENT_VERSION_LEN));
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_AGENT_VERSION_LEN {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Hop-by-hop monotonic profile negotiation: omitted or 0 peer profile defaults to V1 (1).
+pub fn negotiate_transport_profile(local_max: u32, peer_advertised: u32) -> u32 {
+    let local = local_max.max(TRANSPORT_PROFILE_V1);
+    let peer = if peer_advertised == 0 {
+        TRANSPORT_PROFILE_V1
+    } else {
+        peer_advertised
+    };
+    local.min(peer).max(TRANSPORT_PROFILE_V1)
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AuthHelloV2 {
+    #[prost(bytes = "vec", tag = "1")]
+    pub pop_ticket: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    pub transport_profile: u32,
+    #[prost(string, tag = "3")]
+    pub agent_version: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AuthAckV2 {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub pop_id: String,
+    #[prost(string, tag = "3")]
+    pub error_code: String,
+    #[prost(uint32, tag = "4")]
+    pub transport_profile: u32,
+    #[prost(string, tag = "5")]
+    pub agent_version: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct TunnelFrameAuthHelloV2 {
+    #[prost(uint32, tag = "1")]
+    version: u32,
+    #[prost(string, tag = "2")]
+    client_id: String,
+    #[prost(uint64, tag = "3")]
+    transport_epoch: u64,
+    #[prost(message, tag = "10")]
+    auth_hello: Option<AuthHelloV2>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct TunnelFrameAuthAckV2 {
+    #[prost(uint32, tag = "1")]
+    version: u32,
+    #[prost(string, tag = "2")]
+    client_id: String,
+    #[prost(uint64, tag = "3")]
+    transport_epoch: u64,
+    #[prost(message, tag = "11")]
+    auth_ack: Option<AuthAckV2>,
+}
+
+pub fn encode_auth_hello_v2_frame(
+    pop_ticket: Vec<u8>,
+    transport_profile: u32,
+    agent_version: &str,
+) -> Vec<u8> {
+    TunnelFrameAuthHelloV2 {
+        version: 1,
+        client_id: String::new(),
+        transport_epoch: 0,
+        auth_hello: Some(AuthHelloV2 {
+            pop_ticket,
+            transport_profile,
+            agent_version: clamp_agent_version(agent_version),
+        }),
+    }
+    .encode_to_vec()
+}
+
+pub fn decode_auth_hello_v2_frame(bytes: &[u8]) -> Result<AuthHelloV2, ProtocolError> {
+    let frame = TunnelFrameAuthHelloV2::decode(bytes)?;
+    let mut hello = frame
+        .auth_hello
+        .ok_or(ProtocolError::InvalidHandshakeLength)?;
+    hello.agent_version = clamp_agent_version(&hello.agent_version);
+    Ok(hello)
+}
+
+pub fn encode_auth_ack_v2_frame(
+    ok: bool,
+    pop_id: &str,
+    error_code: &str,
+    transport_profile: u32,
+    agent_version: &str,
+) -> Vec<u8> {
+    TunnelFrameAuthAckV2 {
+        version: 1,
+        client_id: String::new(),
+        transport_epoch: 0,
+        auth_ack: Some(AuthAckV2 {
+            ok,
+            pop_id: pop_id.to_string(),
+            error_code: error_code.to_string(),
+            transport_profile,
+            agent_version: clamp_agent_version(agent_version),
+        }),
+    }
+    .encode_to_vec()
+}
+
+pub fn decode_auth_ack_v2_frame(bytes: &[u8]) -> Result<AuthAckV2, ProtocolError> {
+    let frame = TunnelFrameAuthAckV2::decode(bytes)?;
+    let mut ack = frame.auth_ack.ok_or(ProtocolError::InvalidHandshakeLength)?;
+    ack.agent_version = clamp_agent_version(&ack.agent_version);
+    Ok(ack)
+}
 
 #[derive(Clone, PartialEq, Message)]
 pub struct SignedEnvelope {

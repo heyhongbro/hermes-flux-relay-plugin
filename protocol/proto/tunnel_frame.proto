@@ -25,12 +25,16 @@ message TunnelFrame {
 
 message AuthHello {
   bytes pop_ticket = 1; // Opaque signed ticket issued by Control Plane
+  uint32 transport_profile = 2; // 0 or 1 = V1 baseline, 2 = V2 hop negotiation capable
+  string agent_version = 3; // Bounded <= 64B UTF-8 identifier (diagnostic only)
 }
 
 message AuthAck {
   bool ok = 1;
   string pop_id = 2;
   string error_code = 3;
+  uint32 transport_profile = 4; // Negotiated effective profile for this hop (1 or 2)
+  string agent_version = 5; // Bounded <= 64B UTF-8 POP identifier (diagnostic only)
 }
 
 message ConnectReq {
