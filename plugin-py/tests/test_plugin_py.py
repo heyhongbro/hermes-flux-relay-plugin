@@ -670,7 +670,7 @@ class PluginPyTests(unittest.TestCase):
         pkg_yaml = (py_root / "hermes_flux_relay" / "plugin.yaml").read_text(encoding="utf-8")
         self.assertEqual(root_yaml, py_yaml)
         self.assertEqual(root_yaml, pkg_yaml)
-        self.assertIn('version: "0.1.9"', root_yaml)
+        self.assertIn('version: "0.1.10"', root_yaml)
         self.assertIn('"cryptography>=42.0.0,<60.0.0"', root_yaml)
         self.assertNotIn("entry_point:", root_yaml)
         self.assertIn("name: HERMES_RELAY_CONTROL_PLANE_URL", root_yaml)
@@ -754,7 +754,7 @@ class PluginPyTests(unittest.TestCase):
                         rc = cli_cmds["relay"]["handler_fn"](parsed)
                     self.assertEqual(rc, 0)
                     payload = json.loads(out_buf.getvalue())
-                    self.assertEqual(payload["version"], "0.1.9")
+                    self.assertEqual(payload["version"], "0.1.10")
 
                     parsed_help = top.parse_args(["relay"])
                     help_buf = io.StringIO()
@@ -821,7 +821,7 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(rc_s, 0)
             st = json.loads(out_status.getvalue())
             self.assertTrue(st["pluginInstalled"])
-            self.assertEqual(st["version"], "0.1.9")
+            self.assertEqual(st["version"], "0.1.10")
 
             out_uninst = io.StringIO()
             with mock.patch("hermes_flux_relay.plugin_install.find_hermes_cli", return_value=str(fake_cli)):
@@ -1239,7 +1239,7 @@ class PluginPyTests(unittest.TestCase):
             git_plugin_dir = hermes_home / "plugins" / "hermes-flux-relay-plugin"
             (git_plugin_dir / ".git").mkdir(parents=True)
             (git_plugin_dir / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-            (git_plugin_dir / "plugin.yaml").write_text('name: hermes-flux-relay\nversion: "0.1.9"\n', encoding="utf-8")
+            (git_plugin_dir / "plugin.yaml").write_text('name: hermes-flux-relay\nversion: "0.1.10"\n', encoding="utf-8")
             marker = git_plugin_dir / "custom_repo_marker.txt"
             marker.write_text("keep-me", encoding="utf-8")
 
@@ -1308,7 +1308,7 @@ class PluginPyTests(unittest.TestCase):
                 flat_home = root / "flat-home"
                 flat_dir = flat_home / "plugins" / "hermes-flux-relay"
                 flat_dir.mkdir(parents=True)
-                (flat_dir / "plugin.yaml").write_text('name: hermes-flux-relay\nversion: "0.1.9"\n', encoding="utf-8")
+                (flat_dir / "plugin.yaml").write_text('name: hermes-flux-relay\nversion: "0.1.10"\n', encoding="utf-8")
                 catalog_marker = flat_dir / "catalog_stamp.txt"
                 catalog_marker.write_text("catalog", encoding="utf-8")
 
@@ -1679,8 +1679,8 @@ class PluginPyTests(unittest.TestCase):
             dir_b = plugins_dir / "hermes-flux-relay-plugin"
             dir_a.mkdir(parents=True)
             dir_b.mkdir(parents=True)
-            (dir_a / "plugin.yaml").write_text('name: hermes-flux-relay\nversion: "0.1.9"\n', encoding="utf-8")
-            (dir_b / "plugin.yaml").write_text('name: hermes-flux-relay\nversion: "0.1.8"\n', encoding="utf-8")
+            (dir_a / "plugin.yaml").write_text('name: hermes-flux-relay\nversion: "0.1.10"\n', encoding="utf-8")
+            (dir_b / "plugin.yaml").write_text('name: hermes-flux-relay\nversion: "0.1.9"\n', encoding="utf-8")
 
             found = find_all_installed_plugin_dirs(hermes_home)
             self.assertEqual(len(found), 2)
