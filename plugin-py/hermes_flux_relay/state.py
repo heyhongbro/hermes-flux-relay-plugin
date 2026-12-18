@@ -730,6 +730,26 @@ def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
             return None
     if os.name == "nt":
         try:
+            ps_res = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            cmdline = (ps_res.stdout or "").strip()
+            if ps_res.returncode == 0 and cmdline:
+                parsed = [tok.strip('"') for tok in shlex.split(cmdline, posix=False) if tok.strip('"')]
+                if parsed:
+                    return parsed
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        try:
             res = subprocess.run(
                 ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                 capture_output=True,

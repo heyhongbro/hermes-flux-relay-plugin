@@ -1708,6 +1708,23 @@ class PluginPyTests(unittest.TestCase):
                     proc.terminate()
                     proc.wait(timeout=3)
 
+    def test_windows_nt_pid_cmdline_resolves_full_argv(self) -> None:
+        from hermes_flux_relay import state as state_mod
+
+        fake_stdout = '"C:\\\\Python312\\\\python.exe" -c "import time; time.sleep(60)" hermes-flux-relay-sidecar\r\n'
+        fake_res = mock.Mock(returncode=0, stdout=fake_stdout)
+        with (
+            mock.patch.object(state_mod.sys, "platform", "win32"),
+            mock.patch.object(state_mod.os, "name", "nt"),
+            mock.patch.object(state_mod.os, "getpid", return_value=111),
+            mock.patch.object(state_mod.subprocess, "run", return_value=fake_res) as run_mock,
+        ):
+            argv = state_mod._read_pid_cmdline(222)
+            self.assertIsNotNone(argv)
+            self.assertIn("hermes-flux-relay-sidecar", argv)
+            self.assertTrue(state_mod._pid_matches_sidecar(222, "C:\\Python312\\python.exe"))
+            self.assertEqual(run_mock.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
