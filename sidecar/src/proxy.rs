@@ -37,10 +37,12 @@ pub enum HttpPriorityTier {
 }
 
 pub fn classify_http_priority(method: &str, path: &str) -> HttpPriorityTier {
-    let norm = path.trim_end_matches('/').to_ascii_lowercase();
+    let norm = path.split('?').next().unwrap_or(path).trim_end_matches('/').to_ascii_lowercase();
     if norm == "/api/status"
         || norm == "/auth/password-login"
         || norm == "/api/auth/ws-ticket"
+        || (method.eq_ignore_ascii_case("POST") && norm == "/api/gateway/restart")
+        || (method.eq_ignore_ascii_case("GET") && norm == "/api/actions/gateway-restart/status")
     {
         return HttpPriorityTier::High;
     }
@@ -1010,6 +1012,14 @@ mod tests {
         );
         assert_eq!(
             classify_http_priority("POST", "/api/auth/ws-ticket"),
+            HttpPriorityTier::High
+        );
+        assert_eq!(
+            classify_http_priority("POST", "/api/gateway/restart"),
+            HttpPriorityTier::High
+        );
+        assert_eq!(
+            classify_http_priority("GET", "/api/actions/gateway-restart/status"),
             HttpPriorityTier::High
         );
 

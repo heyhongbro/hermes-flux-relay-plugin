@@ -34,6 +34,8 @@ fn l2_loopback_ssrf_and_path_allowlist_guards() {
     assert!(validate_http_request_path("POST", "/auth/password-login").is_ok());
     assert!(validate_http_request_path("GET", "/api/status").is_ok());
     assert!(validate_http_request_path("POST", "/api/auth/ws-ticket").is_ok());
+    assert!(validate_http_request_path("POST", "/api/gateway/restart").is_ok());
+    assert!(validate_http_request_path("GET", "/api/actions/gateway-restart/status").is_ok());
     assert!(validate_http_request_path("GET", "/api/fs/download").is_ok());
     assert!(validate_ws_path("/api/ws").is_ok());
 
@@ -42,6 +44,7 @@ fn l2_loopback_ssrf_and_path_allowlist_guards() {
         ("GET", "/auth/password-login"),
         ("POST", "/auth/other"),
         ("GET", "/auth/oauth/callback"),
+        ("POST", "/api/gateway/../restart"),
         ("GET", "/api/ws"), // must use WS_TUNNEL, not HTTP_REQ
         ("GET", "/api/../etc/passwd"),
         ("GET", "/api/%2e%2e/secret"),
