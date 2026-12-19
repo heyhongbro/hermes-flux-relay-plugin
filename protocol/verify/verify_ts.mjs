@@ -12,6 +12,7 @@ const V = JSON.parse(fs.readFileSync(vectorsPath, 'utf8'));
 const PROTOCOL_NAME = Buffer.from('Noise_IK_25519_AESGCM_SHA256', 'ascii');
 const PROLOGUE_DOMAIN = Buffer.from('hermes-flux-noise-ik-v1\x00', 'ascii');
 const PKCE_DOMAIN = Buffer.from('hermes-flux-pkce-v1\x00', 'ascii');
+const GW_AUTH_DOMAIN = Buffer.from('hermes-flux-gw-auth-v1\x00', 'ascii');
 const V2_SUBKEY_INFO = Buffer.from('hermes-flux-v2-subkey', 'ascii');
 
 const PKCS8_X25519_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex');
@@ -29,6 +30,12 @@ function bytesToHex(bytes) {
 function u16be(n) {
   const b = Buffer.allocUnsafe(2);
   b.writeUInt16BE(n, 0);
+  return b;
+}
+
+function u64be(n) {
+  const b = Buffer.allocUnsafe(8);
+  b.writeBigUInt64BE(BigInt(n), 0);
   return b;
 }
 
@@ -268,4 +275,31 @@ test('L1: canonical PKCE challenge & Ed25519 PoP verify', async () => {
   const idPub = await subtle.importKey('spki', Buffer.concat([SPKI_ED25519_PREFIX, hexToBytes(pk.gw_identity_pub_hex)]), { name: 'Ed25519' }, false, ['verify']);
   const popOk = await subtle.verify({ name: 'Ed25519' }, idPub, hexToBytes(pk.pop_signature_hex), hexToBytes(pk.pop_message_hex));
   assert.equal(popOk, true);
+});
+
+test('L1: GatewayAuthPop canonical u64_be timestamp encoding, verify & tamper rejection', async () => {
+  const ga = V.gw_auth_pop;
+  assert.equal(GW_AUTH_DOMAIN.toString('hex'), ga.domain_sep_hex);
+  const buildMsg = (inst, gwPub, tsMs, nonce) => {
+    const ib = Buffer.from(inst, 'utf8');
+    const nb = Buffer.from(nonce, 'utf8');
+    return Buffer.concat([GW_AUTH_DOMAIN, u16be(ib.length), ib, u16be(32), gwPub, u64be(tsMs), u16be(nb.length), nb]);
+  };
+  const gwPub = hexToBytes(ga.gw_pub_key_hex);
+  const msg = buildMsg(ga.instance_id, gwPub, ga.timestamp_ms, ga.nonce);
+  assert.equal(msg.toString('hex'), ga.message_hex);
+  const idPub = await subtle.importKey('spki', Buffer.concat([SPKI_ED25519_PREFIX, hexToBytes(ga.gw_identity_pub_hex)]), { name: 'Ed25519' }, false, ['verify']);
+  const sig = hexToBytes(ga.signature_hex);
+  assert.equal(await subtle.verify({ name: 'Ed25519' }, idPub, sig, msg), true);
+
+  const flippedGw = Uint8Array.from(gwPub);
+  flippedGw[0] ^= 1;
+  for (const bad of [
+    buildMsg(ga.instance_id, gwPub, ga.timestamp_ms, `${ga.nonce}x`),
+    buildMsg(ga.instance_id, gwPub, ga.timestamp_ms + 1, ga.nonce),
+    buildMsg(ga.instance_id, flippedGw, ga.timestamp_ms, ga.nonce),
+    buildMsg(`${ga.instance_id}_other`, gwPub, ga.timestamp_ms, ga.nonce),
+  ]) {
+    assert.equal(await subtle.verify({ name: 'Ed25519' }, idPub, sig, bad), false);
+  }
 });

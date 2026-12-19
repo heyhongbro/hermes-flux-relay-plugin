@@ -21,11 +21,16 @@ POP_MANIFEST_DOMAIN = b"hermes-flux-pop-manifest-v1\x00"
 CONTROL_CMD_DOMAIN = b"hermes-flux-cmd-v1\x00"
 PKCE_DOMAIN = b"hermes-flux-pkce-v1\x00"
 PKCE_POP_DOMAIN = b"hermes-flux-pkce-pop-v1\x00"
+GW_AUTH_DOMAIN = b"hermes-flux-gw-auth-v1\x00"
 V2_SUBKEY_INFO = b"hermes-flux-v2-subkey"
 
 
 def u16_be(n: int) -> bytes:
     return struct.pack(">H", n)
+
+
+def u64_be(n: int) -> bytes:
+    return struct.pack(">Q", n)
 
 
 def encode_prologue(
@@ -223,6 +228,21 @@ def main() -> None:
     )
     pop_sig = ed_priv.sign(pop_msg)
 
+    gw_auth_ts_ms = 1760000000123
+    gw_auth_nonce = "gw_nonce_0123456789abcdef"
+    gw_auth_nonce_bytes = gw_auth_nonce.encode("utf-8")
+    gw_auth_msg = (
+        GW_AUTH_DOMAIN
+        + u16_be(len(inst_bytes))
+        + inst_bytes
+        + u16_be(32)
+        + s_r_pub
+        + u64_be(gw_auth_ts_ms)
+        + u16_be(len(gw_auth_nonce_bytes))
+        + gw_auth_nonce_bytes
+    )
+    gw_auth_sig = ed_priv.sign(gw_auth_msg)
+
     vectors = {
         "spec_version": "0.1.0",
         "prologue_canonical": {
@@ -302,6 +322,16 @@ def main() -> None:
             "gw_identity_pub_hex": ed_pub.hex(),
             "pop_message_hex": pop_msg.hex(),
             "pop_signature_hex": pop_sig.hex(),
+        },
+        "gw_auth_pop": {
+            "domain_sep_hex": GW_AUTH_DOMAIN.hex(),
+            "instance_id": instance_id,
+            "gw_pub_key_hex": s_r_pub.hex(),
+            "gw_identity_pub_hex": ed_pub.hex(),
+            "timestamp_ms": gw_auth_ts_ms,
+            "nonce": gw_auth_nonce,
+            "message_hex": gw_auth_msg.hex(),
+            "signature_hex": gw_auth_sig.hex(),
         },
     }
 

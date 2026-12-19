@@ -63,6 +63,7 @@ All signed control objects are wrapped in `SignedEnvelope { key_id, payload_byte
    - `PopLiveCatalog`: `"hermes-flux-pop-live-v1\x00"` (signed by delegated online `cmd_signing_key`)
    - `ControlCommand`: `"hermes-flux-cmd-v1\x00"` (signed by delegated online `cmd_signing_key`)
    - `PkcePop`: `"hermes-flux-pkce-pop-v1\x00"` (signed by Gateway Ed25519 identity key over `u16_be(len(instance_id)) || instance_id || u16_be(32) || gw_pub_key || u16_be(len(challenge)) || challenge`)
+   - `GatewayAuthPop`: `"hermes-flux-gw-auth-v1\x00"` (signed by Gateway Ed25519 identity key over `u16_be(len(instance_id)) || instance_id || u16_be(32) || gw_pub_key || u64_be(timestamp_ms) || u16_be(len(nonce)) || nonce`)
 3. **Anti-Rollback Persistence**: Sidecar atomically persists (`0600` temp + fsync + rename) `manifest_version` and `last_applied_cmd_epoch`, rejecting stale/replayed versions or epochs and any target POP absent from `PopManifest`.
 
 ---
@@ -86,6 +87,10 @@ code_challenge = base64url_nopad(
 - **WSS Authentication**: Binary first frame `AUTH_HELLO { bytes pop_ticket }` within 3s (`<= 4,096 B`). `pop_ticket` is opaque `bytes` in the public protocol.
 - **Exempt Control Lane**: `AUTH_HELLO`, `AUTH_ACK`, `PING_PONG`, `SESSION_CREDIT`, `QUOTA_STATE`, `CMD_ENVELOPE`.
 - **Per-Client Outer Credit**: `SESSION_CREDIT` provides byte-based flow control per `client_id` so one slow client never stalls a shared Gateway WSS `read()`.
+- **`ConnectAck.error_code` Authorization Semantics**:
+  - `DEVICE_REVOKED`: Client public key is present in the Gateway Sidecar's revoked set (either locally cached or after on-demand Control Plane sync). Terminal client auth error.
+  - `DEVICE_SYNC_FAILED`: Client public key is not locally authorized and on-demand Control Plane device sync failed (network error, HTTP error, timeout, or malformed response). Transient — clients should retry with backoff rather than rotating or blaming local device keys.
+  - `UNAUTHORIZED_CLIENT`: On-demand Control Plane device sync succeeded (or no Control Plane is configured) and the client public key is neither authorized nor revoked.
 - **WebSocket Close Codes**:
   - `4001 AUTH_FAILED`
   - `4003 DEVICE_REVOKED`

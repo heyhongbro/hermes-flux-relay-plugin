@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TextIO
 
 from .bootstrap import detect_platform_triple, resolve_sidecar_binary, sidecar_asset_name
-from .pkce import compute_canonical_pkce_challenge, sign_gateway_pop
+from .pkce import compute_canonical_pkce_challenge, sign_gateway_auth_pop, sign_gateway_pop
 from .plugin_install import (
     PLUGIN_DIR_NAME,
     find_all_installed_plugin_dirs,
@@ -50,7 +51,7 @@ from .state import (
     write_sidecar_pid_record,
 )
 
-_SECRET_PATTERN = re.compile(r"(hf_pre_[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+)")
+_SECRET_PATTERN = re.compile(r"(hf_(?:pre|gw)_[A-Za-z0-9_.-]+|Bearer\s+[A-Za-z0-9._-]+)")
 
 
 def _terminate_sidecar_proc(proc: Any, wait_timeout: float = 5.0) -> None:
@@ -240,6 +241,99 @@ def _default_control_plane_url() -> str:
     )
 
 
+class _ExplicitControlPlaneAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_control_plane_explicit", True)
+
+
+def _mint_gateway_token_if_capable(
+    http_json: Callable[..., Any],
+    cmd_base: str,
+    cfg: Dict[str, Any],
+    instance_id: str,
+) -> Optional[str]:
+    if (
+        cfg.get("instance_id") != instance_id
+        or not cfg.get("ed25519_seed_hex")
+        or not cfg.get("gw_pub_key_hex")
+    ):
+        return None
+    timestamp_ms = int(time.time() * 1000)
+    nonce = secrets.token_hex(16)
+    gw_pub_hex = str(cfg["gw_pub_key_hex"]).strip().lower()
+    sig = sign_gateway_auth_pop(
+        bytes.fromhex(str(cfg["ed25519_seed_hex"])),
+        instance_id,
+        bytes.fromhex(gw_pub_hex),
+        timestamp_ms,
+        nonce,
+    )
+    mint_resp = _call_http_json(
+        http_json,
+        f"{cmd_base}/v1/auth/gateway/token",
+        method="POST",
+        body={
+            "instanceId": instance_id,
+            "gwPubKeyHex": gw_pub_hex,
+            "timestampMs": timestamp_ms,
+            "nonce": nonce,
+            "signatureHex": sig.hex(),
+        },
+    )
+    if isinstance(mint_resp, dict):
+        tok = str(mint_resp.get("gatewayToken") or "").strip()
+        if tok:
+            return tok
+    return None
+
+
+def _call_with_gateway_token_retry(
+    http_json: Callable[..., Any],
+    cmd_base: str,
+    cfg: Dict[str, Any],
+    instance_id: str,
+    url: str,
+    *,
+    method: str,
+    body: Any = None,
+) -> Any:
+    tok = str(cfg.get("gateway_token") or cfg.get("session_token") or "").strip() or None
+    if not tok:
+        try:
+            minted = _mint_gateway_token_if_capable(http_json, cmd_base, cfg, instance_id)
+            if minted:
+                tok = minted
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+    headers = {"Authorization": f"Bearer {tok}"} if tok else None
+    try:
+        return _call_http_json(http_json, url, method=method, body=body, headers=headers)
+    except urllib.error.HTTPError as orig_exc:
+        if orig_exc.code != 401:
+            raise
+        try:
+            fresh_tok = _mint_gateway_token_if_capable(http_json, cmd_base, cfg, instance_id)
+        except urllib.error.HTTPError:
+            raise orig_exc from None
+        if not fresh_tok or fresh_tok == tok:
+            raise
+        return _call_http_json(
+            http_json,
+            url,
+            method=method,
+            body=body,
+            headers={"Authorization": f"Bearer {fresh_tok}"},
+        )
+
+
 def configure_cli_parser(
     parser: argparse.ArgumentParser,
     *,
@@ -249,6 +343,7 @@ def configure_cli_parser(
     parser.add_argument(
         "--control-plane",
         default=_default_control_plane_url(),
+        action=_ExplicitControlPlaneAction,
     )
     parser.add_argument("--state-dir", default=None)
     sub = parser.add_subparsers(dest=subcommand_dest, required=required)
@@ -535,6 +630,8 @@ def _dispatch_args(
             ident["pop_manifest_b64"] = tok_resp["popManifestB64"]
             if tok_resp.get("sessionToken"):
                 ident["session_token"] = tok_resp["sessionToken"]
+            if tok_resp.get("gatewayToken"):
+                ident["gateway_token"] = tok_resp["gatewayToken"]
             save_config(state_dir, ident)
             out_stream.write(
                 redact_secrets(
@@ -606,6 +703,8 @@ def _dispatch_args(
             ident["pop_manifest_b64"] = resp["popManifestB64"]
             if resp.get("sessionToken"):
                 ident["session_token"] = resp["sessionToken"]
+            if resp.get("gatewayToken"):
+                ident["gateway_token"] = resp["gatewayToken"]
             save_config(state_dir, ident)
 
         out_payload: Dict[str, Any] = {
@@ -744,16 +843,15 @@ def _dispatch_args(
         instance_id = args.instance_id or cfg.get("instance_id")
         if not instance_id:
             raise ValueError("Missing --instance-id (and no enrolled instance in config.json)")
-        headers = (
-            {"Authorization": f"Bearer {cfg['session_token']}"}
-            if cfg.get("session_token")
-            else None
-        )
-        resp = _call_http_json(
+        explicit_cp = getattr(args, "control_plane", None) if getattr(args, "_control_plane_explicit", False) else None
+        cmd_base = str(explicit_cp or cfg.get("control_plane_url") or base).rstrip("/")
+        resp = _call_with_gateway_token_retry(
             http_json,
-            f"{base}/v1/instances/{instance_id}/devices",
+            cmd_base,
+            cfg,
+            str(instance_id),
+            f"{cmd_base}/v1/instances/{instance_id}/devices",
             method="GET",
-            headers=headers,
         )
         out_stream.write(json.dumps(resp) + "\n")
         return 0
@@ -763,17 +861,16 @@ def _dispatch_args(
         instance_id = args.instance_id or cfg.get("instance_id")
         if not instance_id:
             raise ValueError("Missing --instance-id (and no enrolled instance in config.json)")
-        headers = (
-            {"Authorization": f"Bearer {cfg['session_token']}"}
-            if cfg.get("session_token")
-            else None
-        )
-        resp = _call_http_json(
+        explicit_cp = getattr(args, "control_plane", None) if getattr(args, "_control_plane_explicit", False) else None
+        cmd_base = str(explicit_cp or cfg.get("control_plane_url") or base).rstrip("/")
+        resp = _call_with_gateway_token_retry(
             http_json,
-            f"{base}/v1/instances/{instance_id}/devices/{args.device_id}/revoke",
+            cmd_base,
+            cfg,
+            str(instance_id),
+            f"{cmd_base}/v1/instances/{instance_id}/devices/{args.device_id}/revoke",
             method="POST",
             body={},
-            headers=headers,
         )
         out_stream.write(json.dumps(resp) + "\n")
         return 0

@@ -10,6 +10,7 @@ use bytes::Bytes;
 use ed25519_dalek::VerifyingKey;
 use futures_util::{SinkExt, StreamExt};
 use hermes_relay_protocol::noise::{ResponderHandshake, TransportState};
+use hermes_relay_protocol::pkce::sign_gw_auth_pop;
 use hermes_relay_protocol::prologue::{encode_prologue, PrologueFields};
 use hermes_relay_protocol::wire::{
     clamp_agent_version, control_command::Command, decode_auth_ack_v2_frame,
@@ -45,6 +46,13 @@ const MAX_CTRL_PENDING: usize = 4_096;
 const MAX_SESSION_SEND_CREDIT_CAP: i64 = 4 * 1024 * 1024;
 const UPLINK_CREDIT_TAIL_FLUSH_MS: u64 = 35;
 pub const DEFAULT_IDLE_HEARTBEAT_MS: u64 = 10_000;
+const DEFAULT_CP_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const ON_DEMAND_SYNC_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const ON_DEMAND_SYNC_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+const ON_DEMAND_SYNC_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(3);
+const GATEWAY_TOKEN_UNSUPPORTED_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
+const GATEWAY_TOKEN_FAILURE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(3);
+const GATEWAY_TOKEN_REFRESH_MARGIN_SECS: u64 = 120;
 
 /// Computes the proportional credit reserve dedicated to `ctrl_mux` + `high_rx`, ensuring
 /// `low_rx` always retains headroom even when a legacy POP grants a tiny 16–32 KiB window.
@@ -823,12 +831,44 @@ pub async fn start_sidecar_with_policy(
 
 pub async fn start_sidecar_with_policy_and_cookies(
     config: SidecarConfig,
+    policy_rx: watch::Receiver<SidecarRuntimePolicy>,
+    heartbeat_interval_ms: u64,
+    blackhole_timeout_ms: u64,
+    extra_root_ca_der: Option<Vec<u8>>,
+    telemetry: Option<Arc<SidecarTelemetryCollector>>,
+    cookie_jars: Arc<CookieJarMap>,
+) -> Result<SidecarHandle, Box<dyn std::error::Error + Send + Sync>> {
+    let token_provider = config.control_plane_url.as_ref().map(|cp_url| {
+        Arc::new(GatewayTokenProvider::new(
+            cp_url.clone(),
+            config.instance_id.clone(),
+            Arc::clone(&config.identity),
+            config.gateway_token.clone(),
+        ))
+    });
+    start_sidecar_with_policy_cookies_and_auth(
+        config,
+        policy_rx,
+        heartbeat_interval_ms,
+        blackhole_timeout_ms,
+        extra_root_ca_der,
+        telemetry,
+        cookie_jars,
+        token_provider,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_sidecar_with_policy_cookies_and_auth(
+    config: SidecarConfig,
     mut policy_rx: watch::Receiver<SidecarRuntimePolicy>,
     heartbeat_interval_ms: u64,
     blackhole_timeout_ms: u64,
     extra_root_ca_der: Option<Vec<u8>>,
     telemetry: Option<Arc<SidecarTelemetryCollector>>,
     cookie_jars: Arc<CookieJarMap>,
+    token_provider: Option<Arc<GatewayTokenProvider>>,
 ) -> Result<SidecarHandle, Box<dyn std::error::Error + Send + Sync>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     validate_loopback_target(config.gateway_addr)?;
@@ -908,13 +948,15 @@ pub async fn start_sidecar_with_policy_and_cookies(
             .collect(),
     ));
     if let Some(ref cp_url) = config.control_plane_url {
-        if let Err(e) = sync_authorized_devices_from_cp(
+        if let Err(e) = sync_authorized_devices_from_cp_with_auth(
             cp_url,
             &config.instance_id,
+            token_provider.as_deref(),
             config.gateway_token.as_deref(),
             &config.state_store,
             &authorized,
             &revoked_hex,
+            DEFAULT_CP_HTTP_TIMEOUT,
         )
         .await
         {
@@ -984,6 +1026,7 @@ pub async fn start_sidecar_with_policy_and_cookies(
             tokio::time::Instant::now()
         };
         let mut disconnect_reason: Option<String> = None;
+        let mut last_on_demand_sync_failed_at: Option<tokio::time::Instant> = None;
 
         loop {
             let pol = policy_rx.borrow_and_update().clone();
@@ -1390,42 +1433,100 @@ pub async fn start_sidecar_with_policy_and_cookies(
                                 reject("INVALID_CLIENT_PUBKEY");
                                 continue;
                             };
-                            if revoked_hex.read().await.contains(&hex::encode(client_pk)) {
+                            let client_pk_hex = hex::encode(client_pk);
+                            if revoked_hex.read().await.contains(&client_pk_hex) {
                                 reject("DEVICE_REVOKED");
                                 continue;
                             }
+                            let mut cp_sync_failed = false;
                             if !authorized.read().await.contains(&client_pk) {
                                 if let Some(ref cp_url) = config.control_plane_url {
-                                    match sync_authorized_devices_from_cp(
-                                        cp_url,
-                                        &config.instance_id,
-                                        config.gateway_token.as_deref(),
-                                        &config.state_store,
-                                        &authorized,
-                                        &revoked_hex,
-                                    )
-                                    .await
+                                    if last_on_demand_sync_failed_at
+                                        .is_some_and(|t| t.elapsed() < ON_DEMAND_SYNC_FAILURE_COOLDOWN)
                                     {
-                                        Ok(newly_revoked) if !newly_revoked.is_empty() => {
-                                            let mut map = sessions.write().await;
-                                            for pk in newly_revoked {
-                                                cookie_jars.evict(&pk);
-                                                map.retain(|_, st| match st {
-                                                    ClientSessionState::AwaitingMsg1 { expected_client_pub_key, .. } => *expected_client_pub_key != pk,
-                                                    ClientSessionState::Active { client_pub_key, .. } => *client_pub_key != pk,
-                                                });
-                                                let _ = events_tx.send(SidecarEvent::ClientRevoked { client_pub_key: pk });
+                                        cp_sync_failed = true;
+                                    } else {
+                                        let sync_res = tokio::time::timeout(
+                                            ON_DEMAND_SYNC_TOTAL_BUDGET,
+                                            sync_authorized_devices_from_cp_with_auth(
+                                                cp_url,
+                                                &config.instance_id,
+                                                token_provider.as_deref(),
+                                                config.gateway_token.as_deref(),
+                                                &config.state_store,
+                                                &authorized,
+                                                &revoked_hex,
+                                                ON_DEMAND_SYNC_HTTP_TIMEOUT,
+                                            ),
+                                        )
+                                        .await;
+                                        match sync_res {
+                                            Ok(Ok(newly_revoked)) => {
+                                                last_on_demand_sync_failed_at = None;
+                                                if !newly_revoked.is_empty() {
+                                                    let mut map = sessions.write().await;
+                                                    for pk in newly_revoked {
+                                                        cookie_jars.evict(&pk);
+                                                        map.retain(|_, st| match st {
+                                                            ClientSessionState::AwaitingMsg1 { expected_client_pub_key, .. } => *expected_client_pub_key != pk,
+                                                            ClientSessionState::Active { client_pub_key, .. } => *client_pub_key != pk,
+                                                        });
+                                                        let _ = events_tx.send(SidecarEvent::ClientRevoked { client_pub_key: pk });
+                                                    }
+                                                }
                                             }
-                                        }
-                                        Ok(_) => {}
-                                        Err(e) => {
-                                            warn!(error = %e, "on-demand device sync failed");
+                                            Ok(Err(e)) => {
+                                                cp_sync_failed = true;
+                                                last_on_demand_sync_failed_at = Some(tokio::time::Instant::now());
+                                                warn!(error = %e, "on-demand device sync failed");
+                                                if let Some(ref tel) = telemetry {
+                                                    tel.record_error(
+                                                        "sidecar_tunnel_error",
+                                                        "DEVICE_SYNC_FAILED",
+                                                        vec!["DEVICE_SYNC_FAILED".into()],
+                                                        DiagnosticContext {
+                                                            pop_id: cur_pop_id.clone(),
+                                                            stage: Some("auth".into()),
+                                                            policy_version: Some(pol.policy_version),
+                                                            ..Default::default()
+                                                        },
+                                                        pol.telemetry.include_backtrace,
+                                                    );
+                                                }
+                                            }
+                                            Err(_) => {
+                                                cp_sync_failed = true;
+                                                last_on_demand_sync_failed_at = Some(tokio::time::Instant::now());
+                                                warn!("on-demand device sync timed out");
+                                                if let Some(ref tel) = telemetry {
+                                                    tel.record_error(
+                                                        "sidecar_tunnel_error",
+                                                        "DEVICE_SYNC_FAILED",
+                                                        vec!["DEVICE_SYNC_TIMEOUT".into()],
+                                                        DiagnosticContext {
+                                                            pop_id: cur_pop_id.clone(),
+                                                            stage: Some("auth".into()),
+                                                            policy_version: Some(pol.policy_version),
+                                                            ..Default::default()
+                                                        },
+                                                        pol.telemetry.include_backtrace,
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
+                            if revoked_hex.read().await.contains(&client_pk_hex) {
+                                reject("DEVICE_REVOKED");
+                                continue;
+                            }
                             if !authorized.read().await.contains(&client_pk) {
-                                reject("UNAUTHORIZED_CLIENT");
+                                if cp_sync_failed {
+                                    reject("DEVICE_SYNC_FAILED");
+                                } else {
+                                    reject("UNAUTHORIZED_CLIENT");
+                                }
                                 continue;
                             }
                             let Ok(prologue) = encode_prologue(&PrologueFields {
@@ -2439,12 +2540,16 @@ pub async fn start_sidecar_supervisor_with_options(
     )
     .with_root_keyring(keyring);
     let mut active_manifest = cfg.initial_manifest.clone();
+    let token_provider = Arc::new(GatewayTokenProvider::new(
+        cfg.control_plane_url.clone(),
+        cfg.instance_id.clone(),
+        Arc::clone(&cfg.identity),
+        cfg.gateway_token.clone(),
+    ));
     let mut bootstrap_res = tuf.load_bootstrap_manifest(&active_manifest, now_ms());
     if let Err(ref e) = bootstrap_res {
         warn!(error = %e, "initial bootstrap manifest invalid/expired; refreshing via scheduler assign");
-        if let Some(env) =
-            fetch_verified_manifest(&cfg.control_plane_url, cfg.gateway_token.as_deref(), &mut tuf).await
-        {
+        if let Some(env) = fetch_verified_manifest(&cfg.control_plane_url, None, &mut tuf).await {
             active_manifest = env;
             bootstrap_res = Ok(Default::default());
         }
@@ -2484,9 +2589,10 @@ pub async fn start_sidecar_supervisor_with_options(
     };
     let init_rtts_opt = (!init_rtts.is_empty()).then_some(&init_rtts);
     let (mut current_pop_id, current_ticket, fresh_manifest, init_policy_env) =
-        request_pop_assignment_full(
+        request_pop_assignment_full_with_auth(
             &cfg.control_plane_url,
             &cfg.instance_id,
+            Some(token_provider.as_ref()),
             cfg.gateway_token.as_deref(),
             cfg.preferred_pop_id.as_deref(),
             cfg.preferred_region.as_deref(),
@@ -2548,7 +2654,7 @@ pub async fn start_sidecar_supervisor_with_options(
         active_policy.policy_version,
     );
 
-    let mut current_handle = start_sidecar_with_policy_and_cookies(
+    let mut current_handle = start_sidecar_with_policy_cookies_and_auth(
         build_supervisor_sidecar_config(&cfg, first_ws_url, current_ticket.clone(), &active_manifest),
         policy_rx.clone(),
         hb_ov,
@@ -2556,6 +2662,7 @@ pub async fn start_sidecar_supervisor_with_options(
         extra_ca.clone(),
         telemetry.clone(),
         Arc::clone(&cookie_jars),
+        Some(Arc::clone(&token_provider)),
     )
     .await?;
     let mut current_events = current_handle.take_events_rx().expect("events rx");
@@ -2656,9 +2763,10 @@ pub async fn start_sidecar_supervisor_with_options(
                         Some(current_pop_id.as_str())
                     });
                     if let Ok((assigned_pop, next_ticket, fresh_manifest, next_pol_env)) =
-                        request_pop_assignment_full(
+                        request_pop_assignment_full_with_auth(
                             &cfg.control_plane_url,
                             &cfg.instance_id,
+                            Some(token_provider.as_ref()),
                             cfg.gateway_token.as_deref(),
                             sticky_pref,
                             cfg.preferred_region.as_deref(),
@@ -2683,7 +2791,7 @@ pub async fn start_sidecar_supervisor_with_options(
                             let ticket_cap = extract_ticket_max_session_secs(&next_ticket)
                                 .unwrap_or(active_policy.max_session_sec)
                                 .clamp(3_600, 604_800);
-                            if let Some((new_handle, new_events)) = connect_and_wait_authenticated_with_policy(
+                            if let Some((new_handle, new_events)) = connect_and_wait_authenticated_with_policy_and_auth(
                                 build_supervisor_sidecar_config(&cfg, assigned_ws, next_ticket, &active_manifest),
                                 policy_rx.clone(),
                                 hb_ov,
@@ -2691,6 +2799,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                 extra_ca.clone(),
                                 telemetry.clone(),
                                 Arc::clone(&cookie_jars),
+                                Some(Arc::clone(&token_provider)),
                             )
                             .await
                             {
@@ -2780,9 +2889,10 @@ pub async fn start_sidecar_supervisor_with_options(
                     all_rtts.insert(current_pop_id.clone(), curr_rtt_ms);
                     let mut switched = false;
                     if let Ok((assigned_pop, next_ticket, fresh_manifest, next_pol_env)) =
-                        request_pop_assignment_full(
+                        request_pop_assignment_full_with_auth(
                             &cfg.control_plane_url,
                             &cfg.instance_id,
+                            Some(token_provider.as_ref()),
                             cfg.gateway_token.as_deref(),
                             None,
                             cfg.preferred_region.as_deref(),
@@ -2808,7 +2918,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                 let ticket_cap = extract_ticket_max_session_secs(&next_ticket)
                                     .unwrap_or(active_policy.max_session_sec)
                                     .clamp(3_600, 604_800);
-                                if let Some((new_handle, new_events)) = connect_and_wait_authenticated_with_policy(
+                                if let Some((new_handle, new_events)) = connect_and_wait_authenticated_with_policy_and_auth(
                                     build_supervisor_sidecar_config(&cfg, assigned_ws, next_ticket, &active_manifest),
                                     policy_rx.clone(),
                                     hb_ov,
@@ -2816,6 +2926,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                     extra_ca.clone(),
                                     telemetry.clone(),
                                     Arc::clone(&cookie_jars),
+                                    Some(Arc::clone(&token_provider)),
                                 )
                                 .await
                                 {
@@ -2917,9 +3028,10 @@ pub async fn start_sidecar_supervisor_with_options(
                                                     all_rtts.insert(current_pop_id.clone(), cm);
                                                 }
                                                 if let Ok((assigned_pop, next_ticket, fresh_manifest, next_pol_env)) =
-                                                    request_pop_assignment_full(
+                                                    request_pop_assignment_full_with_auth(
                                                         &cfg.control_plane_url,
                                                         &cfg.instance_id,
+                                                        Some(token_provider.as_ref()),
                                                         cfg.gateway_token.as_deref(),
                                                         None,
                                                         cfg.preferred_region.as_deref(),
@@ -2945,7 +3057,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                                             let ticket_cap = extract_ticket_max_session_secs(&next_ticket)
                                                                 .unwrap_or(active_policy.max_session_sec)
                                                                 .clamp(3_600, 604_800);
-                                                            if let Some((new_handle, new_events)) = connect_and_wait_authenticated_with_policy(
+                                                            if let Some((new_handle, new_events)) = connect_and_wait_authenticated_with_policy_and_auth(
                                                                 build_supervisor_sidecar_config(&cfg, assigned_ws, next_ticket, &active_manifest),
                                                                 policy_rx.clone(),
                                                                 hb_ov,
@@ -2953,6 +3065,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                                                 extra_ca.clone(),
                                                                 telemetry.clone(),
                                                                 Arc::clone(&cookie_jars),
+                                                                Some(Arc::clone(&token_provider)),
                                                             )
                                                             .await
                                                             {
@@ -3029,9 +3142,10 @@ pub async fn start_sidecar_supervisor_with_options(
                             }
                             let rtts_opt = (!rtts.is_empty()).then_some(&rtts);
                             if let Ok((assigned_pop, next_ticket, fresh_manifest, next_pol_env)) =
-                                request_pop_assignment_full(
+                                request_pop_assignment_full_with_auth(
                                     &cfg.control_plane_url,
                                     &cfg.instance_id,
+                                    Some(token_provider.as_ref()),
                                     cfg.gateway_token.as_deref(),
                                     cfg.preferred_pop_id.as_deref(),
                                     cfg.preferred_region.as_deref(),
@@ -3059,7 +3173,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                         let ticket_cap = extract_ticket_max_session_secs(&next_ticket)
                                             .unwrap_or(active_policy.max_session_sec)
                                             .clamp(3_600, 604_800);
-                                        if let Some((new_handle, new_events)) = connect_and_wait_authenticated_with_policy(
+                                        if let Some((new_handle, new_events)) = connect_and_wait_authenticated_with_policy_and_auth(
                                             build_supervisor_sidecar_config(&cfg, assigned_ws, next_ticket, &active_manifest),
                                             policy_rx.clone(),
                                             hb_ov,
@@ -3067,6 +3181,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                             extra_ca.clone(),
                                             telemetry.clone(),
                                             Arc::clone(&cookie_jars),
+                                            Some(Arc::clone(&token_provider)),
                                         )
                                         .await
                                         {
@@ -3132,9 +3247,10 @@ pub async fn start_sidecar_supervisor_with_options(
                             }
                             let rtt_hints_opt = (!rtt_hints.is_empty()).then_some(&rtt_hints);
                             let Ok((assigned_pop, next_ticket, fresh_manifest, next_pol_env)) =
-                                request_pop_assignment_full(
+                                request_pop_assignment_full_with_auth(
                                     &cfg.control_plane_url,
                                     &cfg.instance_id,
+                                    Some(token_provider.as_ref()),
                                     cfg.gateway_token.as_deref(),
                                     Some(&target_pop_id),
                                     cfg.preferred_region.as_deref(),
@@ -3168,7 +3284,7 @@ pub async fn start_sidecar_supervisor_with_options(
                             let ticket_cap = extract_ticket_max_session_secs(&next_ticket)
                                 .unwrap_or(active_policy.max_session_sec)
                                 .clamp(3_600, 604_800);
-                            if let Some((new_handle, new_events)) = connect_and_wait_authenticated_with_policy(
+                            if let Some((new_handle, new_events)) = connect_and_wait_authenticated_with_policy_and_auth(
                                 build_supervisor_sidecar_config(&cfg, assigned_ws, next_ticket, &active_manifest),
                                 policy_rx.clone(),
                                 hb_ov,
@@ -3176,6 +3292,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                 extra_ca.clone(),
                                 telemetry.clone(),
                                 Arc::clone(&cookie_jars),
+                                Some(Arc::clone(&token_provider)),
                             )
                             .await
                             {
@@ -3248,9 +3365,10 @@ pub async fn start_sidecar_supervisor_with_options(
                                 .as_deref()
                                 .filter(|p| !exclude.iter().any(|ex| ex == p));
                             if let Ok((next_pop_id, next_ticket, fresh_manifest, next_pol_env)) =
-                                request_pop_assignment_full(
+                                request_pop_assignment_full_with_auth(
                                     &cfg.control_plane_url,
                                     &cfg.instance_id,
+                                    Some(token_provider.as_ref()),
                                     cfg.gateway_token.as_deref(),
                                     pref_pop,
                                     cfg.preferred_region.as_deref(),
@@ -3280,7 +3398,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                     let ticket_cap = extract_ticket_max_session_secs(&next_ticket)
                                         .unwrap_or(active_policy.max_session_sec)
                                         .clamp(3_600, 604_800);
-                                    if let Some((new_handle, new_events)) = connect_and_wait_authenticated_with_policy(
+                                    if let Some((new_handle, new_events)) = connect_and_wait_authenticated_with_policy_and_auth(
                                         build_supervisor_sidecar_config(&cfg, next_ws_url, next_ticket, &active_manifest),
                                         policy_rx.clone(),
                                         hb_ov,
@@ -3288,6 +3406,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                         extra_ca.clone(),
                                         telemetry.clone(),
                                         Arc::clone(&cookie_jars),
+                                        Some(Arc::clone(&token_provider)),
                                     )
                                     .await
                                     {
@@ -3356,6 +3475,7 @@ pub async fn start_sidecar_supervisor_with_options(
     })
 }
 
+#[allow(dead_code)]
 async fn connect_and_wait_authenticated_with_policy(
     cfg: SidecarConfig,
     policy_rx: watch::Receiver<SidecarRuntimePolicy>,
@@ -3365,7 +3485,15 @@ async fn connect_and_wait_authenticated_with_policy(
     telemetry: Option<Arc<SidecarTelemetryCollector>>,
     cookie_jars: Arc<CookieJarMap>,
 ) -> Option<(SidecarHandle, mpsc::UnboundedReceiver<SidecarEvent>)> {
-    let new_handle = start_sidecar_with_policy_and_cookies(
+    let token_provider = cfg.control_plane_url.as_ref().map(|cp_url| {
+        Arc::new(GatewayTokenProvider::new(
+            cp_url.clone(),
+            cfg.instance_id.clone(),
+            Arc::clone(&cfg.identity),
+            cfg.gateway_token.clone(),
+        ))
+    });
+    connect_and_wait_authenticated_with_policy_and_auth(
         cfg,
         policy_rx,
         hb_ms,
@@ -3373,6 +3501,31 @@ async fn connect_and_wait_authenticated_with_policy(
         extra_root_ca_der,
         telemetry,
         cookie_jars,
+        token_provider,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_and_wait_authenticated_with_policy_and_auth(
+    cfg: SidecarConfig,
+    policy_rx: watch::Receiver<SidecarRuntimePolicy>,
+    hb_ms: u64,
+    bh_ms: u64,
+    extra_root_ca_der: Option<Vec<u8>>,
+    telemetry: Option<Arc<SidecarTelemetryCollector>>,
+    cookie_jars: Arc<CookieJarMap>,
+    token_provider: Option<Arc<GatewayTokenProvider>>,
+) -> Option<(SidecarHandle, mpsc::UnboundedReceiver<SidecarEvent>)> {
+    let new_handle = start_sidecar_with_policy_cookies_and_auth(
+        cfg,
+        policy_rx,
+        hb_ms,
+        bh_ms,
+        extra_root_ca_der,
+        telemetry,
+        cookie_jars,
+        token_provider,
     )
     .await
     .ok()?;
@@ -3434,12 +3587,294 @@ async fn connect_and_wait_authenticated(
     .await
 }
 
+#[derive(Debug, Clone)]
+struct CpHttpError {
+    status: Option<u16>,
+    body: String,
+    message: String,
+}
+
+impl CpHttpError {
+    fn http(status: u16, body: String) -> Self {
+        let message = format!("control plane HTTP {status}: {body}");
+        Self {
+            status: Some(status),
+            body,
+            message,
+        }
+    }
+
+    fn other(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            body: String::new(),
+            message: message.into(),
+        }
+    }
+
+    fn is_unauthorized(&self) -> bool {
+        self.status == Some(401)
+    }
+
+    fn is_endpoint_not_found(&self) -> bool {
+        if self.status != Some(404) {
+            return false;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&self.body) {
+            if let Some(code) = val.get("error").and_then(|v| v.as_str()) {
+                return code == "NOT_FOUND";
+            }
+        }
+        true
+    }
+}
+
+impl std::fmt::Display for CpHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CpHttpError {}
+
+#[derive(Debug, Clone)]
+struct CachedGatewayToken {
+    token: String,
+    refresh_at: tokio::time::Instant,
+}
+
+#[derive(Debug, Default)]
+struct GatewayTokenState {
+    cached: Option<CachedGatewayToken>,
+    unsupported_until: Option<tokio::time::Instant>,
+    backoff_until: Option<tokio::time::Instant>,
+}
+
+fn compute_gateway_token_refresh_at(ttl_sec: u64, now: tokio::time::Instant) -> tokio::time::Instant {
+    let clamped = ttl_sec.clamp(1, 86_400);
+    let lead = if clamped > GATEWAY_TOKEN_REFRESH_MARGIN_SECS * 2 {
+        GATEWAY_TOKEN_REFRESH_MARGIN_SECS
+    } else {
+        (clamped / 5).max(1).min(clamped)
+    };
+    now + std::time::Duration::from_secs(clamped.saturating_sub(lead))
+}
+
+struct GatewayTokenProvider {
+    cp_url: String,
+    instance_id: String,
+    identity: Arc<SidecarIdentity>,
+    static_fallback: Option<String>,
+    state: tokio::sync::Mutex<GatewayTokenState>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl GatewayTokenProvider {
+    fn new(
+        cp_url: String,
+        instance_id: String,
+        identity: Arc<SidecarIdentity>,
+        static_fallback: Option<String>,
+    ) -> Self {
+        let normalized_fallback = static_fallback
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            cp_url: cp_url.trim_end_matches('/').to_string(),
+            instance_id,
+            identity,
+            static_fallback: normalized_fallback,
+            state: tokio::sync::Mutex::new(GatewayTokenState::default()),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    async fn current_token(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<String>, CpHttpError> {
+        let now = tokio::time::Instant::now();
+        let (cached_tok, cooldown_active) = {
+            let guard = self.state.lock().await;
+            let cooldown = guard.unsupported_until.is_some_and(|u| now < u)
+                || guard.backoff_until.is_some_and(|u| now < u);
+            if let Some(ref c) = guard.cached {
+                if now < c.refresh_at {
+                    return Ok(Some(c.token.clone()));
+                }
+                (c.token.clone(), cooldown)
+            } else {
+                // Defer PoP minting until a protected request actually returns 401 so
+                // minimal no-auth mock/local CPs continue working without extra calls.
+                return Ok(self.static_fallback.clone());
+            }
+        };
+        if cooldown_active {
+            return Ok(Some(cached_tok));
+        }
+        match self.mint_single_flight(None, true, timeout).await {
+            Ok(Some(tok)) => Ok(Some(tok)),
+            Ok(None) => Ok(Some(cached_tok)),
+            Err(e) => {
+                warn!(error = %e, "proactive gateway token refresh failed; using existing token until expiry");
+                Ok(Some(cached_tok))
+            }
+        }
+    }
+
+    async fn refresh_after_401(
+        &self,
+        failed_token: Option<&str>,
+        timeout: std::time::Duration,
+    ) -> Result<Option<String>, CpHttpError> {
+        self.mint_single_flight(failed_token, false, timeout).await
+    }
+
+    async fn mint_single_flight(
+        &self,
+        failed_token: Option<&str>,
+        proactive: bool,
+        timeout: std::time::Duration,
+    ) -> Result<Option<String>, CpHttpError> {
+        let _flight = self.refresh_lock.lock().await;
+        let now = tokio::time::Instant::now();
+        {
+            let guard = self.state.lock().await;
+            if let Some(ref c) = guard.cached {
+                let fresh = now < c.refresh_at;
+                let different_from_failed = failed_token.is_none_or(|ft| c.token != ft);
+                if fresh && (proactive || different_from_failed) {
+                    return Ok(Some(c.token.clone()));
+                }
+            }
+            if guard.unsupported_until.is_some_and(|u| now < u)
+                || guard.backoff_until.is_some_and(|u| now < u)
+            {
+                return Ok(None);
+            }
+        }
+
+        let mint_res = self.mint_token_http(timeout).await;
+        let after = tokio::time::Instant::now();
+        let mut guard = self.state.lock().await;
+        match mint_res {
+            Ok((token, ttl_sec)) => {
+                guard.cached = Some(CachedGatewayToken {
+                    token: token.clone(),
+                    refresh_at: compute_gateway_token_refresh_at(ttl_sec, after),
+                });
+                guard.unsupported_until = None;
+                guard.backoff_until = None;
+                Ok(Some(token))
+            }
+            Err(e) => {
+                if e.is_endpoint_not_found() {
+                    guard.unsupported_until = Some(after + GATEWAY_TOKEN_UNSUPPORTED_COOLDOWN);
+                    warn!(error = %e, "control plane does not support /v1/auth/gateway/token; entering 5m cooldown");
+                } else {
+                    guard.backoff_until = Some(after + GATEWAY_TOKEN_FAILURE_BACKOFF);
+                    warn!(error = %e, "gateway token mint failed; entering brief backoff");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn mint_token_http(&self, timeout: std::time::Duration) -> Result<(String, u64), CpHttpError> {
+        let timestamp_ms = now_ms();
+        let mut nonce_bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = hex::encode(nonce_bytes);
+        let gw_pub = self.identity.noise_static_pub_bytes();
+        let sig = sign_gw_auth_pop(
+            &self.identity.identity_signing_key,
+            &self.instance_id,
+            &gw_pub,
+            timestamp_ms,
+            &nonce,
+        )
+        .map_err(|e| CpHttpError::other(format!("failed to sign gateway auth PoP: {e}")))?;
+        let body = serde_json::json!({
+            "instanceId": self.instance_id,
+            "gwPubKeyHex": hex::encode(gw_pub),
+            "timestampMs": timestamp_ms,
+            "nonce": nonce,
+            "signatureHex": hex::encode(sig),
+        });
+        let url = format!("{}/v1/auth/gateway/token", self.cp_url);
+        let val = control_plane_http_json_typed(&url, "POST", None, Some(&body), timeout).await?;
+        let token = val
+            .get("gatewayToken")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CpHttpError::other("missing gatewayToken in token mint response"))?
+            .to_string();
+        let ttl_sec = val
+            .get("ttlSec")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(3600);
+        Ok((token, ttl_sec))
+    }
+}
+
+async fn send_authed_cp_json(
+    url: &str,
+    method: &str,
+    token_provider: Option<&GatewayTokenProvider>,
+    static_token: Option<&str>,
+    body: Option<&serde_json::Value>,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(tp) = token_provider else {
+        return control_plane_http_json_typed(url, method, static_token, body, timeout)
+            .await
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
+    };
+    let active_token = tp
+        .current_token(timeout)
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+    match control_plane_http_json_typed(url, method, active_token.as_deref(), body, timeout).await {
+        Ok(val) => Ok(val),
+        Err(orig_err) if orig_err.is_unauthorized() => {
+            if let Ok(Some(fresh_tok)) = tp.refresh_after_401(active_token.as_deref(), timeout).await {
+                if active_token.as_deref() != Some(fresh_tok.as_str()) {
+                    return control_plane_http_json_typed(
+                        url,
+                        method,
+                        Some(fresh_tok.as_str()),
+                        body,
+                        timeout,
+                    )
+                    .await
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Err(Box::new(orig_err))
+        }
+        Err(err) => Err(Box::new(err)),
+    }
+}
+
 async fn control_plane_http_json(
     url: &str,
     method: &str,
     bearer_token: Option<&str>,
     body: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    control_plane_http_json_typed(url, method, bearer_token, body, DEFAULT_CP_HTTP_TIMEOUT)
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+}
+
+async fn control_plane_http_json_typed(
+    url: &str,
+    method: &str,
+    bearer_token: Option<&str>,
+    body: Option<&serde_json::Value>,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, CpHttpError> {
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
     use hyper_util::rt::TokioIo;
@@ -3450,7 +3885,9 @@ async fn control_plane_http_json(
     } else if let Some(r) = url.strip_prefix("http://") {
         (false, r, 80u16)
     } else {
-        return Err("control_plane_url must start with http:// or https://".into());
+        return Err(CpHttpError::other(
+            "control_plane_url must start with http:// or https://",
+        ));
     };
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -3464,7 +3901,7 @@ async fn control_plane_http_json(
     };
 
     let body_bytes = match body {
-        Some(v) => serde_json::to_vec(v)?,
+        Some(v) => serde_json::to_vec(v).map_err(|e| CpHttpError::other(e.to_string()))?,
         None => Vec::new(),
     };
     let mut builder = Request::builder()
@@ -3478,9 +3915,11 @@ async fn control_plane_http_json(
     if let Some(tok) = bearer_token {
         builder = builder.header("authorization", format!("Bearer {tok}"));
     }
-    let req = builder.body(Full::new(Bytes::from(body_bytes)))?;
+    let req = builder
+        .body(Full::new(Bytes::from(body_bytes)))
+        .map_err(|e| CpHttpError::other(e.to_string()))?;
 
-    let (status, raw) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let (status, raw) = tokio::time::timeout(timeout, async {
         let tcp = tokio::net::TcpStream::connect(&connect_addr).await?;
         let (status, raw) = if use_tls {
             let mut root_store = rustls::RootCertStore::empty();
@@ -3517,18 +3956,17 @@ async fn control_plane_http_json(
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((status, raw))
     })
     .await
-    .map_err(|_| format!("control plane request timed out: {url}"))??;
+    .map_err(|_| CpHttpError::other(format!("control plane request timed out: {url}")))?
+    .map_err(|e| CpHttpError::other(e.to_string()))?;
 
     if !status.is_success() {
-        return Err(format!(
-            "control plane HTTP {}: {}",
+        return Err(CpHttpError::http(
             status.as_u16(),
-            String::from_utf8_lossy(&raw)
-        )
-        .into());
+            String::from_utf8_lossy(&raw).into_owned(),
+        ));
     }
 
-    Ok(serde_json::from_slice(&raw)?)
+    serde_json::from_slice(&raw).map_err(|e| CpHttpError::other(e.to_string()))
 }
 
 pub fn parse_env_root_keyring() -> Vec<VerifyingKey> {
@@ -3639,6 +4077,7 @@ pub fn apply_cp_device_list(
     Ok(newly_revoked)
 }
 
+#[allow(dead_code)]
 async fn sync_authorized_devices_from_cp(
     cp_url: &str,
     instance_id: &str,
@@ -3647,11 +4086,35 @@ async fn sync_authorized_devices_from_cp(
     authorized: &Arc<RwLock<HashSet<[u8; 32]>>>,
     revoked_hex: &Arc<RwLock<HashSet<String>>>,
 ) -> Result<Vec<[u8; 32]>, Box<dyn std::error::Error + Send + Sync>> {
+    sync_authorized_devices_from_cp_with_auth(
+        cp_url,
+        instance_id,
+        None,
+        gateway_token,
+        state_store,
+        authorized,
+        revoked_hex,
+        DEFAULT_CP_HTTP_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_authorized_devices_from_cp_with_auth(
+    cp_url: &str,
+    instance_id: &str,
+    token_provider: Option<&GatewayTokenProvider>,
+    static_token: Option<&str>,
+    state_store: &SidecarStateStore,
+    authorized: &Arc<RwLock<HashSet<[u8; 32]>>>,
+    revoked_hex: &Arc<RwLock<HashSet<String>>>,
+    timeout: std::time::Duration,
+) -> Result<Vec<[u8; 32]>, Box<dyn std::error::Error + Send + Sync>> {
     let trimmed = cp_url.trim_end_matches('/');
     let url = format!("{trimmed}/v1/instances/{instance_id}/devices");
-    let val = control_plane_http_json(&url, "GET", gateway_token, None).await?;
+    let val = send_authed_cp_json(&url, "GET", token_provider, static_token, None, timeout).await?;
     let Some(list) = val.get("devices").and_then(|d| d.as_array()) else {
-        return Ok(Vec::new());
+        return Err("control plane /devices response missing devices array".into());
     };
     let mut auth_guard = authorized.write().await;
     let mut rev_guard = revoked_hex.write().await;
@@ -4243,6 +4706,38 @@ pub async fn request_pop_assignment_full(
     ),
     Box<dyn std::error::Error + Send + Sync>,
 > {
+    request_pop_assignment_full_with_auth(
+        control_plane_url,
+        instance_id,
+        None,
+        gateway_token,
+        preferred_pop_id,
+        region_hint,
+        exclude_pop_ids,
+        rtt_ms_by_pop,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_pop_assignment_full_with_auth(
+    control_plane_url: &str,
+    instance_id: &str,
+    token_provider: Option<&GatewayTokenProvider>,
+    static_token: Option<&str>,
+    preferred_pop_id: Option<&str>,
+    region_hint: Option<&str>,
+    exclude_pop_ids: &[String],
+    rtt_ms_by_pop: Option<&HashMap<String, u32>>,
+) -> Result<
+    (
+        String,
+        Vec<u8>,
+        Option<SignedEnvelope>,
+        Option<SignedEnvelope>,
+    ),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     let trimmed = control_plane_url.trim_end_matches('/');
     let url = format!("{trimmed}/v1/scheduler/assign");
     let mut body_json = serde_json::json!({
@@ -4273,7 +4768,15 @@ pub async fn request_pop_assignment_full(
             obj.insert("rtt_ms_by_pop".to_string(), serde_json::json!(rtts));
         }
     }
-    let val = control_plane_http_json(&url, "POST", gateway_token, Some(&body_json)).await?;
+    let val = send_authed_cp_json(
+        &url,
+        "POST",
+        token_provider,
+        static_token,
+        Some(&body_json),
+        DEFAULT_CP_HTTP_TIMEOUT,
+    )
+    .await?;
     let pop_id = val["primaryPop"]["popId"]
         .as_str()
         .ok_or("missing primaryPop.popId")?
@@ -4439,5 +4942,145 @@ mod wave2_unit_tests {
         fast_tracker.on_credit_received(200_000, 524_288, t0 + std::time::Duration::from_millis(300));
         let (unthrottled_low, _, _) = fast_tracker.low_allowed_bytes(524_288, 20_000_000);
         assert_eq!(unthrottled_low, base_headroom);
+    }
+
+    #[tokio::test]
+    async fn gateway_token_provider_proactive_refresh_single_flight_and_404_semantics() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use super::{
+            send_authed_cp_json, CpHttpError, GatewayTokenProvider,
+        };
+        use crate::identity::SidecarIdentity;
+
+        // 1. Unit check: 404 NOT_FOUND vs 404 INSTANCE_NOT_FOUND vs plain text 404
+        assert!(CpHttpError::http(404, r#"{"error":"NOT_FOUND"}"#.into()).is_endpoint_not_found());
+        assert!(!CpHttpError::http(404, r#"{"error":"INSTANCE_NOT_FOUND"}"#.into()).is_endpoint_not_found());
+        assert!(CpHttpError::http(404, "Not Found".into()).is_endpoint_not_found());
+        assert!(!CpHttpError::http(401, r#"{"error":"NOT_FOUND"}"#.into()).is_endpoint_not_found());
+
+        // 2. Proactive refresh (ttlSec=2 -> refreshes after ~1s) + concurrent 401 single-flight
+        let mint_count = Arc::new(AtomicUsize::new(0));
+        let mint_mode = Arc::new(Mutex::new("ok_short"));
+        let mc = Arc::clone(&mint_count);
+        let mm = Arc::clone(&mint_mode);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mc = Arc::clone(&mc);
+                let mm = Arc::clone(&mm);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        let Ok(n) = s.read(&mut tmp).await else { return };
+                        if n == 0 { return; }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let auth = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let (status, body) = if path == "/v1/auth/gateway/token" {
+                        let n = mc.fetch_add(1, Ordering::SeqCst) + 1;
+                        let cur = *mm.lock().unwrap();
+                        if cur == "ok_short" {
+                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "gatewayToken": format!("hf_gw_t{n}.sig"),
+                                    "ttlSec": 2
+                                })
+                                .to_string(),
+                            )
+                        } else if cur == "not_found_endpoint" {
+                            ("404 Not Found", r#"{"error":"NOT_FOUND"}"#.to_string())
+                        } else {
+                            ("404 Not Found", r#"{"error":"INSTANCE_NOT_FOUND"}"#.to_string())
+                        }
+                    } else if auth == "Bearer hf_gw_t1.sig" || auth == "Bearer hf_gw_t2.sig" {
+                        ("200 OK", r#"{"ok":true}"#.to_string())
+                    } else {
+                        ("401 Unauthorized", r#"{"error":"UNAUTHORIZED"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cp_url = format!("http://{addr}");
+        let id = Arc::new(SidecarIdentity::generate());
+        let tp = Arc::new(GatewayTokenProvider::new(
+            cp_url.clone(),
+            "inst-unit-1".into(),
+            Arc::clone(&id),
+            None,
+        ));
+        let protected = format!("{cp_url}/v1/instances/inst-unit-1/devices");
+
+        // Concurrent 401 calls with None initial token -> single-flight produces exactly 1 mint
+        let tp1 = Arc::clone(&tp);
+        let tp2 = Arc::clone(&tp);
+        let p1 = protected.clone();
+        let p2 = protected.clone();
+        let (r1, r2) = tokio::join!(
+            send_authed_cp_json(&p1, "GET", Some(&tp1), None, None, std::time::Duration::from_secs(3)),
+            send_authed_cp_json(&p2, "GET", Some(&tp2), None, None, std::time::Duration::from_secs(3)),
+        );
+        assert!(r1.is_ok() && r2.is_ok());
+        assert_eq!(mint_count.load(Ordering::SeqCst), 1);
+
+        // Wait past proactive refresh window for ttlSec=2 (2 - max(1, 2/5) = 1s)
+        tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+        let r3 = send_authed_cp_json(&protected, "GET", Some(&tp), None, None, std::time::Duration::from_secs(3)).await;
+        assert!(r3.is_ok());
+        assert_eq!(mint_count.load(Ordering::SeqCst), 2, "expected proactive refresh before expiry");
+
+        // 404 INSTANCE_NOT_FOUND enters only 3s backoff (not 5m unsupported cooldown)
+        let tp_inst = GatewayTokenProvider::new(cp_url.clone(), "inst-miss".into(), Arc::clone(&id), Some("stale".into()));
+        *mint_mode.lock().unwrap() = "not_found_instance";
+        mint_count.store(0, Ordering::SeqCst);
+        let e1 = send_authed_cp_json(&protected, "GET", Some(&tp_inst), Some("stale"), None, std::time::Duration::from_secs(3)).await;
+        assert!(e1.unwrap_err().to_string().contains("HTTP 401"));
+        assert_eq!(mint_count.load(Ordering::SeqCst), 1);
+        assert!(tp_inst.state.lock().await.unsupported_until.is_none());
+        assert!(tp_inst.state.lock().await.backoff_until.is_some());
+
+        // 404 NOT_FOUND enters 5m unsupported cooldown and blocks subsequent mint calls
+        let tp_old = GatewayTokenProvider::new(cp_url.clone(), "inst-old".into(), Arc::clone(&id), Some("stale".into()));
+        *mint_mode.lock().unwrap() = "not_found_endpoint";
+        mint_count.store(0, Ordering::SeqCst);
+        let e2 = send_authed_cp_json(&protected, "GET", Some(&tp_old), Some("stale"), None, std::time::Duration::from_secs(3)).await;
+        assert!(e2.unwrap_err().to_string().contains("HTTP 401"));
+        let e3 = send_authed_cp_json(&protected, "GET", Some(&tp_old), Some("stale"), None, std::time::Duration::from_secs(3)).await;
+        assert!(e3.unwrap_err().to_string().contains("HTTP 401"));
+        assert_eq!(mint_count.load(Ordering::SeqCst), 1, "5m cooldown must suppress second mint call");
+        assert!(tp_old.state.lock().await.unsupported_until.is_some());
     }
 }

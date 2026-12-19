@@ -30,6 +30,7 @@ pub const DOMAIN_CONTROL_CMD: &[u8] = b"hermes-flux-cmd-v1\0";
 pub const DOMAIN_RUNTIME_POLICY: &[u8] = b"hermes-flux-policy-v1\0";
 pub const DOMAIN_PKCE_CHALLENGE: &[u8] = b"hermes-flux-pkce-v1\0";
 pub const DOMAIN_PKCE_POP: &[u8] = b"hermes-flux-pkce-pop-v1\0";
+pub const DOMAIN_GW_AUTH: &[u8] = b"hermes-flux-gw-auth-v1\0";
 pub const V2_SUBKEY_INFO: &[u8] = b"hermes-flux-v2-subkey";
 
 #[derive(Debug, thiserror::Error)]
