@@ -5,7 +5,7 @@ use ed25519_dalek::VerifyingKey;
 use hermes_relay_protocol::{
     envelope::{sign_envelope, verify_and_decode, verify_envelope_raw},
     noise::{derive_v2_epoch_subkey, rekey_aesgcm_256, InitiatorHandshake, ResponderHandshake},
-    pkce::{compute_code_challenge, verify_pkce_pop},
+    pkce::{build_gw_auth_pop_message, compute_code_challenge, sign_gw_auth_pop, verify_gw_auth_pop, verify_pkce_pop},
     prologue::{encode_prologue, PrologueFields},
     wire::{
         decode_length_prefixed, encode_length_prefixed, substream_frame, tunnel_frame,
@@ -13,9 +13,9 @@ use hermes_relay_protocol::{
         HttpReqHead, PingPong, PopEndpoint, PopManifest, SignedEnvelope, SubstreamFrame,
         TunnelFrame,
     },
-    DOMAIN_CONTROL_CMD, DOMAIN_POP_MANIFEST, DOMAIN_RUNTIME_POLICY, MAX_NOISE_PLAINTEXT_LEN,
-    WS_CLOSE_AUTH_FAILED, WS_CLOSE_CREDIT_VIOLATION, WS_CLOSE_DEVICE_REVOKED,
-    WS_CLOSE_SESSION_DISPLACED,
+    DOMAIN_CONTROL_CMD, DOMAIN_GW_AUTH, DOMAIN_POP_MANIFEST, DOMAIN_RUNTIME_POLICY,
+    MAX_NOISE_PLAINTEXT_LEN, WS_CLOSE_AUTH_FAILED, WS_CLOSE_CREDIT_VIOLATION,
+    WS_CLOSE_DEVICE_REVOKED, WS_CLOSE_SESSION_DISPLACED,
 };
 use prost::Message;
 use serde::Deserialize;
@@ -27,6 +27,19 @@ struct Vectors {
     v2_subkey_hkdf: V2SubkeyVec,
     signed_envelope_ed25519: SignedEnvVec,
     pkce_and_pop: PkceVec,
+    gw_auth_pop: GwAuthPopVec,
+}
+
+#[derive(Deserialize)]
+struct GwAuthPopVec {
+    domain_sep_hex: String,
+    instance_id: String,
+    gw_pub_key_hex: String,
+    gw_identity_pub_hex: String,
+    timestamp_ms: u64,
+    nonce: String,
+    message_hex: String,
+    signature_hex: String,
 }
 
 #[derive(Deserialize)]
@@ -283,6 +296,29 @@ fn l1_golden_vectors_and_negative_guards() {
         &hex::decode(&pk.pop_signature_hex).unwrap(),
     )
     .unwrap();
+
+    // 8b. GatewayAuthPop canonical message, golden vector, empty-field & tamper rejection
+    let ga = &v.gw_auth_pop;
+    assert_eq!(hex::encode(DOMAIN_GW_AUTH), ga.domain_sep_hex);
+    let ga_gw_pub = hex32(&ga.gw_pub_key_hex);
+    let ga_msg = build_gw_auth_pop_message(&ga.instance_id, &ga_gw_pub, ga.timestamp_ms, &ga.nonce).unwrap();
+    assert_eq!(hex::encode(&ga_msg), ga.message_hex);
+    let ga_vk = VerifyingKey::from_bytes(&hex32(&ga.gw_identity_pub_hex)).unwrap();
+    let ga_sig = hex::decode(&ga.signature_hex).unwrap();
+    verify_gw_auth_pop(&ga_vk, &ga.instance_id, &ga_gw_pub, ga.timestamp_ms, &ga.nonce, &ga_sig).unwrap();
+    let ed_sk = ed25519_dalek::SigningKey::from_bytes(&hex32("909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf"));
+    assert_eq!(
+        hex::encode(sign_gw_auth_pop(&ed_sk, &ga.instance_id, &ga_gw_pub, ga.timestamp_ms, &ga.nonce).unwrap()),
+        ga.signature_hex
+    );
+    assert!(build_gw_auth_pop_message("", &ga_gw_pub, ga.timestamp_ms, &ga.nonce).is_err());
+    assert!(build_gw_auth_pop_message(&ga.instance_id, &ga_gw_pub, ga.timestamp_ms, "").is_err());
+    assert!(verify_gw_auth_pop(&ga_vk, &ga.instance_id, &ga_gw_pub, ga.timestamp_ms + 1, &ga.nonce, &ga_sig).is_err());
+    assert!(verify_gw_auth_pop(&ga_vk, &ga.instance_id, &ga_gw_pub, ga.timestamp_ms, "other_nonce_1234", &ga_sig).is_err());
+    assert!(verify_gw_auth_pop(&ga_vk, "inst_other", &ga_gw_pub, ga.timestamp_ms, &ga.nonce, &ga_sig).is_err());
+    let mut bad_gw = ga_gw_pub;
+    bad_gw[0] ^= 0x01;
+    assert!(verify_gw_auth_pop(&ga_vk, &ga.instance_id, &bad_gw, ga.timestamp_ms, &ga.nonce, &ga_sig).is_err());
 
     // 9. Wire proto roundtrip
     let tf = TunnelFrame {

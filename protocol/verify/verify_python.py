@@ -16,6 +16,7 @@ from generate_vectors import (
     CONTROL_CMD_DOMAIN,
     PKCE_DOMAIN,
     PKCE_POP_DOMAIN,
+    GW_AUTH_DOMAIN,
     POP_MANIFEST_DOMAIN,
     PROTOCOL_NAME,
     V2_SUBKEY_INFO,
@@ -26,6 +27,7 @@ from generate_vectors import (
     noise_nonce,
     noise_rekey,
     u16_be,
+    u64_be,
     x25519_dh,
     x25519_pub,
 )
@@ -159,6 +161,33 @@ def main() -> int:
     assert ch == pk["code_challenge"]
     gw_id_pub = ed25519.Ed25519PublicKey.from_public_bytes(bytes.fromhex(pk["gw_identity_pub_hex"]))
     gw_id_pub.verify(bytes.fromhex(pk["pop_signature_hex"]), bytes.fromhex(pk["pop_message_hex"]))
+
+    # 6. Gateway Auth PoP + tamper rejections
+    ga = v["gw_auth_pop"]
+    assert GW_AUTH_DOMAIN.hex() == ga["domain_sep_hex"]
+    def build_ga_msg(inst: str, gw_pk: bytes, ts_ms: int, nonce: str) -> bytes:
+        ib = inst.encode("utf-8")
+        nb = nonce.encode("utf-8")
+        return GW_AUTH_DOMAIN + u16_be(len(ib)) + ib + u16_be(32) + gw_pk + u64_be(ts_ms) + u16_be(len(nb)) + nb
+
+    ga_gw_pk = bytes.fromhex(ga["gw_pub_key_hex"])
+    ga_msg = build_ga_msg(ga["instance_id"], ga_gw_pk, ga["timestamp_ms"], ga["nonce"])
+    assert ga_msg.hex() == ga["message_hex"]
+    ga_pub = ed25519.Ed25519PublicKey.from_public_bytes(bytes.fromhex(ga["gw_identity_pub_hex"]))
+    ga_sig = bytes.fromhex(ga["signature_hex"])
+    ga_pub.verify(ga_sig, ga_msg)
+    bad_msgs = [
+        build_ga_msg(ga["instance_id"], ga_gw_pk, ga["timestamp_ms"], ga["nonce"] + "x"),
+        build_ga_msg(ga["instance_id"], ga_gw_pk, ga["timestamp_ms"] + 1, ga["nonce"]),
+        build_ga_msg(ga["instance_id"], bytes([ga_gw_pk[0] ^ 1]) + ga_gw_pk[1:], ga["timestamp_ms"], ga["nonce"]),
+        build_ga_msg(ga["instance_id"] + "_other", ga_gw_pk, ga["timestamp_ms"], ga["nonce"]),
+    ]
+    for bm in bad_msgs:
+        try:
+            ga_pub.verify(ga_sig, bm)
+            raise AssertionError("tampered gw_auth_pop must fail Ed25519 verify")
+        except InvalidSignature:
+            pass
 
     print("Python L1 golden vector verification: ALL PASSED")
     return 0

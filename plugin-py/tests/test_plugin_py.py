@@ -1726,5 +1726,133 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(run_mock.call_count, 2)
 
 
+    def test_devices_and_revoke_pop_refresh_without_mutating_config(self) -> None:
+        import urllib.error
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from hermes_flux_relay.cli import redact_secrets
+        from hermes_flux_relay.pkce import build_gw_auth_pop_message
+        from hermes_flux_relay.state import build_sidecar_env, ensure_gateway_identity, save_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "relay"
+            ident = ensure_gateway_identity(sdir, instance_id="inst_pop_py_1", gateway_addr="127.0.0.1:9119")
+            ident["control_plane_url"] = "https://saved-cp.example"
+            ident["pop_manifest_b64"] = "AQID"
+            ident["root_pub_key_hex"] = "aa" * 32
+            ident["session_token"] = "expired_sess_tok"
+            ident["gateway_token"] = "hf_gw_old.sig"
+            save_config(sdir, ident)
+            cfg_path = sdir / "config.json"
+            before_bytes = cfg_path.read_bytes()
+            before_mtime_ns = cfg_path.stat().st_mtime_ns
+
+            # build_sidecar_env prefers gateway_token over session_token and falls back
+            env_gw = build_sidecar_env(ident, gateway_addr="127.0.0.1:9119", state_dir=sdir)
+            self.assertEqual(env_gw["HERMES_RELAY_GATEWAY_TOKEN"], "hf_gw_old.sig")
+            only_sess = dict(ident)
+            del only_sess["gateway_token"]
+            env_sess = build_sidecar_env(only_sess, gateway_addr="127.0.0.1:9119", state_dir=sdir)
+            self.assertEqual(env_sess["HERMES_RELAY_GATEWAY_TOKEN"], "expired_sess_tok")
+
+            # Redaction masks hf_gw_ tokens
+            self.assertNotIn("hf_gw_secret123.sig456", redact_secrets("err hf_gw_secret123.sig456"))
+
+            calls: list[tuple[str, str, dict | None, dict | None]] = []
+            gw_id_pk = Ed25519PublicKey.from_public_bytes(bytes.fromhex(ident["gw_identity_pub_key_hex"]))
+
+            def fake_http(url: str, method: str = "GET", body=None, headers=None):
+                calls.append((method, url, body, headers))
+                if url.endswith("/v1/auth/gateway/token"):
+                    self.assertEqual(method, "POST")
+                    self.assertIsNone(headers)
+                    msg = build_gw_auth_pop_message(
+                        body["instanceId"],
+                        bytes.fromhex(body["gwPubKeyHex"]),
+                        body["timestampMs"],
+                        body["nonce"],
+                    )
+                    gw_id_pk.verify(bytes.fromhex(body["signatureHex"]), msg)
+                    return {"ok": True, "gatewayToken": "hf_gw_fresh.tok", "ttlSec": 3600}
+                if (headers or {}).get("Authorization") == "Bearer hf_gw_old.sig":
+                    raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+                self.assertEqual((headers or {}).get("Authorization"), "Bearer hf_gw_fresh.tok")
+                if url.endswith("/devices"):
+                    return {"devices": [{"deviceId": "d1"}]}
+                return {"ok": True, "deviceId": "d1"}
+
+            out_dev = io.StringIO()
+            rc_dev = run_cli(["--state-dir", str(sdir), "devices"], stdout=out_dev, http_json=fake_http)
+            self.assertEqual(rc_dev, 0)
+            self.assertEqual(json.loads(out_dev.getvalue()), {"devices": [{"deviceId": "d1"}]})
+            self.assertEqual(calls[0][1], "https://saved-cp.example/v1/instances/inst_pop_py_1/devices")
+            self.assertEqual(calls[1][1], "https://saved-cp.example/v1/auth/gateway/token")
+            self.assertEqual(calls[2][1], "https://saved-cp.example/v1/instances/inst_pop_py_1/devices")
+
+            # revoke with explicit --control-plane overrides saved URL
+            calls.clear()
+            out_rev = io.StringIO()
+            rc_rev = run_cli(
+                ["--control-plane", "https://override-cp.example", "--state-dir", str(sdir), "revoke", "--device-id", "d1"],
+                stdout=out_rev,
+                http_json=fake_http,
+            )
+            self.assertEqual(rc_rev, 0)
+            self.assertEqual(calls[0][1], "https://override-cp.example/v1/instances/inst_pop_py_1/devices/d1/revoke")
+            self.assertEqual(calls[1][1], "https://override-cp.example/v1/auth/gateway/token")
+            self.assertEqual(calls[2][1], "https://override-cp.example/v1/instances/inst_pop_py_1/devices/d1/revoke")
+
+            # config.json must NOT be modified (mtime and bytes identical)
+            self.assertEqual(cfg_path.read_bytes(), before_bytes)
+            self.assertEqual(cfg_path.stat().st_mtime_ns, before_mtime_ns)
+
+            # When /v1/auth/gateway/token returns 404, original 401 is re-raised
+            def fake_http_404_mint(url: str, method: str = "GET", body=None, headers=None):
+                if url.endswith("/v1/auth/gateway/token"):
+                    raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+                raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                run_cli(["--state-dir", str(sdir), "devices"], stdout=io.StringIO(), http_json=fake_http_404_mint)
+            self.assertEqual(ctx.exception.code, 401)
+
+    def test_up_and_login_persist_gateway_token_when_returned(self) -> None:
+        from hermes_flux_relay.state import load_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "relay-up"
+            fake_gw = mock.patch(
+                "hermes_flux_relay.cli.discover_gateway_addr",
+                return_value="127.0.0.1:9119",
+            )
+            fake_inst = mock.patch(
+                "hermes_flux_relay.cli.probe_gateway_install_id",
+                return_value="inst_local_12345678",
+            )
+
+            def fake_up_http(url: str, method: str = "GET", body=None, headers=None):
+                return {
+                    "ok": True,
+                    "instanceId": "inst_up_gt_1",
+                    "rootPubKeyHex": "aa" * 32,
+                    "popManifestB64": "AQID",
+                    "sessionToken": "sess_up_tok",
+                    "gatewayToken": "hf_gw_up_payload.sig",
+                }
+
+            out = io.StringIO()
+            with fake_gw, fake_inst:
+                rc = run_cli(
+                    ["--control-plane", "https://cp.example", "--state-dir", str(sdir), "up", "--auth-key-stdin", "--no-install-plugin"],
+                    stdin=io.StringIO("hf_pre_abc123\n"),
+                    stdout=out,
+                    http_json=fake_up_http,
+                )
+            self.assertEqual(rc, 0)
+            self.assertNotIn("hf_gw_up_payload", out.getvalue())
+            saved = load_config(sdir)
+            self.assertEqual(saved["gateway_token"], "hf_gw_up_payload.sig")
+            self.assertEqual(saved["session_token"], "sess_up_tok")
+
+
 if __name__ == "__main__":
     unittest.main()

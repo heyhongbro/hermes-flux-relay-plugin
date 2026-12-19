@@ -524,8 +524,9 @@ def build_sidecar_env(
     }
     if state_dir is not None:
         env["HERMES_RELAY_STATE_DIR"] = str(state_dir)
-    if cfg.get("session_token"):
-        env["HERMES_RELAY_GATEWAY_TOKEN"] = str(cfg["session_token"])
+    gw_tok = cfg.get("gateway_token") or cfg.get("session_token")
+    if gw_tok:
+        env["HERMES_RELAY_GATEWAY_TOKEN"] = str(gw_tok)
     if insecure_ws_test:
         env["HERMES_RELAY_INSECURE_WS_TEST"] = "1"
     pref_pop = os.environ.get("HERMES_RELAY_PREFERRED_POP", "").strip() or str(cfg.get("preferred_pop") or "").strip()
