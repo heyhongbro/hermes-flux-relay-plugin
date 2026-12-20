@@ -9,9 +9,9 @@ use hermes_relay_protocol::{
     prologue::{encode_prologue, PrologueFields},
     wire::{
         decode_length_prefixed, encode_length_prefixed, substream_frame, tunnel_frame,
-        CmdMigratePop, CmdReprobeNow, CmdUpdatePolicy, ControlCommand, DelegatedSigningKey,
-        HttpReqHead, PingPong, PopEndpoint, PopManifest, SignedEnvelope, SubstreamFrame,
-        TunnelFrame,
+        ClientDisconnect, CmdMigratePop, CmdReprobeNow, CmdUpdatePolicy, ControlCommand,
+        DelegatedSigningKey, HttpReqHead, PingPong, PopEndpoint, PopManifest, SignedEnvelope,
+        SubstreamFrame, TunnelFrame,
     },
     DOMAIN_CONTROL_CMD, DOMAIN_GW_AUTH, DOMAIN_POP_MANIFEST, DOMAIN_RUNTIME_POLICY,
     MAX_NOISE_PLAINTEXT_LEN, WS_CLOSE_AUTH_FAILED, WS_CLOSE_CREDIT_VIOLATION,
@@ -28,6 +28,7 @@ struct Vectors {
     signed_envelope_ed25519: SignedEnvVec,
     pkce_and_pop: PkceVec,
     gw_auth_pop: GwAuthPopVec,
+    client_disconnect_wire: ClientDisconnectVec,
 }
 
 #[derive(Deserialize)]
@@ -118,6 +119,15 @@ struct PkceVec {
     code_challenge: String,
     gw_identity_pub_hex: String,
     pop_signature_hex: String,
+}
+
+#[derive(Deserialize)]
+struct ClientDisconnectVec {
+    client_id: String,
+    close_code: u32,
+    reason: String,
+    inner_hex: String,
+    tunnel_frame_hex: String,
 }
 
 fn hex32(s: &str) -> [u8; 32] {
@@ -332,6 +342,36 @@ fn l1_golden_vectors_and_negative_guards() {
         })),
     };
     assert_eq!(TunnelFrame::decode(tf.encode_to_vec().as_slice()).unwrap(), tf);
+
+    // 9b. ClientDisconnect (tag 19 -> 2-byte varint 0x9a 0x01) golden vector & N-1 unknown tag ignore
+    let cd_vec = &v.client_disconnect_wire;
+    let cd_msg = ClientDisconnect {
+        close_code: cd_vec.close_code,
+        reason: cd_vec.reason.clone(),
+    };
+    assert_eq!(hex::encode(cd_msg.encode_to_vec()), cd_vec.inner_hex);
+    let cd_tf = TunnelFrame {
+        version: 1,
+        client_id: cd_vec.client_id.clone(),
+        transport_epoch: 0,
+        body: Some(tunnel_frame::Body::ClientDisconnect(cd_msg)),
+    };
+    let cd_tf_bytes = cd_tf.encode_to_vec();
+    assert_eq!(hex::encode(&cd_tf_bytes), cd_vec.tunnel_frame_hex);
+    assert_eq!(TunnelFrame::decode(cd_tf_bytes.as_slice()).unwrap(), cd_tf);
+
+    // Simulate an N-1 Sidecar receiving a future unknown TunnelFrame.body tag (tag 29 -> 0xea 0x01)
+    let mut future_frame_bytes = TunnelFrame {
+        version: 1,
+        client_id: "cli_future".into(),
+        transport_epoch: 0,
+        body: None,
+    }
+    .encode_to_vec();
+    future_frame_bytes.extend_from_slice(&[0xea, 0x01, 0x02, 0x08, 0x01]);
+    let decoded_future = TunnelFrame::decode(future_frame_bytes.as_slice()).unwrap();
+    assert_eq!(decoded_future.client_id, "cli_future");
+    assert_eq!(decoded_future.body, None);
 
     let sf = SubstreamFrame {
         payload: Some(substream_frame::Payload::HttpReqHead(HttpReqHead {

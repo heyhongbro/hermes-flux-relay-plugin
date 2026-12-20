@@ -710,6 +710,18 @@ enum ClientSessionState {
     },
 }
 
+fn teardown_session_state(state: ClientSessionState) {
+    if let ClientSessionState::Active {
+        streams,
+        send_credit_notify,
+        ..
+    } = state
+    {
+        streams.clear();
+        send_credit_notify.notify_waiters();
+    }
+}
+
 pub struct SidecarHandle {
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     events_rx: Mutex<Option<mpsc::UnboundedReceiver<SidecarEvent>>>,
@@ -1351,11 +1363,23 @@ async fn start_sidecar_with_policy_cookies_and_auth(
                                                     warn!(error = %e, "failed to persist revoked device");
                                                 }
                                                 cookie_jars.evict(&pk);
-                                                let mut map = sessions.write().await;
-                                                map.retain(|_, st| match st {
-                                                    ClientSessionState::AwaitingMsg1 { expected_client_pub_key, .. } => *expected_client_pub_key != pk,
-                                                    ClientSessionState::Active { client_pub_key, .. } => *client_pub_key != pk,
-                                                });
+                                                let evicted: Vec<ClientSessionState> = {
+                                                    let mut map = sessions.write().await;
+                                                    let keys: Vec<String> = map
+                                                        .iter()
+                                                        .filter_map(|(k, st)| {
+                                                            let matched = match st {
+                                                                ClientSessionState::AwaitingMsg1 { expected_client_pub_key, .. } => *expected_client_pub_key == pk,
+                                                                ClientSessionState::Active { client_pub_key, .. } => *client_pub_key == pk,
+                                                            };
+                                                            matched.then(|| k.clone())
+                                                        })
+                                                        .collect();
+                                                    keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+                                                };
+                                                for st in evicted {
+                                                    teardown_session_state(st);
+                                                }
                                                 let _ = events_tx.send(SidecarEvent::ClientRevoked { client_pub_key: pk });
                                             }
                                         }
@@ -1464,13 +1488,33 @@ async fn start_sidecar_with_policy_cookies_and_auth(
                                             Ok(Ok(newly_revoked)) => {
                                                 last_on_demand_sync_failed_at = None;
                                                 if !newly_revoked.is_empty() {
-                                                    let mut map = sessions.write().await;
+                                                    let evicted: Vec<ClientSessionState> = {
+                                                        let mut map = sessions.write().await;
+                                                        let mut out = Vec::new();
+                                                        for pk in &newly_revoked {
+                                                            cookie_jars.evict(pk);
+                                                            let keys: Vec<String> = map
+                                                                .iter()
+                                                                .filter_map(|(k, st)| {
+                                                                    let matched = match st {
+                                                                        ClientSessionState::AwaitingMsg1 { expected_client_pub_key, .. } => expected_client_pub_key == pk,
+                                                                        ClientSessionState::Active { client_pub_key, .. } => client_pub_key == pk,
+                                                                    };
+                                                                    matched.then(|| k.clone())
+                                                                })
+                                                                .collect();
+                                                            for k in keys {
+                                                                if let Some(st) = map.remove(&k) {
+                                                                    out.push(st);
+                                                                }
+                                                            }
+                                                        }
+                                                        out
+                                                    };
+                                                    for st in evicted {
+                                                        teardown_session_state(st);
+                                                    }
                                                     for pk in newly_revoked {
-                                                        cookie_jars.evict(&pk);
-                                                        map.retain(|_, st| match st {
-                                                            ClientSessionState::AwaitingMsg1 { expected_client_pub_key, .. } => *expected_client_pub_key != pk,
-                                                            ClientSessionState::Active { client_pub_key, .. } => *client_pub_key != pk,
-                                                        });
                                                         let _ = events_tx.send(SidecarEvent::ClientRevoked { client_pub_key: pk });
                                                     }
                                                 }
@@ -1544,7 +1588,7 @@ async fn start_sidecar_with_policy_cookies_and_auth(
                                 &prologue,
                                 None,
                             );
-                            sessions.write().await.insert(
+                            let prev = sessions.write().await.insert(
                                 cid,
                                 ClientSessionState::AwaitingMsg1 {
                                     expected_client_pub_key: client_pk,
@@ -1553,6 +1597,9 @@ async fn start_sidecar_with_policy_cookies_and_auth(
                                     credit_announced: false,
                                 },
                             );
+                            if let Some(old) = prev {
+                                teardown_session_state(old);
+                            }
                         }
                         Some(Body::SessionCredit(sc)) => {
                             let now_credit = tokio::time::Instant::now();
@@ -1624,6 +1671,13 @@ async fn start_sidecar_with_policy_cookies_and_auth(
                                 }
                             }
                         }
+                        Some(Body::ClientDisconnect(_)) => {
+                            let cid = frame.client_id;
+                            let removed = sessions.write().await.remove(&cid);
+                            if let Some(st) = removed {
+                                teardown_session_state(st);
+                            }
+                        }
                         Some(Body::NoiseData(nd)) => {
                             let cid = frame.client_id.clone();
                             // Fast path: read-lock only for active sessions (no write-lock remove/reinsert churn).
@@ -1655,12 +1709,18 @@ async fn start_sidecar_with_policy_cookies_and_auth(
                                                     client_id = %cid,
                                                     "client inbound_tx wedged/closed; tearing down session to prevent Noise AEAD nonce desync"
                                                 );
-                                                sessions.write().await.remove(&cid);
+                                                let removed = sessions.write().await.remove(&cid);
+                                                if let Some(st) = removed {
+                                                    teardown_session_state(st);
+                                                }
                                             }
                                         }
                                     }
                                     Err(mpsc::error::TrySendError::Closed(_)) => {
-                                        sessions.write().await.remove(&cid);
+                                        let removed = sessions.write().await.remove(&cid);
+                                        if let Some(st) = removed {
+                                            teardown_session_state(st);
+                                        }
                                     }
                                 }
                                 continue;
@@ -1751,17 +1811,23 @@ async fn start_sidecar_with_policy_cookies_and_auth(
                                     );
                                     mux.set_throttled(th, rc, rw);
                                     // Evict any prior stale/zombie session for the same authenticated client_pub_key
-                                    // (POP does not notify Sidecar on client disconnect, so reconnects otherwise leak tasks).
-                                    map.retain(|existing_cid, st| {
-                                        if existing_cid == &cid {
-                                            return false;
-                                        }
-                                        !matches!(
-                                            st,
-                                            ClientSessionState::Active { client_pub_key, .. }
-                                                if *client_pub_key == remote_static
-                                        )
-                                    });
+                                    // or matching cid, tearing down all active substreams after releasing write lock.
+                                    let evicted_keys: Vec<String> = map
+                                        .iter()
+                                        .filter_map(|(existing_cid, st)| {
+                                            let matched = existing_cid == &cid
+                                                || matches!(
+                                                    st,
+                                                    ClientSessionState::Active { client_pub_key, .. }
+                                                        if *client_pub_key == remote_static
+                                                );
+                                            matched.then(|| existing_cid.clone())
+                                        })
+                                        .collect();
+                                    let evicted: Vec<ClientSessionState> = evicted_keys
+                                        .into_iter()
+                                        .filter_map(|k| map.remove(&k))
+                                        .collect();
                                     map.insert(
                                         cid.clone(),
                                         ClientSessionState::Active {
@@ -1774,6 +1840,10 @@ async fn start_sidecar_with_policy_cookies_and_auth(
                                             credit_tracker,
                                         },
                                     );
+                                    drop(map);
+                                    for st in evicted {
+                                        teardown_session_state(st);
+                                    }
                                     let _ = events_tx.send(SidecarEvent::ClientConnected {
                                         client_id: cid,
                                         client_pub_key: remote_static,
@@ -1817,7 +1887,10 @@ async fn start_sidecar_with_policy_cookies_and_auth(
                                         .await
                                         .is_err()
                                         {
-                                            sessions.write().await.remove(&cid);
+                                            let removed = sessions.write().await.remove(&cid);
+                                            if let Some(st) = removed {
+                                                teardown_session_state(st);
+                                            }
                                         }
                                     }
                                 }
@@ -1827,6 +1900,16 @@ async fn start_sidecar_with_policy_cookies_and_auth(
                     }
                 }
             }
+        }
+        // Drain all active sessions explicitly because SidecarHandle holds an Arc clone to `sessions`.
+        let drained_sessions: Vec<ClientSessionState> = sessions
+            .write()
+            .await
+            .drain()
+            .map(|(_, st)| st)
+            .collect();
+        for st in drained_sessions {
+            teardown_session_state(st);
         }
         writer_task.abort();
         if let Some(reason) = disconnect_reason {
@@ -2065,6 +2148,7 @@ fn spawn_client_session(
                 }
             }
         }
+        streams_in.clear();
         let _ = session_close_tx.send(());
     });
 
@@ -2346,13 +2430,20 @@ fn spawn_client_session(
             }
         }
 
-        let mut map = sessions.write().await;
-        let should_remove = matches!(
-            map.get(&cid_in),
-            Some(ClientSessionState::Active { send_credit: sc, .. }) if Arc::ptr_eq(sc, &send_credit)
-        );
-        if should_remove {
-            map.remove(&cid_in);
+        let removed = {
+            let mut map = sessions.write().await;
+            let should_remove = matches!(
+                map.get(&cid_in),
+                Some(ClientSessionState::Active { send_credit: sc, .. }) if Arc::ptr_eq(sc, &send_credit)
+            );
+            if should_remove {
+                map.remove(&cid_in)
+            } else {
+                None
+            }
+        };
+        if let Some(st) = removed {
+            teardown_session_state(st);
         }
     });
 

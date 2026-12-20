@@ -675,6 +675,18 @@ impl StreamDispatchTable {
         self.kinds.lock().expect("kinds").remove(&stream_id);
     }
 
+    /// Drains all active substream entries and signals cancellation after releasing all locks.
+    pub fn clear(&self) {
+        let drained_streams = std::mem::take(&mut *self.streams.lock().expect("streams"));
+        let drained_cancels = std::mem::take(&mut *self.cancels.lock().expect("cancels"));
+        let drained_kinds = std::mem::take(&mut *self.kinds.lock().expect("kinds"));
+        for (_, cancel_tx) in drained_cancels {
+            let _ = cancel_tx.send(true);
+        }
+        drop(drained_streams);
+        drop(drained_kinds);
+    }
+
     pub fn active_count(&self) -> usize {
         let s = self.streams.lock().expect("streams").len();
         let c = self.cancels.lock().expect("cancels").len();
@@ -693,5 +705,28 @@ impl StreamDispatchTable {
                 | Some(Payload::WsFrame(_))
                 | Some(Payload::WsClose(_))
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_dispatch_table_clear_cancels_and_resets_count() {
+        let table = StreamDispatchTable::default();
+        let (tx1, _rx1) = mpsc::channel(1);
+        let (tx2, _rx2) = mpsc::channel(1);
+        let cancel1 = table.insert_with_cancel(1, tx1);
+        let cancel2 = table.insert_with_cancel(2, tx2);
+        table.set_high_priority(1, true);
+        table.close_inbound(2); // keep stream 2 cancel-only (post-FIN HTTP req)
+        assert_eq!(table.active_count(), 2);
+
+        table.clear();
+        assert_eq!(table.active_count(), 0);
+        assert!(table.get(1).is_none());
+        assert!(*cancel1.borrow());
+        assert!(*cancel2.borrow());
     }
 }

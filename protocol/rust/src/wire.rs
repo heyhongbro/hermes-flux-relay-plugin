@@ -155,7 +155,7 @@ pub struct TunnelFrame {
     pub client_id: String,
     #[prost(uint64, tag = "3")]
     pub transport_epoch: u64,
-    #[prost(oneof = "tunnel_frame::Body", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18")]
+    #[prost(oneof = "tunnel_frame::Body", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19")]
     pub body: Option<tunnel_frame::Body>,
 }
 
@@ -182,6 +182,8 @@ pub mod tunnel_frame {
         CmdEnvelope(SignedEnvelope),
         #[prost(message, tag = "18")]
         PingPong(PingPong),
+        #[prost(message, tag = "19")]
+        ClientDisconnect(ClientDisconnect),
     }
 }
 
@@ -257,6 +259,14 @@ pub struct PingPong {
     pub nonce: u64,
     #[prost(uint64, tag = "3")]
     pub timestamp_ms: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ClientDisconnect {
+    #[prost(uint32, tag = "1")]
+    pub close_code: u32,
+    #[prost(string, tag = "2")]
+    pub reason: String,
 }
 
 #[derive(Clone, PartialEq, Message)]

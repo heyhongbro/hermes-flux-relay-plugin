@@ -20,6 +20,7 @@ message TunnelFrame {
     QuotaState quota_state = 16;
     SignedEnvelope cmd_envelope = 17;
     PingPong ping_pong = 18;
+    ClientDisconnect client_disconnect = 19;
   }
 }
 
@@ -70,6 +71,13 @@ message PingPong {
   bool is_pong = 1;
   uint64 nonce = 2;
   uint64 timestamp_ms = 3;
+}
+
+// POP-synthesized FIFO data-lane terminal notification emitted to Gateway Sidecar
+// after a client's outer WSS carrier disconnects and all in-flight uplink frames drain.
+message ClientDisconnect {
+  uint32 close_code = 1;
+  string reason = 2;
 }
 
 // Inner typed Yamux substream frame (length-prefixed: u32_be(len) || SubstreamFrame).

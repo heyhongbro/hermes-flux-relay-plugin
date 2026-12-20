@@ -244,6 +244,23 @@ test('L1: PingPong & PopEndpoint proto3 wire parity matches Rust prost', () => {
   ]);
   assert.ok(epBytes.includes(Buffer.from('cn-east', 'utf8')));
   assert.ok(epBytes.includes(Buffer.from('pin-cn-1', 'utf8')));
+
+  const cd = V.client_disconnect_wire;
+  const cdInner = Buffer.concat([
+    encodeProtoFieldVarint(1, cd.close_code),
+    encodeProtoFieldString(2, cd.reason),
+  ]);
+  assert.equal(cdInner.toString('hex'), cd.inner_hex);
+  const tag19 = encodeVarint((19n << 3n) | 2n);
+  assert.equal(tag19.toString('hex'), '9a01');
+  const cdFrame = Buffer.concat([
+    encodeProtoFieldVarint(1, 1),
+    encodeProtoFieldString(2, cd.client_id),
+    tag19,
+    encodeVarint(cdInner.length),
+    cdInner,
+  ]);
+  assert.equal(cdFrame.toString('hex'), cd.tunnel_frame_hex);
 });
 
 test('L1: SignedEnvelope Ed25519 verify-before-decode & tamper rejection', async () => {

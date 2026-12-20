@@ -137,6 +137,27 @@ def main() -> int:
     ])
     assert b"cn-east" in ep_bytes and b"pin-cn-1" in ep_bytes
 
+    cd = v["client_disconnect_wire"]
+    cd_inner = (
+        encode_varint((1 << 3) | 0) + encode_varint(cd["close_code"])
+        + encode_varint((2 << 3) | 2)
+        + encode_varint(len(cd["reason"].encode("utf-8")))
+        + cd["reason"].encode("utf-8")
+    )
+    assert cd_inner.hex() == cd["inner_hex"]
+    cd_tag = encode_varint((19 << 3) | 2)
+    assert cd_tag.hex() == "9a01", f"tag 19 must be 2-byte varint 9a01, got {cd_tag.hex()}"
+    cd_tf = (
+        encode_varint((1 << 3) | 0) + encode_varint(1)
+        + encode_varint((2 << 3) | 2)
+        + encode_varint(len(cd["client_id"].encode("utf-8")))
+        + cd["client_id"].encode("utf-8")
+        + cd_tag
+        + encode_varint(len(cd_inner))
+        + cd_inner
+    )
+    assert cd_tf.hex() == cd["tunnel_frame_hex"]
+
     # 4. SignedEnvelope Ed25519 + tamper fail
     se = v["signed_envelope_ed25519"]
     pub = ed25519.Ed25519PublicKey.from_public_bytes(bytes.fromhex(se["ed25519_pub_hex"]))

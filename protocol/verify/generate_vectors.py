@@ -33,6 +33,33 @@ def u64_be(n: int) -> bytes:
     return struct.pack(">Q", n)
 
 
+def encode_varint(val: int) -> bytes:
+    out = bytearray()
+    while val >= 0x80:
+        out.append((val & 0x7F) | 0x80)
+        val >>= 7
+    out.append(val)
+    return bytes(out)
+
+
+def encode_proto_uint(field_num: int, val: int) -> bytes:
+    if val == 0:
+        return b""
+    return encode_varint((field_num << 3) | 0) + encode_varint(val)
+
+
+def encode_proto_bytes(field_num: int, raw: bytes) -> bytes:
+    if not raw:
+        return b""
+    return encode_varint((field_num << 3) | 2) + encode_varint(len(raw)) + raw
+
+
+def encode_proto_str(field_num: int, text: str) -> bytes:
+    if not text:
+        return b""
+    return encode_proto_bytes(field_num, text.encode("utf-8"))
+
+
 def encode_prologue(
     version: str,
     instance_id: str,
@@ -243,6 +270,18 @@ def main() -> None:
     )
     gw_auth_sig = ed_priv.sign(gw_auth_msg)
 
+    cd_client_id = "cli_1"
+    cd_close_code = 1000
+    cd_reason = "CLIENT_DISCONNECTED"
+    cd_inner = encode_proto_uint(1, cd_close_code) + encode_proto_str(2, cd_reason)
+    cd_frame = (
+        encode_proto_uint(1, 1)
+        + encode_proto_str(2, cd_client_id)
+        + encode_varint((19 << 3) | 2)
+        + encode_varint(len(cd_inner))
+        + cd_inner
+    )
+
     vectors = {
         "spec_version": "0.1.0",
         "prologue_canonical": {
@@ -332,6 +371,13 @@ def main() -> None:
             "nonce": gw_auth_nonce,
             "message_hex": gw_auth_msg.hex(),
             "signature_hex": gw_auth_sig.hex(),
+        },
+        "client_disconnect_wire": {
+            "client_id": cd_client_id,
+            "close_code": cd_close_code,
+            "reason": cd_reason,
+            "inner_hex": cd_inner.hex(),
+            "tunnel_frame_hex": cd_frame.hex(),
         },
     }
 
