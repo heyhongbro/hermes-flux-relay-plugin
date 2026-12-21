@@ -670,7 +670,7 @@ class PluginPyTests(unittest.TestCase):
         pkg_yaml = (py_root / "hermes_flux_relay" / "plugin.yaml").read_text(encoding="utf-8")
         self.assertEqual(root_yaml, py_yaml)
         self.assertEqual(root_yaml, pkg_yaml)
-        self.assertIn('version: "0.1.10"', root_yaml)
+        self.assertIn('version: "0.1.11-pre.1"', root_yaml)
         self.assertIn('"cryptography>=42.0.0,<60.0.0"', root_yaml)
         self.assertNotIn("entry_point:", root_yaml)
         self.assertIn("name: HERMES_RELAY_CONTROL_PLANE_URL", root_yaml)
@@ -754,7 +754,7 @@ class PluginPyTests(unittest.TestCase):
                         rc = cli_cmds["relay"]["handler_fn"](parsed)
                     self.assertEqual(rc, 0)
                     payload = json.loads(out_buf.getvalue())
-                    self.assertEqual(payload["version"], "0.1.10")
+                    self.assertEqual(payload["version"], "0.1.11-pre.1")
 
                     parsed_help = top.parse_args(["relay"])
                     help_buf = io.StringIO()
@@ -821,7 +821,7 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(rc_s, 0)
             st = json.loads(out_status.getvalue())
             self.assertTrue(st["pluginInstalled"])
-            self.assertEqual(st["version"], "0.1.10")
+            self.assertEqual(st["version"], "0.1.11-pre.1")
 
             out_uninst = io.StringIO()
             with mock.patch("hermes_flux_relay.plugin_install.find_hermes_cli", return_value=str(fake_cli)):
