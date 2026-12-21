@@ -51,9 +51,9 @@ Once installed and enabled, manage pairing and relay status with `hermes relay <
 ### Option 3: Standalone CLI (`uv` / `pipx`)
 
 ```bash
-pipx install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v0.1.10/hermes_flux_relay-0.1.10-py3-none-any.whl
+pipx install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v0.1.11/hermes_flux_relay-0.1.11-py3-none-any.whl
 # or with uv:
-uv tool install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v0.1.10/hermes_flux_relay-0.1.10-py3-none-any.whl
+uv tool install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v0.1.11/hermes_flux_relay-0.1.11-py3-none-any.whl
 ```
 
 ## Quick Start

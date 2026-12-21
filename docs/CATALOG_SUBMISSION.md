@@ -17,7 +17,7 @@ tier: community
 category: platform
 requires_hermes: ">=0.21.6"
 docs_url: https://github.com/heyhongbro/hermes-flux-relay-plugin#readme
-version: "0.1.10"
+version: "0.1.11"
 platforms:
   - linux
   - macos
