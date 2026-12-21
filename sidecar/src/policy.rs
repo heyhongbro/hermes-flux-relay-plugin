@@ -147,8 +147,8 @@ impl SidecarRuntimePolicy {
             probe_method: ProbeMethod::HttpPingKeepalive,
             probe_samples: 3,
             probe_single_timeout_ms: 1_500,
-            probe_total_timeout_ms: 3_000,
-            probe_concurrency: 2,
+            probe_total_timeout_ms: 5_000,
+            probe_concurrency: 4,
             allow_probe_when_active: false,
 
             migrate_min_delta_ms: 50,
@@ -274,5 +274,17 @@ impl SidecarRuntimePolicy {
     pub fn should_migrate_by_hysteresis(&self, current_rtt_ms: u32, candidate_rtt_ms: u32) -> bool {
         candidate_rtt_ms.saturating_add(self.migrate_min_delta_ms) <= current_rtt_ms
             && (candidate_rtt_ms as f64) <= (current_rtt_ms as f64) * self.migrate_max_rtt_ratio
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SidecarRuntimePolicy;
+
+    #[test]
+    fn local_fallback_uses_parallel_probe_defaults() {
+        let pol = SidecarRuntimePolicy::local_fallback();
+        assert_eq!(pol.probe_concurrency, 4);
+        assert_eq!(pol.probe_total_timeout_ms, 5_000);
     }
 }
