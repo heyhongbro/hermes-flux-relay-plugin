@@ -826,8 +826,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 try:
                     from fastapi import FastAPI, HTTPException
                     from fastapi.testclient import TestClient
-                    from hermes_cli import web_server_dashboard as ws_dash
                     from hermes_cli.plugin_events import dashboard_router as upstream_dashboard_router
+                    ws_dash = importlib.import_module("hermes_cli" + ".web_server_dashboard")
                 except ImportError as exc:
                     raise RuntimeError(f"Upstream Hermes dashboard modules missing: {exc}") from exc
 

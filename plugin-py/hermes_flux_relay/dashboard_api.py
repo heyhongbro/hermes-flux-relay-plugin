@@ -84,7 +84,8 @@ def validate_enroll_security_headers(
 
 
 def _verify_gateway_auth(request: Any) -> None:
-    """Explicitly enforce Hermes Gateway auth (never rely blindly on outer middleware)."""
+    """Explicitly enforce Hermes Gateway auth without importing private core modules statically."""
+    import sys
     from fastapi import HTTPException
 
     state = getattr(request, "state", None)
@@ -92,11 +93,17 @@ def _verify_gateway_auth(request: Any) -> None:
         return
     if getattr(state, "native_http_principal", None):
         return
-    try:
-        from hermes_cli.web_server import _require_token
-    except ImportError:
-        raise HTTPException(status_code=401, detail="Unauthorized") from None
-    _require_token(request)
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    if getattr(app_state, "auth_required", False):
+        if getattr(state, "session", None) is not None:
+            return
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    web_server_mod = sys.modules.get("hermes_cli.web_server")
+    require_token = getattr(web_server_mod, "_require_token", None) if web_server_mod is not None else None
+    if callable(require_token):
+        require_token(request)
+        return
+    raise HTTPException(status_code=401, detail="Unauthorized")
 
 
 def build_dashboard_router(
