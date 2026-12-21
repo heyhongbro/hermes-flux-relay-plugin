@@ -835,7 +835,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 dash_state_dir.mkdir(parents=True, exist_ok=True)
                 dash_env = dict(env)
                 dash_env["HERMES_RELAY_STATE_DIR"] = str(dash_state_dir)
-                dash_env["HERMES_RELAY_CONTROL_PLANE_URL"] = cp_url
+                dash_env["HERMES_RELAY_CONTROL_PLANE_URL"] = f"http://{cp_addr}"
                 dash_env["HERMES_RELAY_PINNED_ROOT_VK_HEX"] = state.root_vk_hex
 
                 with mock.patch.dict(os.environ, dash_env, clear=True):
