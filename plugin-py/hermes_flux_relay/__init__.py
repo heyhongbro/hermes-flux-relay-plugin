@@ -31,6 +31,7 @@ from .state import (
     GatewayDiscoveryError,
     build_sidecar_env,
     clear_sidecar_pid_record,
+    config_file_lock,
     config_path,
     default_state_dir,
     discover_gateway_addr,
@@ -85,7 +86,8 @@ class SidecarLifecycleManager:
         self._stale_upgrade_interval_sec: float = max(0.0, float(stale_upgrade_interval_sec))
         self._startup_ctx: Dict[str, Any] = {}
         self._config_exists: bool = False
-        self._config_mtime_ns: Optional[int] = None
+        self._config_stat_sig: Optional[tuple[int, int, int]] = None
+        self._active_enrollment_fingerprint: Optional[tuple[str, ...]] = None
         self._watch_interval_sec = watch_interval_sec
         self._watch_stop = threading.Event()
         self._watch_thread: Optional[threading.Thread] = None
@@ -147,29 +149,47 @@ class SidecarLifecycleManager:
             probe_status_fn=self._probe_status_fn,
         )
 
+    @staticmethod
+    def _enrollment_fingerprint(saved_cfg: Dict[str, Any]) -> tuple[str, ...]:
+        return (
+            str(saved_cfg.get("instance_id") or ""),
+            str(saved_cfg.get("pop_manifest_b64") or ""),
+            str(saved_cfg.get("gateway_token") or ""),
+            str(saved_cfg.get("session_token") or ""),
+            str(saved_cfg.get("control_plane_url") or ""),
+            str(saved_cfg.get("root_pub_key_hex") or ""),
+            str(saved_cfg.get("gw_pub_key_hex") or ""),
+            str(saved_cfg.get("gw_identity_pub_key_hex") or ""),
+            str(saved_cfg.get("gateway_addr") or ""),
+            str(saved_cfg.get("preferred_pop") or ""),
+            str(saved_cfg.get("preferred_region") or ""),
+        )
+
     def _record_config_stat(self, state_dir: Path) -> None:
         cfg_file = config_path(state_dir)
         if not cfg_file.exists():
             self._config_exists = False
-            self._config_mtime_ns = None
+            self._config_stat_sig = None
             return
         self._config_exists = True
         try:
-            self._config_mtime_ns = cfg_file.stat().st_mtime_ns
+            st = cfg_file.stat()
+            self._config_stat_sig = (int(st.st_mtime_ns), int(st.st_size), int(getattr(st, "st_ino", 0)))
         except OSError:
-            self._config_mtime_ns = None
+            self._config_stat_sig = None
 
     def config_changed(self) -> bool:
-        """Returns True if config.json appeared or its mtime changed since startup."""
+        """Returns True if config.json appeared, disappeared, or its stat signature changed."""
         state_dir = self._resolve_state_dir(self._startup_ctx)
         cfg_file = config_path(state_dir)
         if not cfg_file.exists():
-            return False
+            return self._config_exists
         try:
-            mtime_ns = cfg_file.stat().st_mtime_ns
+            st = cfg_file.stat()
+            sig = (int(st.st_mtime_ns), int(st.st_size), int(getattr(st, "st_ino", 0)))
         except OSError:
             return False
-        return (not self._config_exists) or (self._config_mtime_ns != mtime_ns)
+        return (not self._config_exists) or (self._config_stat_sig != sig)
 
     def _start_sidecar_locked(
         self,
@@ -200,13 +220,15 @@ class SidecarLifecycleManager:
         gateway_addr = self._resolve_gateway_addr(cfg, saved_cfg)
         if self._is_enrolled(saved_cfg):
             if saved_cfg.get("gateway_addr") != gateway_addr:
-                updated_cfg = dict(saved_cfg)
-                updated_cfg["gateway_addr"] = gateway_addr
-                try:
-                    save_config(state_dir, updated_cfg)
-                except OSError:
-                    pass
-                saved_cfg = updated_cfg
+                with config_file_lock(state_dir):
+                    latest = load_config(state_dir)
+                    if self._is_enrolled(latest) and latest.get("instance_id") == saved_cfg.get("instance_id"):
+                        latest["gateway_addr"] = gateway_addr
+                        try:
+                            save_config(state_dir, latest)
+                        except OSError:
+                            pass
+                        saved_cfg = latest
             try:
                 env.update(
                     build_sidecar_env(
@@ -254,8 +276,74 @@ class SidecarLifecycleManager:
             except OSError:
                 pass
         self._stderr_tail = start_stderr_drain_thread(self._proc)
+        self._active_enrollment_fingerprint = (
+            self._enrollment_fingerprint(saved_cfg) if self._is_enrolled(saved_cfg) else None
+        )
         self._record_config_stat(state_dir)
         return self._proc
+
+    def reload_on_config_change(self) -> bool:
+        """Reloads or stops a running sidecar when config.json enrollment fingerprint changes."""
+        with self._lock:
+            if self._stopped or not self.is_running():
+                return False
+            if not self.config_changed():
+                return False
+            cfg_snapshot = dict(self._startup_ctx)
+            state_dir = self._resolve_state_dir(cfg_snapshot)
+            prev_fp = self._active_enrollment_fingerprint
+
+        with config_file_lock(state_dir):
+            saved_cfg = load_config(state_dir)
+            self._record_config_stat(state_dir)
+
+        enrolled = self._is_enrolled(saved_cfg)
+        next_fp = self._enrollment_fingerprint(saved_cfg) if enrolled else None
+        if enrolled and next_fp == prev_fp:
+            return False
+
+        with self._lock:
+            if self._stopped:
+                return False
+            old_proc = self._proc
+            old_pid = self._proc_pid
+            old_state_dir = self._proc_state_dir
+            self._proc = None
+            self._proc_pid = None
+            self._proc_state_dir = None
+            self._active_enrollment_fingerprint = None
+
+        if old_proc is not None:
+            stdin_pipe = getattr(old_proc, "stdin", None)
+            if stdin_pipe is not None and hasattr(stdin_pipe, "close"):
+                try:
+                    stdin_pipe.close()
+                except OSError:
+                    pass
+            if old_proc.poll() is None:
+                old_proc.terminate()
+                try:
+                    old_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    old_proc.kill()
+                    old_proc.wait(timeout=2)
+            _close_proc_pipes(old_proc)
+        if old_state_dir is not None and old_pid is not None:
+            clear_sidecar_pid_record(old_state_dir, expected_pid=old_pid)
+
+        if not enrolled:
+            self._notify_running_change(False)
+            return False
+
+        spawned = False
+        with self._lock:
+            if self._stopped:
+                return False
+            self._start_sidecar_locked(cfg_snapshot, saved_cfg, state_dir)
+            spawned = True
+        if spawned:
+            self._notify_running_change(True)
+        return spawned
 
     def _try_upgrade_stale_sidecar(self) -> bool:
         """Attempts background download of v{PLUGIN_VERSION} sidecar and swaps once verified."""
@@ -348,7 +436,13 @@ class SidecarLifecycleManager:
                         return
                     if self.is_running():
                         consecutive_failures = 0
-                        if self._running_stale_sidecar:
+                        if self.config_changed():
+                            try:
+                                self.reload_on_config_change()
+                            except Exception as exc:  # noqa: BLE001
+                                _logger.warning("Sidecar config-change reload failed: %s", exc)
+                                self._notify_running_change(False)
+                        elif self._running_stale_sidecar:
                             try:
                                 self._try_upgrade_stale_sidecar()
                             except Exception as exc:  # noqa: BLE001
@@ -375,28 +469,39 @@ class SidecarLifecycleManager:
                         _close_proc_pipes(prev_proc)
                         if prev_pid is not None:
                             clear_sidecar_pid_record(state_dir_for_watch, expected_pid=prev_pid)
-                        self._notify_running_change(False)
-                        if prev_rc == SIDECAR_TERMINAL_STOP_EXIT_CODE:
-                            _logger.warning(
-                                "Sidecar stopped terminally (code=%s); pausing auto-restart until config changes",
+                        cfg_changed_during_exit = self.config_changed()
+                        if cfg_changed_during_exit:
+                            with self._lock:
+                                self._terminal_stop_latched = False
+                                self._active_enrollment_fingerprint = None
+                            latched = False
+                            _logger.info(
+                                "Sidecar exited (code=%s) during config change handover; reloading",
                                 prev_rc,
                             )
                         else:
-                            _logger.warning(
-                                "Sidecar exited unexpectedly (code=%s); attempting restart",
-                                prev_rc,
-                            )
-                        if prev_rc != 0:
-                            has_crash = (state_dir_for_watch / "last_crash_report.json").exists()
-                            report_plugin_error(
-                                state_dir_for_watch,
-                                code="SIDECAR_EXIT_WITH_CRASH_REPORT"
-                                if has_crash
-                                else "SIDECAR_UNEXPECTED_EXIT",
-                                stage="plugin_host",
-                                exit_code=int(prev_rc),
-                                stderr_lines=stderr_lines,
-                            )
+                            self._notify_running_change(False)
+                            if prev_rc == SIDECAR_TERMINAL_STOP_EXIT_CODE:
+                                _logger.warning(
+                                    "Sidecar stopped terminally (code=%s); pausing auto-restart until config changes",
+                                    prev_rc,
+                                )
+                            else:
+                                _logger.warning(
+                                    "Sidecar exited unexpectedly (code=%s); attempting restart",
+                                    prev_rc,
+                                )
+                            if prev_rc != 0:
+                                has_crash = (state_dir_for_watch / "last_crash_report.json").exists()
+                                report_plugin_error(
+                                    state_dir_for_watch,
+                                    code="SIDECAR_EXIT_WITH_CRASH_REPORT"
+                                    if has_crash
+                                    else "SIDECAR_UNEXPECTED_EXIT",
+                                    stage="plugin_host",
+                                    exit_code=int(prev_rc),
+                                    stderr_lines=stderr_lines,
+                                )
                         if latched:
                             continue
                     elif latched:
@@ -489,10 +594,8 @@ class SidecarLifecycleManager:
                     spawned_new = True
                     if raw_watch is not None:
                         watch_interval = float(raw_watch)
-                    elif self._running_stale_sidecar:
-                        watch_interval = 2.0
                     else:
-                        watch_interval = None
+                        watch_interval = 2.0
                 except GatewayDiscoveryError as exc:
                     _logger.warning("Delaying sidecar start until local Hermes Gateway is ready: %s", exc)
                     report_plugin_error(

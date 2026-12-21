@@ -276,6 +276,244 @@ class DashboardEnrollmentL2Tests(unittest.TestCase):
             save_config(state_dir, {"root_pub_key_hex": ROOT_VK_A})
             self.assertEqual(unbind_local_enrollment(state_dir)["unbound"], False)
 
+    def test_force_rebind_resets_instance_state_preserves_pin_and_terminates_before_save(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(parents=True)
+            events: list[str] = []
+
+            # Initial enrollment for Account A
+            enroll_with_pre_auth_key(
+                "hf_pre_acc_a",
+                state_dir=state_dir,
+                http_json=lambda _u, **_kw: {
+                    "ok": True,
+                    "instanceId": "inst_acc_a",
+                    "popManifestB64": "bWFuaWZlc3RfYQ==",
+                    "rootPubKeyHex": ROOT_VK_A,
+                    "sessionToken": "sess_old_a",
+                    "gatewayToken": "gw_tok_old_a",
+                },
+            )
+            # Seed sidecar state written under Account A
+            (state_dir / "authorized_devices.json").write_text('["aa"]', encoding="utf-8")
+            (state_dir / "revoked_devices.json").write_text('["bb"]', encoding="utf-8")
+            (state_dir / "runtime_policy.json").write_text('{"target":"inst_acc_a"}', encoding="utf-8")
+            (state_dir / "anti_rollback.json").write_text(
+                json.dumps(
+                    {
+                        "pinned_root_vk_hex": ROOT_VK_A,
+                        "manifest_version": 9,
+                        "last_applied_policy_version": 4,
+                        "last_applied_cmd_epoch": 17,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Same-account re-enroll with force_rebind keeps sidecar state & rebound=False
+            same_res = enroll_with_pre_auth_key(
+                "hf_pre_same_a",
+                state_dir=state_dir,
+                reject_if_enrolled=False,
+                http_json=lambda _u, **_kw: {
+                    "ok": True,
+                    "instanceId": "inst_acc_a",
+                    "reboundFromPreviousOwner": False,
+                    "popManifestB64": "bWFuaWZlc3RfYTJ=",
+                    "rootPubKeyHex": ROOT_VK_A,
+                    "sessionToken": "sess_new_a",
+                },
+            )
+            self.assertEqual(same_res["rebound"], False)
+            self.assertTrue((state_dir / "authorized_devices.json").exists())
+            self.assertEqual(json.loads((state_dir / "anti_rollback.json").read_text())["last_applied_cmd_epoch"], 17)
+            self.assertIsNone(load_config(state_dir).get("gateway_token"))
+
+            # Mismatched root key on force_rebind must fail without wiping Account A state
+            with self.assertRaises(EnrollmentError) as bad_root:
+                enroll_with_pre_auth_key(
+                    "hf_pre_evil",
+                    state_dir=state_dir,
+                    reject_if_enrolled=False,
+                    http_json=lambda _u, **_kw: {
+                        "ok": True,
+                        "instanceId": "inst_evil",
+                        "reboundFromPreviousOwner": True,
+                        "popManifestB64": "bWFuaWZlc3Q=",
+                        "rootPubKeyHex": ROOT_VK_B,
+                    },
+                )
+            self.assertEqual(bad_root.exception.code, "ROOT_KEY_MISMATCH")
+            self.assertEqual(load_config(state_dir)["instance_id"], "inst_acc_a")
+            self.assertTrue((state_dir / "authorized_devices.json").exists())
+
+            # Cross-account force_rebind MUST terminate old sidecar BEFORE saving new config
+            from hermes_flux_relay import enrollment as enroll_mod
+
+            orig_save = enroll_mod.save_config
+
+            def tracked_save(sd: Path, data: dict):
+                events.append("save_config")
+                return orig_save(sd, data)
+
+            def tracked_term(_sd: Path, **_kw):
+                events.append("terminate_existing_sidecar")
+                return 1234
+
+            with (
+                mock.patch.object(enroll_mod, "save_config", side_effect=tracked_save),
+                mock.patch.object(enroll_mod, "terminate_existing_sidecar", side_effect=tracked_term),
+            ):
+                rebind_res = enroll_with_pre_auth_key(
+                    "hf_pre_acc_b",
+                    state_dir=state_dir,
+                    reject_if_enrolled=False,
+                    http_json=lambda _u, **_kw: {
+                        "ok": True,
+                        "instanceId": "inst_acc_b",
+                        "reboundFromPreviousOwner": True,
+                        "popManifestB64": "bWFuaWZlc3RfYg==",
+                        "rootPubKeyHex": ROOT_VK_A,
+                        "sessionToken": "sess_b",
+                    },
+                )
+
+            self.assertEqual(rebind_res["rebound"], True)
+            self.assertEqual(rebind_res["previousInstanceId"], "inst_acc_a")
+            self.assertEqual(events, ["terminate_existing_sidecar", "save_config"])
+            self.assertFalse((state_dir / "authorized_devices.json").exists())
+            self.assertFalse((state_dir / "revoked_devices.json").exists())
+            self.assertFalse((state_dir / "runtime_policy.json").exists())
+            ar = json.loads((state_dir / "anti_rollback.json").read_text(encoding="utf-8"))
+            self.assertEqual(ar["last_applied_cmd_epoch"], 0)
+            self.assertEqual(ar["pinned_root_vk_hex"], ROOT_VK_A)
+            self.assertEqual(ar["manifest_version"], 9)
+            self.assertEqual(ar["last_applied_policy_version"], 4)
+            new_cfg = load_config(state_dir)
+            self.assertEqual(new_cfg["instance_id"], "inst_acc_b")
+            self.assertEqual(new_cfg["session_token"], "sess_b")
+            self.assertIsNone(new_cfg.get("gateway_token"))
+
+    def test_security_guard_rejects_forwarded_passwordless_loopback(self) -> None:
+        for hdr_key in ("x-forwarded-for", "forwarded"):
+            rej = validate_enroll_security_headers(
+                headers={
+                    "host": "127.0.0.1:9119",
+                    "x-hermes-flux-enroll": "1",
+                    hdr_key: "203.0.113.10",
+                },
+                client_host="127.0.0.1",
+                auth_required=None,
+            )
+            self.assertIsNotNone(rej)
+            self.assertEqual(rej[0], 403)
+            self.assertEqual(rej[1], "PASSWORDLESS_REMOTE_FORBIDDEN")
+
+    def test_sidecar_lifecycle_hot_reloads_on_config_change_and_stops_on_delete(self) -> None:
+        from hermes_flux_relay import SidecarLifecycleManager
+        import time
+
+        class FakeProc:
+            _next_pid = 5000
+
+            def __init__(self, args, env=None, **_kw):
+                FakeProc._next_pid += 1
+                self.pid = FakeProc._next_pid
+                self.env = dict(env or {})
+                self.terminated = False
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                self.terminated = True
+                self._rc = 0
+
+            def wait(self, timeout=None):
+                self._rc = 0
+                return 0
+
+            def kill(self):
+                self._rc = -9
+
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(parents=True)
+            bin_path = Path(td) / "hermes-flux-relay-sidecar"
+            bin_path.write_text("#!/bin/sh\n", encoding="utf-8")
+            base_cfg = {
+                "instance_id": "inst_live_a",
+                "control_plane_url": "https://cloud.hermesflux.com",
+                "pop_manifest_b64": "bWFuaWZlc3RfYQ==",
+                "root_pub_key_hex": ROOT_VK_A,
+                "ed25519_seed_hex": "11" * 32,
+                "x25519_seed_hex": "22" * 32,
+                "gateway_addr": "127.0.0.1:9119",
+                "session_token": "tok_a",
+            }
+            save_config(state_dir, base_cfg)
+            spawned: list[FakeProc] = []
+            running_events: list[bool] = []
+
+            def fake_popen(args, env=None, **_kw):
+                p = FakeProc(args, env=env)
+                spawned.append(p)
+                return p
+
+            mgr = SidecarLifecycleManager(popen_fn=fake_popen, watch_interval_sec=0)
+            mgr.set_running_change_callback(running_events.append)
+            mgr.on_gateway_startup(
+                {
+                    "state_dir": str(state_dir),
+                    "sidecar_bin": str(bin_path),
+                    "gateway_addr": "127.0.0.1:9119",
+                    "watch_interval_sec": 0,
+                }
+            )
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(spawned[0].env["HERMES_RELAY_INSTANCE_ID"], "inst_live_a")
+
+            # Irrelevant metadata change must NOT restart running sidecar
+            time.sleep(0.02)
+            meta_cfg = dict(base_cfg, hostname="renamed-host")
+            save_config(state_dir, meta_cfg)
+            self.assertEqual(mgr.reload_on_config_change(), False)
+            self.assertEqual(len(spawned), 1)
+
+            # Rebound instance_id MUST restart running sidecar cleanly
+            time.sleep(0.02)
+            rebound_cfg = dict(meta_cfg, instance_id="inst_live_b", session_token="tok_b")
+            save_config(state_dir, rebound_cfg)
+            self.assertEqual(mgr.reload_on_config_change(), True)
+            self.assertEqual(spawned[0].terminated, True)
+            self.assertEqual(len(spawned), 2)
+            self.assertEqual(spawned[1].env["HERMES_RELAY_INSTANCE_ID"], "inst_live_b")
+
+            # Deleting config.json MUST stop the running sidecar
+            config_path(state_dir).unlink()
+            self.assertTrue(mgr.config_changed())
+            self.assertEqual(mgr.reload_on_config_change(), False)
+            self.assertEqual(spawned[1].terminated, True)
+            self.assertFalse(mgr.is_running())
+            mgr.on_gateway_shutdown()
+
+    def test_dashboard_api_shim_evicts_cached_pkg_modules(self) -> None:
+        import importlib.util
+
+        repo_api = Path(__file__).resolve().parent.parent.parent / "dashboard" / "api.py"
+        src = repo_api.read_text(encoding="utf-8")
+        self.assertIn('sys.modules.pop(_mod_name, None)', src)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / ".hermes"
+            home.mkdir(parents=True)
+            res = install_plugin_dir(hermes_home=home, enable=False, force=True)
+            installed_api = (Path(res["pluginDir"]) / "dashboard" / "api.py").read_text(encoding="utf-8")
+            self.assertIn('sys.modules.pop(_mod_name, None)', installed_api)
+
 
 if __name__ == "__main__":
     unittest.main()

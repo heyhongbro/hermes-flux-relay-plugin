@@ -404,15 +404,15 @@ def _thread_lock_for(path_key: str) -> threading.Lock:
 
 
 @contextmanager
-def config_file_lock(state_dir: Path) -> Iterator[None]:
-    """Serialize config.json read-modify-write across threads and processes."""
+def _named_file_lock(state_dir: Path, filename: str) -> Iterator[None]:
+    """Serialize operations across threads and processes using a named lock file."""
     state_dir.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
         try:
             os.chmod(state_dir, 0o700)
         except OSError:
             pass
-    lock_path = state_dir / "config.json.lock"
+    lock_path = state_dir / filename
     tlock = _thread_lock_for(str(lock_path.resolve()))
     with tlock:
         with open(lock_path, "a+b") as fh:
@@ -444,6 +444,20 @@ def config_file_lock(state_dir: Path) -> Iterator[None]:
                         fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
                     except OSError:
                         pass
+
+
+@contextmanager
+def config_file_lock(state_dir: Path) -> Iterator[None]:
+    """Serialize config.json read-modify-write across threads and processes."""
+    with _named_file_lock(state_dir, "config.json.lock"):
+        yield
+
+
+@contextmanager
+def enroll_file_lock(state_dir: Path) -> Iterator[None]:
+    """Serialize full enrollment HTTP exchanges without holding config.json.lock."""
+    with _named_file_lock(state_dir, "enroll.lock"):
+        yield
 
 
 def read_anti_rollback_root_vk_hex(state_dir: Path) -> Optional[str]:
