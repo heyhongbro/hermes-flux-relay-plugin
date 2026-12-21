@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TextIO
 
 from .bootstrap import detect_platform_triple, resolve_sidecar_binary, sidecar_asset_name
+from .enrollment import unbind_local_enrollment, verify_and_pin_root_key
 from .pkce import compute_canonical_pkce_challenge, sign_gateway_auth_pop, sign_gateway_pop
 from .plugin_install import (
     PLUGIN_DIR_NAME,
@@ -167,19 +168,13 @@ def _http_json(
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _verify_and_pin_root_key(ident_obj: Dict[str, Any], returned_raw: Any) -> None:
-    if not isinstance(returned_raw, str):
-        raise ValueError("Invalid rootPubKeyHex from control plane")
-    returned_norm = returned_raw.strip().lower()
-    if not re.fullmatch(r"[0-9a-f]{64}", returned_norm):
-        raise ValueError("Invalid rootPubKeyHex from control plane")
-    pinned_env = os.environ.get("HERMES_RELAY_PINNED_ROOT_VK_HEX", "").strip().lower()
-    if pinned_env and returned_norm != pinned_env:
-        raise ValueError("TUF root public key mismatch against pinned key")
-    existing_root = str(ident_obj.get("root_pub_key_hex") or "").strip().lower()
-    if existing_root and existing_root != returned_norm:
-        raise ValueError("TUF root public key mismatch (possible MITM)")
-    ident_obj["root_pub_key_hex"] = returned_norm
+def _verify_and_pin_root_key(
+    ident_obj: Dict[str, Any],
+    returned_raw: Any,
+    *,
+    state_dir: Optional[Path] = None,
+) -> None:
+    verify_and_pin_root_key(ident_obj, returned_raw, state_dir=state_dir)
 
 
 def _call_http_json(
@@ -413,6 +408,8 @@ def configure_cli_parser(
     p_dev = sub.add_parser("devices", help="List authorized devices")
     p_dev.add_argument("--instance-id", default=None)
 
+    sub.add_parser("unbind", help="Clear local cloud enrollment while preserving root-key pin")
+
     p_rev = sub.add_parser("revoke", help="Revoke an authorized device")
     p_rev.add_argument("--instance-id", default=None)
     p_rev.add_argument("--device-id", required=True)
@@ -504,6 +501,11 @@ def _dispatch_args(
             hermes_home=args.hermes_home,
             disable=not args.no_disable,
         )
+        out_stream.write(redact_secrets(json.dumps(res)) + "\n")
+        return 0
+
+    if command == "unbind":
+        res = unbind_local_enrollment(state_dir)
         out_stream.write(redact_secrets(json.dumps(res)) + "\n")
         return 0
 
@@ -620,7 +622,7 @@ def _dispatch_args(
                 method="POST",
                 body=tok_body,
             )
-            _verify_and_pin_root_key(ident, tok_resp.get("rootPubKeyHex"))
+            _verify_and_pin_root_key(ident, tok_resp.get("rootPubKeyHex"), state_dir=state_dir)
             canonical_id = str(tok_resp.get("instanceId") or instance_id).strip()
             ident["instance_id"] = canonical_id
             if local_install_id:
@@ -694,7 +696,7 @@ def _dispatch_args(
         )
         canonical_id = str(resp.get("instanceId") or instance_id).strip()
         if resp.get("popManifestB64") and resp.get("rootPubKeyHex"):
-            _verify_and_pin_root_key(ident, resp.get("rootPubKeyHex"))
+            _verify_and_pin_root_key(ident, resp.get("rootPubKeyHex"), state_dir=state_dir)
             ident["instance_id"] = canonical_id
             if local_install_id:
                 ident["gateway_install_id"] = local_install_id

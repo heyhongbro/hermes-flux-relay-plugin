@@ -13,11 +13,13 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -388,6 +390,79 @@ def derive_stable_instance_id(install_id: str, gw_pub_key_hex: str) -> str:
     return f"inst_{digest[:12]}"
 
 
+_CONFIG_THREAD_LOCKS_GUARD = threading.Lock()
+_CONFIG_THREAD_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _thread_lock_for(path_key: str) -> threading.Lock:
+    with _CONFIG_THREAD_LOCKS_GUARD:
+        lock = _CONFIG_THREAD_LOCKS.get(path_key)
+        if lock is None:
+            lock = threading.Lock()
+            _CONFIG_THREAD_LOCKS[path_key] = lock
+        return lock
+
+
+@contextmanager
+def config_file_lock(state_dir: Path) -> Iterator[None]:
+    """Serialize config.json read-modify-write across threads and processes."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(state_dir, 0o700)
+        except OSError:
+            pass
+    lock_path = state_dir / "config.json.lock"
+    tlock = _thread_lock_for(str(lock_path.resolve()))
+    with tlock:
+        with open(lock_path, "a+b") as fh:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                if fh.read(1) == b"":
+                    fh.write(b"0")
+                    fh.flush()
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    fh.seek(0)
+                    try:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+
+
+def read_anti_rollback_root_vk_hex(state_dir: Path) -> Optional[str]:
+    """Read pinned root verifying key hex from sidecar's ``anti_rollback.json`` if present."""
+    ar_path = state_dir / "anti_rollback.json"
+    if not ar_path.is_file():
+        return None
+    try:
+        raw = json.loads(ar_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    val = str(raw.get("pinned_root_vk_hex") or "").strip().lower()
+    if len(val) == 64 and all(ch in "0123456789abcdef" for ch in val):
+        return val
+    return None
+
+
 def config_path(state_dir: Path) -> Path:
     return state_dir / "config.json"
 
@@ -408,14 +483,21 @@ def save_config(state_dir: Path, data: Dict[str, Any]) -> Path:
         except OSError:
             pass
     target = config_path(state_dir)
-    tmp = state_dir / "config.json.tmp"
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    if os.name != "nt":
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-    tmp.replace(target)
+    tmp = state_dir / f"config.json.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    try:
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        tmp.replace(target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
     return target
 
 

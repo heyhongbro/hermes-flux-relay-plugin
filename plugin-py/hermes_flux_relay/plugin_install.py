@@ -28,6 +28,47 @@ from .hermes_flux_relay import SidecarLifecycleManager, register
 __all__ = ["register", "SidecarLifecycleManager"]
 '''
 
+_DASHBOARD_MANIFEST_JSON = (
+    '{\n'
+    '  "name": "hermes-flux-relay",\n'
+    '  "label": "Hermes Flux Relay",\n'
+    f'  "version": "{PLUGIN_VERSION}",\n'
+    '  "api": "api.py"\n'
+    '}\n'
+)
+
+_DASHBOARD_API_PY = '''"""Hermes Agent dashboard API bridge for hermes-flux-relay."""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import sys
+from pathlib import Path
+
+_DASHBOARD_DIR = Path(__file__).resolve().parent
+_ROOT_DIR = _DASHBOARD_DIR.parent
+_PKG_DIR = _ROOT_DIR / "hermes_flux_relay"
+_PKG_NAME = "hermes_flux_relay_dashboard_pkg"
+_MOD = sys.modules.get(_PKG_NAME)
+if _MOD is None:
+    _SPEC = importlib.util.spec_from_file_location(
+        _PKG_NAME,
+        str(_PKG_DIR / "__init__.py"),
+        submodule_search_locations=[str(_PKG_DIR)],
+    )
+    if _SPEC is None or _SPEC.loader is None:
+        raise ImportError(f"Cannot load hermes_flux_relay package from {_PKG_DIR}")
+    _MOD = importlib.util.module_from_spec(_SPEC)
+    sys.modules[_PKG_NAME] = _MOD
+    _SPEC.loader.exec_module(_MOD)
+
+_API_MOD = importlib.import_module(f"{_PKG_NAME}.dashboard_api")
+router = _API_MOD.build_dashboard_router()
+
+__all__ = ["router"]
+'''
+
 
 def resolve_hermes_home(explicit: Optional[str | Path] = None) -> Path:
     if explicit is not None and str(explicit).strip():
@@ -235,6 +276,10 @@ def install_plugin_dir(
 
     (staging / "plugin.yaml").write_bytes(_load_plugin_yaml_bytes())
     (staging / "__init__.py").write_text(_DIRECTORY_INIT_PY, encoding="utf-8", newline="\n")
+    dashboard_dst = staging / "dashboard"
+    dashboard_dst.mkdir(parents=True, exist_ok=True)
+    (dashboard_dst / "manifest.json").write_text(_DASHBOARD_MANIFEST_JSON, encoding="utf-8", newline="\n")
+    (dashboard_dst / "api.py").write_text(_DASHBOARD_API_PY, encoding="utf-8", newline="\n")
 
     for item in pkg_src.iterdir():
         if item.is_file() and (item.suffix == ".py" or item.name == "plugin.yaml"):
