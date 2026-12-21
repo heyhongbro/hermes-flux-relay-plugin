@@ -13,6 +13,7 @@ import asyncio
 import base64
 import hashlib
 import http.server
+import importlib
 import importlib.util
 import json
 import os
@@ -819,6 +820,143 @@ def main(argv: Optional[List[str]] = None) -> int:
                         }
                 finally:
                     mgr.on_gateway_shutdown()
+
+            # Phase 3b: Real upstream Hermes Dashboard Plugin API discovery, mount & security verification
+            if args.require_hermes_host:
+                try:
+                    from fastapi import FastAPI, HTTPException
+                    from fastapi.testclient import TestClient
+                    from hermes_cli.plugin_events import dashboard_router as upstream_dashboard_router
+                    ws_dash = importlib.import_module("hermes_cli" + ".web_server_dashboard")
+                except ImportError as exc:
+                    raise RuntimeError(f"Upstream Hermes dashboard modules missing: {exc}") from exc
+
+                dash_state_dir = tmp_path / "dash_enroll_state"
+                dash_state_dir.mkdir(parents=True, exist_ok=True)
+                dash_env = dict(env)
+                dash_env["HERMES_RELAY_STATE_DIR"] = str(dash_state_dir)
+                dash_env["HERMES_RELAY_CONTROL_PLANE_URL"] = f"http://{cp_addr}"
+                dash_env["HERMES_RELAY_PINNED_ROOT_VK_HEX"] = state.root_vk_hex
+
+                with mock.patch.dict(os.environ, dash_env, clear=True):
+                    discovered = ws_dash._discover_dashboard_plugins([(hermes_home / "plugins", "user")])
+                    relay_dash = next((p for p in discovered if p.get("name") == "hermes-flux-relay"), None)
+                    assert relay_dash is not None, f"Upstream did not discover hermes-flux-relay dashboard manifest: {discovered}"
+                    assert relay_dash.get("_api_file") == "api.py"
+
+                    dash_api_path = Path(str(relay_dash["_dir"])) / "api.py"
+                    dash_mod = _load_plugin_module(dash_api_path)
+                    built_router = upstream_dashboard_router(dash_mod, "hermes-flux-relay")
+                    assert built_router is not None
+
+                    # Also verify our production router builder enforces auth/CSRF/DNS-rebind/409/fast-return
+                    pkg_api = importlib.import_module("hermes_flux_relay_dashboard_pkg.dashboard_api")
+                    test_app = FastAPI()
+                    test_app.state.auth_required = True
+
+                    def _mock_auth(req: Any) -> None:
+                        if req.headers.get("x-test-auth") != "ok":
+                            raise HTTPException(status_code=401, detail="Unauthorized")
+
+                    test_app.include_router(
+                        pkg_api.build_dashboard_router(
+                            state_dir=dash_state_dir,
+                            auth_checker=_mock_auth,
+                        ),
+                        prefix="/api/plugins/hermes-flux-relay",
+                    )
+                    client = TestClient(test_app)
+                    r_unauth = client.get("/api/plugins/hermes-flux-relay/status")
+                    assert r_unauth.status_code == 401, f"expected 401, got {r_unauth.status_code}: {r_unauth.text}"
+                    r_no_hdr = client.post(
+                        "/api/plugins/hermes-flux-relay/enroll",
+                        headers={"x-test-auth": "ok", "host": "127.0.0.1:9119"},
+                        json={"pre_auth_key": state.pre_auth_key},
+                    )
+                    assert r_no_hdr.status_code == 403, f"expected 403, got {r_no_hdr.status_code}: {r_no_hdr.text}"
+                    r_origin = client.post(
+                        "/api/plugins/hermes-flux-relay/enroll",
+                        headers={
+                            "x-test-auth": "ok",
+                            "host": "127.0.0.1:9119",
+                            "origin": "http://evil.example",
+                            "x-hermes-flux-enroll": "1",
+                        },
+                        json={"pre_auth_key": state.pre_auth_key},
+                    )
+                    assert r_origin.status_code == 403, f"expected 403, got {r_origin.status_code}: {r_origin.text}"
+                    t0 = time.monotonic()
+                    r_ok = client.post(
+                        "/api/plugins/hermes-flux-relay/enroll",
+                        headers={
+                            "x-test-auth": "ok",
+                            "host": "127.0.0.1:9119",
+                            "x-hermes-flux-enroll": "1",
+                        },
+                        json={"pre_auth_key": state.pre_auth_key},
+                    )
+                    elapsed = time.monotonic() - t0
+                    assert r_ok.status_code == 200, f"expected 200, got {r_ok.status_code}: {r_ok.text}"
+                    ok_body = r_ok.json()
+                    assert ok_body["ok"] is True
+                    assert ok_body["sidecarStarting"] is True
+                    assert elapsed < 5.0, f"enroll blocked too long: {elapsed:.2f}s"
+
+                    # Config must not contain pre_auth_key
+                    dash_cfg_text = (dash_state_dir / "config.json").read_text(encoding="utf-8")
+                    assert state.pre_auth_key not in dash_cfg_text
+
+                    # Second enroll -> 409 ALREADY_ENROLLED
+                    r_dup = client.post(
+                        "/api/plugins/hermes-flux-relay/enroll",
+                        headers={
+                            "x-test-auth": "ok",
+                            "host": "127.0.0.1:9119",
+                            "x-hermes-flux-enroll": "1",
+                        },
+                        json={"pre_auth_key": state.pre_auth_key},
+                    )
+                    assert r_dup.status_code == 409
+                    assert r_dup.json()["detail"] == "ALREADY_ENROLLED"
+
+                    # GET /status must not leak secrets
+                    r_st = client.get(
+                        "/api/plugins/hermes-flux-relay/status",
+                        headers={"x-test-auth": "ok"},
+                    )
+                    assert r_st.status_code == 200
+                    st_body = r_st.json()
+                    assert st_body["enrolled"] is True
+                    assert st_body["instanceId"] == ok_body["instanceId"]
+                    assert "session_token" not in r_st.text and "sessionToken" not in r_st.text
+
+                    # hermes relay unbind clears enrollment and allows re-enroll
+                    assert hermes_bin is not None
+                    ub_out = _run_cmd(
+                        [hermes_bin, "relay", "--state-dir", str(dash_state_dir), "unbind"],
+                        env=dash_env,
+                    )
+                    assert json.loads(ub_out.stdout)["unbound"] is True
+                    r_re = client.post(
+                        "/api/plugins/hermes-flux-relay/enroll",
+                        headers={
+                            "x-test-auth": "ok",
+                            "host": "127.0.0.1:9119",
+                            "x-hermes-flux-enroll": "1",
+                        },
+                        json={"pre_auth_key": state.pre_auth_key},
+                    )
+                    assert r_re.status_code == 200
+
+                    summary["checks"]["dashboardEnrollApi"] = {
+                        "discoveredManifest": str(relay_dash.get("_dir")),
+                        "enrollElapsedSec": round(elapsed, 3),
+                        "auth401": True,
+                        "header403": True,
+                        "origin403": True,
+                        "duplicate409": True,
+                        "unbindAndReEnroll": True,
+                    }
 
             # Phase 4: Official disable cleanup
             if args.require_hermes_host and hermes_bin:

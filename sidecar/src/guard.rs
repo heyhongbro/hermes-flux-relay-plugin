@@ -199,6 +199,13 @@ pub fn validate_http_request_path(method: &str, raw_path: &str) -> Result<String
             "/api/ws must use WS_TUNNEL substream".into(),
         ));
     }
+    if norm_lower == "/api/plugins/hermes-flux-relay/enroll"
+        || norm_lower.starts_with("/api/plugins/hermes-flux-relay/enroll/")
+    {
+        return Err(GuardError::ForbiddenPath(
+            "relay enrollment endpoint is direct-only".into(),
+        ));
+    }
     if norm_lower.starts_with("/api/") {
         return Ok(raw_path.to_string());
     }

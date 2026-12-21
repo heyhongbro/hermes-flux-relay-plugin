@@ -37,6 +37,7 @@ fn l2_loopback_ssrf_and_path_allowlist_guards() {
     assert!(validate_http_request_path("POST", "/api/gateway/restart").is_ok());
     assert!(validate_http_request_path("GET", "/api/actions/gateway-restart/status").is_ok());
     assert!(validate_http_request_path("GET", "/api/fs/download").is_ok());
+    assert!(validate_http_request_path("GET", "/api/plugins/hermes-flux-relay/status").is_ok());
     assert!(validate_ws_path("/api/ws").is_ok());
 
     // Traversal, smuggling, wrong methods, and /auth/* wildcard blocked
@@ -67,6 +68,11 @@ fn l2_loopback_ssrf_and_path_allowlist_guards() {
         ("GET", "/api/%252e%252e/secret"),
         ("GET", "/etc/passwd"),
         ("GET", "/api/status?x=1"),
+        ("POST", "/api/plugins/hermes-flux-relay/enroll"),
+        ("POST", "/api/plugins/hermes-flux-relay/enroll/"),
+        ("POST", "/api/plugins/hermes-flux-relay/ENROLL"),
+        ("GET", "/api/plugins/hermes-flux-relay/enroll"),
+        ("POST", "/api/plugins/hermes-flux-relay/enroll/sub"),
     ] {
         assert!(
             validate_http_request_path(method, path).is_err(),
