@@ -1,12 +1,19 @@
 """FastAPI dashboard API router mounted by Hermes Gateway at /api/plugins/hermes-flux-relay."""
 
-from __future__ import annotations
-
 import asyncio
 import ipaddress
 import urllib.parse
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
+
+try:
+    from fastapi import APIRouter, HTTPException, Request
+    from fastapi.responses import JSONResponse
+except ImportError:  # pragma: no cover - stdlib-only unit test environments
+    APIRouter = Any  # type: ignore[misc,assignment]
+    HTTPException = Exception  # type: ignore[misc,assignment]
+    Request = Any  # type: ignore[misc,assignment]
+    JSONResponse = Any  # type: ignore[misc,assignment]
 
 from .enrollment import (
     EnrollmentError,
@@ -49,7 +56,7 @@ def validate_enroll_security_headers(
     headers: Dict[str, str],
     client_host: Optional[str],
     auth_required: Optional[bool],
-) -> Optional[tuple[int, str, str]]:
+) -> Optional[Tuple[int, str, str]]:
     """Return ``(status_code, code, detail)`` when request must be rejected, else ``None``."""
     lower = {k.lower(): v for k, v in headers.items()}
     if str(lower.get(ENROLL_CUSTOM_HEADER) or "").strip() != "1":
@@ -86,7 +93,6 @@ def validate_enroll_security_headers(
 def _verify_gateway_auth(request: Any) -> None:
     """Explicitly enforce Hermes Gateway auth without importing private core modules statically."""
     import sys
-    from fastapi import HTTPException
 
     state = getattr(request, "state", None)
     if getattr(state, "hosted_http_authenticated", None) is True:
@@ -113,8 +119,8 @@ def build_dashboard_router(
     http_json: Optional[Callable[..., Any]] = None,
 ) -> Any:
     """Build the FastAPI ``APIRouter`` for ``/api/plugins/hermes-flux-relay``."""
-    from fastapi import APIRouter, Request
-    from fastapi.responses import JSONResponse
+    if APIRouter is Any:
+        raise RuntimeError("fastapi is required to build the dashboard router")
 
     router = APIRouter()
     check_auth = auth_checker or _verify_gateway_auth

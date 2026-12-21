@@ -866,13 +866,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                         prefix="/api/plugins/hermes-flux-relay",
                     )
                     client = TestClient(test_app)
-                    assert client.get("/api/plugins/hermes-flux-relay/status").status_code == 401
+                    r_unauth = client.get("/api/plugins/hermes-flux-relay/status")
+                    assert r_unauth.status_code == 401, f"expected 401, got {r_unauth.status_code}: {r_unauth.text}"
                     r_no_hdr = client.post(
                         "/api/plugins/hermes-flux-relay/enroll",
                         headers={"x-test-auth": "ok", "host": "127.0.0.1:9119"},
                         json={"pre_auth_key": state.pre_auth_key},
                     )
-                    assert r_no_hdr.status_code == 403
+                    assert r_no_hdr.status_code == 403, f"expected 403, got {r_no_hdr.status_code}: {r_no_hdr.text}"
                     r_origin = client.post(
                         "/api/plugins/hermes-flux-relay/enroll",
                         headers={
@@ -883,7 +884,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         },
                         json={"pre_auth_key": state.pre_auth_key},
                     )
-                    assert r_origin.status_code == 403
+                    assert r_origin.status_code == 403, f"expected 403, got {r_origin.status_code}: {r_origin.text}"
                     t0 = time.monotonic()
                     r_ok = client.post(
                         "/api/plugins/hermes-flux-relay/enroll",
