@@ -2,6 +2,7 @@
 
 import asyncio
 import ipaddress
+import logging
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -23,6 +24,7 @@ from .enrollment import (
 )
 
 ENROLL_CUSTOM_HEADER = "x-hermes-flux-enroll"
+_logger = logging.getLogger(__name__)
 
 
 def _is_loopback_ip(raw_ip: Optional[str]) -> bool:
@@ -62,7 +64,10 @@ def validate_enroll_security_headers(
     if str(lower.get(ENROLL_CUSTOM_HEADER) or "").strip() != "1":
         return (403, "MISSING_ENROLL_HEADER", "MISSING_ENROLL_HEADER: Missing X-Hermes-Flux-Enroll header.")
 
-    if auth_required is False and not _is_loopback_ip(client_host):
+    has_forwarded_header = bool(
+        str(lower.get("x-forwarded-for") or "").strip() or str(lower.get("forwarded") or "").strip()
+    )
+    if auth_required is not True and (not _is_loopback_ip(client_host) or has_forwarded_header):
         return (
             403,
             "PASSWORDLESS_REMOTE_FORBIDDEN",
@@ -173,15 +178,23 @@ def build_dashboard_router(
 
         # Never accept client-supplied control_plane_url (SSRF / key-swap guard).
         pre_auth_key = body.get("pre_auth_key")
+        force_rebind = body.get("force_rebind") is True
         try:
             result = await asyncio.to_thread(
                 enroll_with_pre_auth_key,
                 pre_auth_key,
                 state_dir=state_dir,
-                reject_if_enrolled=True,
+                reject_if_enrolled=not force_rebind,
                 allow_loopback_http_probe=False,
                 http_json=http_json,
             )
+            if result.get("rebound"):
+                _logger.warning(
+                    "Relay enrollment rebound via dashboard API (previousInstanceId=%s, instanceId=%s, clientHost=%s)",
+                    result.get("previousInstanceId"),
+                    result.get("instanceId"),
+                    client_host or "unknown",
+                )
             return JSONResponse(status_code=200, content=result)
         except EnrollmentError as exc:
             payload: Dict[str, Any] = {

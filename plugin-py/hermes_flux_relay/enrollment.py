@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -14,6 +15,7 @@ from .state import (
     PLUGIN_VERSION,
     config_file_lock,
     default_state_dir,
+    enroll_file_lock,
     ensure_gateway_identity,
     is_recorded_sidecar_running,
     load_config,
@@ -21,10 +23,54 @@ from .state import (
     read_local_install_id,
     read_sidecar_pid_record,
     save_config,
+    terminate_existing_sidecar,
 )
 
 _SECRET_PATTERN = re.compile(r"(hf_pre_[A-Za-z0-9_\-]+|Bearer\s+[A-Za-z0-9._\-]+)", re.IGNORECASE)
 _HEX64_PATTERN = re.compile(r"[0-9a-f]{64}")
+_INSTANCE_SCOPED_SIDECAR_FILES = (
+    "authorized_devices.json",
+    "revoked_devices.json",
+    "runtime_policy.json",
+)
+
+
+def reset_instance_scoped_sidecar_state(state_dir: Path) -> None:
+    """Clear instance-scoped sidecar caches and reset cmd epoch while preserving root pins."""
+    for filename in _INSTANCE_SCOPED_SIDECAR_FILES:
+        target = state_dir / filename
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    ar_path = state_dir / "anti_rollback.json"
+    if not ar_path.is_file():
+        return
+    try:
+        raw = json.loads(ar_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(raw, dict):
+        return
+    if raw.get("last_applied_cmd_epoch") == 0:
+        return
+    raw["last_applied_cmd_epoch"] = 0
+    tmp = state_dir / f"anti_rollback.json.{os.getpid()}.tmp"
+    try:
+        tmp.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        tmp.replace(ar_path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class EnrollmentError(RuntimeError):
@@ -147,32 +193,35 @@ def enroll_with_pre_auth_key(
     base = (control_plane_url or locked_control_plane_url()).rstrip("/")
     caller = http_json or _default_http_json
 
-    with config_file_lock(target_dir):
-        saved_cfg = load_config(target_dir)
-        if reject_if_enrolled and is_config_enrolled(saved_cfg):
-            raise EnrollmentError(
-                "ALREADY_ENROLLED",
-                code="ALREADY_ENROLLED",
-                status_code=409,
-                instance_id=str(saved_cfg.get("instance_id") or "") or None,
-            )
+    with enroll_file_lock(target_dir):
+        with config_file_lock(target_dir):
+            saved_cfg = load_config(target_dir)
+            was_enrolled = is_config_enrolled(saved_cfg)
+            prev_instance_id = str(saved_cfg.get("instance_id") or "").strip() or None
+            if reject_if_enrolled and was_enrolled:
+                raise EnrollmentError(
+                    "ALREADY_ENROLLED",
+                    code="ALREADY_ENROLLED",
+                    status_code=409,
+                    instance_id=prev_instance_id,
+                )
 
-        effective_addr = (
-            str(gateway_addr).strip()
-            if gateway_addr and str(gateway_addr).strip()
-            else str(saved_cfg.get("gateway_addr") or "").strip()
-            or os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
-            or None
-        )
-        ident = ensure_gateway_identity(
-            target_dir,
-            gateway_addr=effective_addr,
-            probe_fn=(None if allow_loopback_http_probe else (lambda _addr: None)),
-        )
-        instance_id = str(ident["instance_id"])
-        gw_pub_hex = str(ident["gw_pub_key_hex"])
-        gw_id_hex = str(ident["gw_identity_pub_key_hex"])
-        local_install_id = ident.get("gateway_install_id") or read_local_install_id(saved_cfg=ident)
+            effective_addr = (
+                str(gateway_addr).strip()
+                if gateway_addr and str(gateway_addr).strip()
+                else str(saved_cfg.get("gateway_addr") or "").strip()
+                or os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
+                or None
+            )
+            ident = ensure_gateway_identity(
+                target_dir,
+                gateway_addr=effective_addr,
+                probe_fn=(None if allow_loopback_http_probe else (lambda _addr: None)),
+            )
+            instance_id = str(ident["instance_id"])
+            gw_pub_hex = str(ident["gw_pub_key_hex"])
+            gw_id_hex = str(ident["gw_identity_pub_key_hex"])
+            local_install_id = ident.get("gateway_install_id") or read_local_install_id(saved_cfg=ident)
 
         ex_body: Dict[str, Any] = {
             "pre_auth_key": pre_auth_key,
@@ -192,6 +241,26 @@ def enroll_with_pre_auth_key(
             )
         except EnrollmentError:
             raise
+        except urllib.error.HTTPError as exc:
+            err_code = "EXCHANGE_FAILED"
+            err_msg = f"Control plane exchange failed: HTTP {exc.code}"
+            try:
+                raw_err = exc.read().decode("utf-8", errors="ignore")
+                parsed_err = json.loads(raw_err) if raw_err else None
+                if isinstance(parsed_err, dict):
+                    cp_code = str(parsed_err.get("error") or parsed_err.get("code") or "").strip()
+                    cp_detail = str(parsed_err.get("detail") or cp_code).strip()
+                    if cp_code:
+                        err_code = cp_code
+                    if cp_detail:
+                        err_msg = f"Control plane exchange failed: {cp_detail}"
+            except Exception:  # noqa: BLE001
+                pass
+            raise EnrollmentError(
+                redact_enrollment_secrets(err_msg),
+                code=err_code,
+                status_code=502,
+            ) from None
         except Exception as exc:  # noqa: BLE001
             raise EnrollmentError(
                 f"Control plane exchange failed: {redact_enrollment_secrets(str(exc))}",
@@ -212,26 +281,50 @@ def enroll_with_pre_auth_key(
         except ValueError as exc:
             raise EnrollmentError(str(exc), code="ROOT_KEY_MISMATCH", status_code=502) from None
 
-        ident["instance_id"] = canonical_id
-        if local_install_id:
-            ident["gateway_install_id"] = local_install_id
-        ident["control_plane_url"] = base
-        if effective_addr:
-            ident["gateway_addr"] = effective_addr
-        ident["pop_manifest_b64"] = resp["popManifestB64"]
-        if resp.get("sessionToken"):
-            ident["session_token"] = resp["sessionToken"]
-        if resp.get("gatewayToken"):
-            ident["gateway_token"] = resp["gatewayToken"]
-        # Never persist the one-time pre_auth_key on disk.
-        ident.pop("pre_auth_key", None)
-        save_config(target_dir, ident)
+        rebound = bool(resp.get("reboundFromPreviousOwner")) or bool(
+            was_enrolled and prev_instance_id and canonical_id != prev_instance_id
+        )
+
+        with config_file_lock(target_dir):
+            latest_cfg = load_config(target_dir)
+            if reject_if_enrolled and is_config_enrolled(latest_cfg):
+                raise EnrollmentError(
+                    "ALREADY_ENROLLED",
+                    code="ALREADY_ENROLLED",
+                    status_code=409,
+                    instance_id=str(latest_cfg.get("instance_id") or "") or None,
+                )
+            if rebound:
+                # Terminate old sidecar BEFORE saving the new config.json so watcher cannot
+                # spawn the new sidecar only for us to kill it milliseconds later.
+                terminate_existing_sidecar(target_dir)
+                reset_instance_scoped_sidecar_state(target_dir)
+
+            ident["instance_id"] = canonical_id
+            if local_install_id:
+                ident["gateway_install_id"] = local_install_id
+            ident["control_plane_url"] = base
+            if effective_addr:
+                ident["gateway_addr"] = effective_addr
+            ident["pop_manifest_b64"] = resp["popManifestB64"]
+            # Always clear stale credentials before writing new enrollment tokens.
+            ident.pop("session_token", None)
+            ident.pop("gateway_token", None)
+            ident.pop("pre_auth_key", None)
+            if resp.get("sessionToken"):
+                ident["session_token"] = resp["sessionToken"]
+            if resp.get("gatewayToken"):
+                ident["gateway_token"] = resp["gatewayToken"]
+            save_config(target_dir, ident)
 
     out: Dict[str, Any] = {
         "ok": True,
         "instanceId": canonical_id,
         "sidecarStarting": True,
+        "rebound": rebound,
     }
+    if rebound and prev_instance_id:
+        out["previousInstanceId"] = prev_instance_id
     if local_install_id:
         out["installId"] = str(local_install_id)
     if resp.get("keyEpoch") is not None:
@@ -246,6 +339,9 @@ def unbind_local_enrollment(state_dir: Optional[Path] = None) -> Dict[str, Any]:
         cfg = load_config(target_dir)
         had_enrollment = is_config_enrolled(cfg)
         prev_id = str(cfg.get("instance_id") or "") or None
+        if had_enrollment:
+            terminate_existing_sidecar(target_dir)
+            reset_instance_scoped_sidecar_state(target_dir)
         for key in ("instance_id", "pop_manifest_b64", "session_token", "gateway_token", "pre_auth_key"):
             cfg.pop(key, None)
         if cfg:

@@ -214,7 +214,9 @@ class AntiBrickRecoveryTests(unittest.TestCase):
 
                     target_path = cache / f"v{PLUGIN_VERSION}" / asset
                     deadline = time.monotonic() + 3.0
-                    while time.monotonic() < deadline and (len(spawned) < 2 or spawned[-1] != str(target_path)):
+                    while time.monotonic() < deadline and (
+                        len(spawned) < 2 or spawned[-1] != str(target_path) or not mgr.is_running()
+                    ):
                         time.sleep(0.03)
                     self.assertGreaterEqual(len(spawned), 2)
                     self.assertEqual(spawned[-1], str(target_path))
