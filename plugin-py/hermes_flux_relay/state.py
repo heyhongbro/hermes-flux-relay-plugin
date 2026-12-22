@@ -25,8 +25,16 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-PLUGIN_VERSION = "0.1.13-pre.2"
+PLUGIN_VERSION = "0.1.13"
+LEGACY_CONTROL_PLANE_URL = "https://cloud.hermesflux.com"
 DEFAULT_CONTROL_PLANE_URL = "https://broker.hermesflux.com"
+
+
+def migrate_legacy_control_plane_url(url: str) -> str:
+    clean = str(url or "").strip().rstrip("/")
+    if clean.lower() == LEGACY_CONTROL_PLANE_URL:
+        return DEFAULT_CONTROL_PLANE_URL
+    return clean
 DEFAULT_GATEWAY_ADDR = "127.0.0.1:9119"
 _INVALID_INSTALL_IDS = frozenset({"unknown", "default", "none", "null"})
 _logger = logging.getLogger(__name__)
@@ -486,7 +494,11 @@ def load_config(state_dir: Path) -> Dict[str, Any]:
     if not path.exists():
         return {}
     raw = json.loads(path.read_text(encoding="utf-8"))
-    return raw if isinstance(raw, dict) else {}
+    if not isinstance(raw, dict):
+        return {}
+    if raw.get("control_plane_url"):
+        raw["control_plane_url"] = migrate_legacy_control_plane_url(str(raw["control_plane_url"]))
+    return raw
 
 
 def save_config(state_dir: Path, data: Dict[str, Any]) -> Path:
@@ -611,7 +623,7 @@ def build_sidecar_env(
 
     env: Dict[str, str] = {
         "HERMES_RELAY_INSTANCE_ID": str(cfg["instance_id"]),
-        "HERMES_RELAY_CONTROL_PLANE_URL": str(cfg["control_plane_url"]),
+        "HERMES_RELAY_CONTROL_PLANE_URL": migrate_legacy_control_plane_url(str(cfg["control_plane_url"])),
         "HERMES_RELAY_POP_MANIFEST_B64": str(cfg["pop_manifest_b64"]),
         "HERMES_RELAY_ROOT_VK_HEX": str(cfg["root_pub_key_hex"]),
         "HERMES_RELAY_ED25519_SEED_HEX": str(cfg["ed25519_seed_hex"]),

@@ -310,7 +310,7 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(len(token_bodies), 1)
             self.assertNotIn("sess_gw_secret", out_buf.getvalue())
             saved = load_config(sdir)
-            self.assertEqual(saved["control_plane_url"], "https://cloud.hermesflux.com")
+            self.assertEqual(saved["control_plane_url"], "https://broker.hermesflux.com")
             self.assertEqual(saved["session_token"], "sess_gw_secret")
             self.assertEqual(saved["pop_manifest_b64"], "AQID")
 
@@ -349,7 +349,7 @@ class PluginPyTests(unittest.TestCase):
                 mgr.on_gateway_startup({"sidecar_bin": str(fake_bin), "state_dir": str(sdir)})
             self.assertEqual(captured_env.get("HERMES_RELAY_INSTANCE_ID"), ident["instance_id"])
             self.assertEqual(captured_env.get("HERMES_RELAY_GATEWAY_TOKEN"), "sess_gw_secret")
-            self.assertEqual(captured_env.get("HERMES_RELAY_CONTROL_PLANE_URL"), "https://cloud.hermesflux.com")
+            self.assertEqual(captured_env.get("HERMES_RELAY_CONTROL_PLANE_URL"), "https://broker.hermesflux.com")
             self.assertEqual(captured_env.get("HERMES_GATEWAY_ADDR"), "127.0.0.1:9119")
 
             # Mismatched rootPubKeyHex on subsequent up/login is rejected
@@ -670,7 +670,7 @@ class PluginPyTests(unittest.TestCase):
         pkg_yaml = (py_root / "hermes_flux_relay" / "plugin.yaml").read_text(encoding="utf-8")
         self.assertEqual(root_yaml, py_yaml)
         self.assertEqual(root_yaml, pkg_yaml)
-        self.assertIn('version: "0.1.13-pre.2"', root_yaml)
+        self.assertIn('version: "0.1.13"', root_yaml)
         self.assertIn('"cryptography>=42.0.0,<60.0.0"', root_yaml)
         self.assertNotIn("entry_point:", root_yaml)
         self.assertIn("name: HERMES_RELAY_CONTROL_PLANE_URL", root_yaml)
@@ -754,7 +754,7 @@ class PluginPyTests(unittest.TestCase):
                         rc = cli_cmds["relay"]["handler_fn"](parsed)
                     self.assertEqual(rc, 0)
                     payload = json.loads(out_buf.getvalue())
-                    self.assertEqual(payload["version"], "0.1.13-pre.2")
+                    self.assertEqual(payload["version"], "0.1.13")
 
                     parsed_help = top.parse_args(["relay"])
                     help_buf = io.StringIO()
@@ -821,7 +821,7 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(rc_s, 0)
             st = json.loads(out_status.getvalue())
             self.assertTrue(st["pluginInstalled"])
-            self.assertEqual(st["version"], "0.1.13-pre.2")
+            self.assertEqual(st["version"], "0.1.13")
 
             out_uninst = io.StringIO()
             with mock.patch("hermes_flux_relay.plugin_install.find_hermes_cli", return_value=str(fake_cli)):
@@ -1852,6 +1852,44 @@ class PluginPyTests(unittest.TestCase):
             saved = load_config(sdir)
             self.assertEqual(saved["gateway_token"], "hf_gw_up_payload.sig")
             self.assertEqual(saved["session_token"], "sess_up_tok")
+
+    def test_legacy_cloud_control_plane_url_migrates_to_broker(self) -> None:
+        from hermes_flux_relay.state import build_sidecar_env, migrate_legacy_control_plane_url
+
+        self.assertEqual(
+            migrate_legacy_control_plane_url("https://cloud.hermesflux.com"),
+            "https://broker.hermesflux.com",
+        )
+        self.assertEqual(
+            migrate_legacy_control_plane_url("https://cloud.hermesflux.com/"),
+            "https://broker.hermesflux.com",
+        )
+        self.assertEqual(
+            migrate_legacy_control_plane_url("http://127.0.0.1:4100"),
+            "http://127.0.0.1:4100",
+        )
+        self.assertEqual(
+            migrate_legacy_control_plane_url("https://saved-cp.example"),
+            "https://saved-cp.example",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "relay"
+            base_cfg = {
+                "instance_id": "inst_mig_1",
+                "control_plane_url": "https://cloud.hermesflux.com/",
+                "pop_manifest_b64": "AQID",
+                "root_pub_key_hex": "aa" * 32,
+                "ed25519_seed_hex": "11" * 32,
+                "x25519_seed_hex": "22" * 32,
+            }
+            save_config(sdir, base_cfg)
+            loaded = load_config(sdir)
+            self.assertEqual(loaded["control_plane_url"], "https://broker.hermesflux.com")
+            env_migrated = build_sidecar_env(base_cfg, gateway_addr="127.0.0.1:9119", state_dir=sdir)
+            self.assertEqual(env_migrated["HERMES_RELAY_CONTROL_PLANE_URL"], "https://broker.hermesflux.com")
+            custom_cfg = dict(base_cfg, control_plane_url="http://127.0.0.1:4100")
+            env_custom = build_sidecar_env(custom_cfg, gateway_addr="127.0.0.1:9119", state_dir=sdir)
+            self.assertEqual(env_custom["HERMES_RELAY_CONTROL_PLANE_URL"], "http://127.0.0.1:4100")
 
 
 if __name__ == "__main__":
