@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 PLUGIN_VERSION = "0.1.13-pre.1"
-DEFAULT_CONTROL_PLANE_URL = "https://cloud.hermesflux.com"
+DEFAULT_CONTROL_PLANE_URL = "https://broker.hermesflux.com"
 DEFAULT_GATEWAY_ADDR = "127.0.0.1:9119"
 _INVALID_INSTALL_IDS = frozenset({"unknown", "default", "none", "null"})
 _logger = logging.getLogger(__name__)
