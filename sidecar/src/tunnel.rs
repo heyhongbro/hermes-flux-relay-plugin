@@ -47,8 +47,8 @@ const MAX_SESSION_SEND_CREDIT_CAP: i64 = 4 * 1024 * 1024;
 const UPLINK_CREDIT_TAIL_FLUSH_MS: u64 = 35;
 pub const DEFAULT_IDLE_HEARTBEAT_MS: u64 = 10_000;
 const DEFAULT_CP_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-const ON_DEMAND_SYNC_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-const ON_DEMAND_SYNC_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+const ON_DEMAND_SYNC_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const ON_DEMAND_SYNC_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 const ON_DEMAND_SYNC_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(3);
 const GATEWAY_TOKEN_UNSUPPORTED_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
 const GATEWAY_TOKEN_FAILURE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(3);
@@ -4978,7 +4978,17 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod wave2_unit_tests {
-    use super::{compute_high_reserve, CreditFlowTracker};
+    use super::{
+        compute_high_reserve, CreditFlowTracker, ON_DEMAND_SYNC_HTTP_TIMEOUT,
+        ON_DEMAND_SYNC_TOTAL_BUDGET,
+    };
+
+    #[test]
+    fn on_demand_device_sync_timeout_leaves_cross_region_headroom() {
+        assert!(ON_DEMAND_SYNC_HTTP_TIMEOUT >= std::time::Duration::from_secs(8));
+        assert!(ON_DEMAND_SYNC_TOTAL_BUDGET >= std::time::Duration::from_secs(10));
+        assert!(ON_DEMAND_SYNC_TOTAL_BUDGET > ON_DEMAND_SYNC_HTTP_TIMEOUT);
+    }
 
     #[test]
     fn high_reserve_scales_proportionally_and_never_starves_tiny_windows() {
