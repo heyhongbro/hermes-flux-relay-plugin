@@ -514,6 +514,75 @@ class DashboardEnrollmentL2Tests(unittest.TestCase):
             installed_api = (Path(res["pluginDir"]) / "dashboard" / "api.py").read_text(encoding="utf-8")
             self.assertIn('sys.modules.pop(_mod_name, None)', installed_api)
 
+    def test_get_enrollment_status_reads_disk_plugin_yaml_dynamically(self) -> None:
+        from unittest import mock
+        from hermes_flux_relay import enrollment as enrollment_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            state_dir = home / "relay"
+            state_dir.mkdir(parents=True)
+            plugin_dir = home / "plugins" / "hermes-flux-relay"
+            plugin_dir.mkdir(parents=True)
+            manifest = plugin_dir / "plugin.yaml"
+            manifest.write_text(
+                'name: hermes-flux-relay\nversion: "0.1.99"\nmeta:\n  version: "9.9.9"\n',
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(enrollment_mod, "PLUGIN_VERSION", "0.1.12"):
+                st1 = get_enrollment_status(state_dir)
+                self.assertEqual(st1["pluginVersion"], "0.1.99")
+
+                # On-disk upgrade is reflected immediately without re-importing module
+                manifest.write_text(
+                    'name: hermes-flux-relay\nversion: "0.1.100" # inline comment\n',
+                    encoding="utf-8",
+                )
+                st2 = get_enrollment_status(state_dir)
+                self.assertEqual(st2["pluginVersion"], "0.1.100")
+
+    def test_read_installed_plugin_version_non_canonical_dir_and_name_filter(self) -> None:
+        from unittest import mock
+        from hermes_flux_relay import enrollment as enrollment_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            state_dir = home / "relay"
+            state_dir.mkdir(parents=True)
+            # Decoy plugin with different name must be ignored
+            other_dir = home / "plugins" / "aaa-other-plugin"
+            other_dir.mkdir(parents=True)
+            (other_dir / "plugin.yaml").write_text(
+                'name: other-plugin\nversion: "9.9.9"\n',
+                encoding="utf-8",
+            )
+            # Non-canonical clone folder declaring hermes-flux-relay must be picked up
+            alt_dir = home / "plugins" / "hermes-flux-relay-plugin"
+            alt_dir.mkdir(parents=True)
+            (alt_dir / "plugin.yaml").write_text(
+                'name: hermes-flux-relay\n  version: "8.8.8"\nversion: \'0.1.105\'\n',
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(enrollment_mod, "PLUGIN_VERSION", "0.1.12"):
+                self.assertEqual(enrollment_mod.read_installed_plugin_version(state_dir), "0.1.105")
+
+    def test_read_installed_plugin_version_fallback_to_constant(self) -> None:
+        from unittest import mock
+        from hermes_flux_relay import enrollment as enrollment_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "missing.yaml"
+            with mock.patch.object(enrollment_mod, "PLUGIN_VERSION", "0.0.0-sentinel"):
+                self.assertEqual(
+                    enrollment_mod.read_installed_plugin_version(
+                        Path(td) / "state",
+                        _manifest_candidates=[missing],
+                    ),
+                    "0.0.0-sentinel",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

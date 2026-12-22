@@ -8,8 +8,9 @@ import re
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Sequence
 
+from .plugin_install import find_installed_plugin_dir
 from .state import (
     DEFAULT_CONTROL_PLANE_URL,
     PLUGIN_VERSION,
@@ -22,9 +23,13 @@ from .state import (
     read_anti_rollback_root_vk_hex,
     read_local_install_id,
     read_sidecar_pid_record,
+    resolve_hermes_home_dir,
     save_config,
     terminate_existing_sidecar,
 )
+
+_YAML_TOP_LEVEL_NAME_RE = re.compile(r'^name\s*:\s*["\']?([^"\'\s#]+)["\']?\s*(?:#.*)?$')
+_YAML_TOP_LEVEL_VERSION_RE = re.compile(r'^version\s*:\s*["\']?([^"\'\s#]+)["\']?\s*(?:#.*)?$')
 
 _SECRET_PATTERN = re.compile(r"(hf_pre_[A-Za-z0-9_\-]+|Bearer\s+[A-Za-z0-9._\-]+)", re.IGNORECASE)
 _HEX64_PATTERN = re.compile(r"[0-9a-f]{64}")
@@ -158,6 +163,73 @@ def validate_pre_auth_key(raw: Any) -> str:
     return key
 
 
+def _parse_plugin_yaml_version(manifest_path: Path) -> Optional[str]:
+    if not manifest_path.is_file():
+        return None
+    try:
+        content = manifest_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    declared_name: Optional[str] = None
+    declared_version: Optional[str] = None
+    for line in content.splitlines():
+        if declared_name is None:
+            name_match = _YAML_TOP_LEVEL_NAME_RE.match(line)
+            if name_match:
+                declared_name = name_match.group(1).strip()
+        if declared_version is None:
+            ver_match = _YAML_TOP_LEVEL_VERSION_RE.match(line)
+            if ver_match:
+                declared_version = ver_match.group(1).strip()
+    if declared_name is not None and declared_name != "hermes-flux-relay":
+        return None
+    return declared_version or None
+
+
+def read_installed_plugin_version(
+    state_dir: Optional[Path] = None,
+    *,
+    _manifest_candidates: Optional[Sequence[Path]] = None,
+) -> str:
+    """Read live top-level version from on-disk plugin.yaml, falling back to PLUGIN_VERSION."""
+    if _manifest_candidates is not None:
+        candidates = list(_manifest_candidates)
+    else:
+        candidates: list[Path] = []
+        seen: set[str] = set()
+
+        def _add(path: Path) -> None:
+            key = str(path)
+            if key not in seen:
+                seen.add(key)
+                candidates.append(path)
+
+        target_dir = Path(state_dir) if state_dir is not None else default_state_dir()
+        found_near_state = find_installed_plugin_dir(target_dir.parent)
+        if found_near_state is not None:
+            _add(found_near_state / "plugin.yaml")
+        _add(target_dir.parent / "plugins" / "hermes-flux-relay" / "plugin.yaml")
+
+        if state_dir is None:
+            hermes_home = resolve_hermes_home_dir()
+            found_home = find_installed_plugin_dir(hermes_home)
+            if found_home is not None:
+                _add(found_home / "plugin.yaml")
+            _add(hermes_home / "plugins" / "hermes-flux-relay" / "plugin.yaml")
+
+        pkg_dir = Path(__file__).resolve().parent
+        if pkg_dir.parent.name == "plugin-py":
+            _add(pkg_dir.parent.parent / "plugin.yaml")
+        _add(pkg_dir.parent / "plugin.yaml")
+        _add(pkg_dir / "plugin.yaml")
+
+    for candidate in candidates:
+        version = _parse_plugin_yaml_version(candidate)
+        if version:
+            return version
+    return PLUGIN_VERSION
+
+
 def get_enrollment_status(state_dir: Optional[Path] = None) -> Dict[str, Any]:
     target_dir = Path(state_dir) if state_dir is not None else default_state_dir()
     cfg = load_config(target_dir)
@@ -166,7 +238,7 @@ def get_enrollment_status(state_dir: Optional[Path] = None) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "installed": True,
         "enrolled": enrolled,
-        "pluginVersion": PLUGIN_VERSION,
+        "pluginVersion": read_installed_plugin_version(state_dir),
         "sidecarRunning": is_recorded_sidecar_running(pid_rec),
     }
     if enrolled and cfg.get("instance_id"):

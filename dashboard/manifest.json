@@ -1,6 +1,6 @@
 {
   "name": "hermes-flux-relay",
   "label": "Hermes Flux Relay",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "api": "api.py"
 }
