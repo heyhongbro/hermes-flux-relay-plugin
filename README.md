@@ -13,7 +13,7 @@ Open-source zero-trust end-to-end encrypted (E2EE) relay plugin, public protocol
 Specifically, this plugin provides:
 
 - **Gateway Platform Adapter (`flux_relay`)**: Registers via `ctx.register_platform` to manage the local Rust tunnel daemon (`hermes-flux-relay-sidecar`), automatically discovering your local Hermes Gateway loopback port via `/api/status`, enforcing single-instance PID handover across restarts, auto-recovering on unexpected sidecar exits, and shutting down cleanly when the gateway stops or unloads.
-- **Native `hermes relay` CLI Commands**: Registers `hermes relay <login|up|status|devices|revoke>` for browser PKCE pairing (`login`), headless pre-auth key enrollment (`up --auth-key-stdin`), live status & sidecar diagnostics (`status`), and multi-device authorization & revocation (`devices` / `revoke`).
+- **Native `hermes relay` CLI Commands**: Registers `hermes relay <login|up|status|devices|revoke|unbind>` for browser PKCE pairing (`login`), headless pre-auth key enrollment (`up --auth-key-stdin`), live status & sidecar diagnostics (`status`), multi-device authorization & revocation (`devices` / `revoke`), and local enrollment cleanup (`unbind`).
 - **Auditable E2EE Tunneling & Loopback Isolation**: Terminates `Noise_IK_25519_AESGCM_SHA256` inside the local Rust sidecar and forwards only allowlisted HTTP/WebSocket traffic to local loopback (`127.0.0.1` / `[::1]`), ensuring relay POP nodes forward ciphertext only.
 - **Seamless Companion for Hermes Flux Clients**: Lets [Hermes Flux](https://github.com/heyhongbro/hermes-flux) clients reach your gateway whether on LAN, Tailscale, or roaming across mobile networks.
 
@@ -46,14 +46,14 @@ hermes plugins install heyhongbro/hermes-flux-relay-plugin --enable
 hermes plugins validate ~/.hermes/plugins/hermes-flux-relay --install-deps
 ```
 
-Once installed and enabled, manage pairing and relay status with `hermes relay <login|up|status|devices|revoke>`.
+Once installed and enabled, manage pairing and relay status with `hermes relay <login|up|status|devices|revoke|unbind>`.
 
 ### Option 3: Standalone CLI (`uv` / `pipx`)
 
 ```bash
-pipx install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v0.1.12/hermes_flux_relay-0.1.12-py3-none-any.whl
+pipx install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v0.1.15/hermes_flux_relay-0.1.15-py3-none-any.whl
 # or with uv:
-uv tool install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v0.1.12/hermes_flux_relay-0.1.12-py3-none-any.whl
+uv tool install https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v0.1.15/hermes_flux_relay-0.1.15-py3-none-any.whl
 ```
 
 ## Quick Start
@@ -84,9 +84,10 @@ hermes relay revoke --device-id <device-id>
 
 In accordance with the Hermes Plugin Catalog transparency guidelines:
 
-- **Background Sidecar Process & Lifecycle Guard**: Enabling the `flux_relay` platform adapter spawns a persistent local Rust daemon (`hermes-flux-relay-sidecar`) as a child process of the Hermes Gateway. On startup, the plugin enforces single-instance handover per state directory via `sidecar.pid` (only signaling verified `hermes-flux-relay-sidecar` processes) and watches parent stdin EOF so orphaned sidecars exit immediately if the gateway terminates unexpectedly.
+- **Background Sidecar Process & Lifecycle Guard**: Enabling the `flux_relay` platform adapter spawns a persistent local Rust daemon (`hermes-flux-relay-sidecar`) as a child process of the Hermes Gateway with a **strict minimal allowlisted environment** (`build_sidecar_process_env`, never inheriting full gateway process secrets such as LLM API keys or bot tokens; on Windows only `SYSTEMROOT`/`SYSTEMDRIVE`/`WINDIR` are retained for Winsock). On startup, the plugin enforces single-instance handover per state directory via `sidecar.pid` (only signaling verified `hermes-flux-relay-sidecar` processes) and watches parent stdin EOF so orphaned sidecars exit immediately if the gateway terminates unexpectedly.
+- **Authenticated Dashboard API Bridge**: Exposes `dashboard/api.py` (`GET /api/plugins/hermes-flux-relay/status` and `POST /api/plugins/hermes-flux-relay/enroll`) protected by Hermes Gateway authentication, the `X-Hermes-Flux-Enroll: 1` CSRF header, and loopback/Origin/Host DNS-rebinding guards. It never accepts a client-supplied `control_plane_url`.
 - **Loopback-Only Local Gateway Access**: The plugin probes local loopback addresses (`127.0.0.1` / `[::1]`) using `/api/status` (and optionally inspects Hermes' local `spawn-ledger.json` and `gateway_state.json`) to locate the running Hermes Gateway. It never binds public interfaces or forwards non-loopback hosts.
-- **Outbound Network Connections**: Once enrolled, the sidecar and CLI communicate over HTTPS/WSS with the Hermes Flux Control Plane (`https://cloud.hermesflux.com`, overrideable via `HERMES_RELAY_CONTROL_PLANE_URL`) and TUF-verified Relay POP endpoints to maintain the encrypted tunnel and fetch POP assignments.
+- **Outbound Network Connections**: Once enrolled, the sidecar and CLI communicate over HTTPS/WSS with the Hermes Flux Control Plane (`https://broker.hermesflux.com`, automatically migrating legacy `https://cloud.hermesflux.com` configs, overrideable via `HERMES_RELAY_CONTROL_PLANE_URL`) and TUF-verified Relay POP endpoints to maintain the encrypted tunnel and fetch POP assignments.
 - **Version-Pinned Sidecar Binary Download**: If no local `HERMES_RELAY_SIDECAR_BIN` is provided, first run fetches the platform binary (`hermes-flux-relay-sidecar-<triple>`) from the version-pinned release mirror (`https://www.hermesflux.com/releases/relay/v<version>`, falling back to `https://github.com/heyhongbro/hermes-flux-relay-plugin/releases/download/v<version>`). The downloaded binary must pass embedded Ed25519 signature verification over `SHA256SUMS.sig` and SHA-256 verification before execution (`.github/workflows/release-sidecar.yml` also generates GitHub SLSA build provenance attestations for tagged releases). It never modifies or replaces the plugin's own Python source files.
 - **Local State & Credentials**: Enrollment state, generated Ed25519/X25519 gateway keys, anti-rollback counters, and `sidecar.pid` are stored with `0700`/`0600` permissions under `$HERMES_HOME/relay/` (or `~/.hermes-flux-relay/`). The plugin never reads credential stores belonging to other tools and never persists plaintext gateway passwords on disk.
 - **Interactive Browser Pairing**: Running `hermes relay login` starts a temporary loopback HTTP callback server (`127.0.0.1:0/cb`) with a finite timeout (default 300s) and launches the system browser unless `--no-browser` or `--no-wait` is passed. Unattended and cron workflows should use `hermes relay up --auth-key-stdin`.

@@ -37,6 +37,7 @@ from .state import (
     PLUGIN_VERSION,
     GatewayDiscoveryError,
     build_sidecar_env,
+    build_sidecar_process_env,
     clear_sidecar_pid_record,
     default_state_dir,
     discover_gateway_addr,
@@ -750,8 +751,7 @@ def _dispatch_args(
                 cfg["preferred_pop"] = str(args.preferred_pop).strip()
             if getattr(args, "preferred_region", None):
                 cfg["preferred_region"] = str(args.preferred_region).strip()
-            env = os.environ.copy()
-            env.update(
+            env = build_sidecar_process_env(
                 build_sidecar_env(
                     cfg,
                     gateway_addr=gateway_addr,
@@ -798,20 +798,17 @@ def _dispatch_args(
             explicit_addr=args.gateway_addr,
             saved_cfg=cfg,
         )
-        env = os.environ.copy()
-        env.update(
-            build_sidecar_env(
-                cfg,
-                gateway_addr=gateway_addr,
-                state_dir=state_dir,
-                insecure_ws_test=bool(args.insecure_ws_test),
-            )
+        sidecar_env = build_sidecar_env(
+            cfg,
+            gateway_addr=gateway_addr,
+            state_dir=state_dir,
+            insecure_ws_test=bool(args.insecure_ws_test),
         )
+        env = build_sidecar_process_env(sidecar_env)
         bin_path = resolve_sidecar_binary(explicit_path=args.sidecar_bin)
         terminate_existing_sidecar(state_dir)
         popen = popen_fn or subprocess.Popen
-        env_with_stdin = dict(env)
-        env_with_stdin["HERMES_RELAY_WATCH_STDIN_EOF"] = "1"
+        env_with_stdin = build_sidecar_process_env(sidecar_env, watch_stdin_eof=True)
         try:
             proc = popen([str(bin_path)], env=env_with_stdin, stdin=subprocess.PIPE)
         except TypeError:

@@ -25,7 +25,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-PLUGIN_VERSION = "0.1.14"
+PLUGIN_VERSION = "0.1.15"
 LEGACY_CONTROL_PLANE_URL = "https://cloud.hermesflux.com"
 DEFAULT_CONTROL_PLANE_URL = "https://broker.hermesflux.com"
 
@@ -597,6 +597,7 @@ def build_sidecar_env(
     gateway_addr: Optional[str] = None,
     state_dir: Optional[Path] = None,
     insecure_ws_test: bool = False,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, str]:
     required = [
         "instance_id",
@@ -612,16 +613,17 @@ def build_sidecar_env(
             f"Relay gateway not enrolled yet (missing {', '.join(missing)}). Run `hermes-flux-relay login` or `hermes-flux-relay up` first."
         )
 
+    env_map = os.environ if env is None else env
     resolved_gateway_addr = validate_loopback_gateway_addr(
         str(
             gateway_addr
-            or os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
+            or str(env_map.get("HERMES_GATEWAY_ADDR") or "").strip()
             or cfg.get("gateway_addr")
             or DEFAULT_GATEWAY_ADDR
         )
     )
 
-    env: Dict[str, str] = {
+    out_env: Dict[str, str] = {
         "HERMES_RELAY_INSTANCE_ID": str(cfg["instance_id"]),
         "HERMES_RELAY_CONTROL_PLANE_URL": migrate_legacy_control_plane_url(str(cfg["control_plane_url"])),
         "HERMES_RELAY_POP_MANIFEST_B64": str(cfg["pop_manifest_b64"]),
@@ -631,23 +633,98 @@ def build_sidecar_env(
         "HERMES_GATEWAY_ADDR": resolved_gateway_addr,
     }
     if state_dir is not None:
-        env["HERMES_RELAY_STATE_DIR"] = str(state_dir)
+        out_env["HERMES_RELAY_STATE_DIR"] = str(state_dir)
     gw_tok = cfg.get("gateway_token") or cfg.get("session_token")
     if gw_tok:
-        env["HERMES_RELAY_GATEWAY_TOKEN"] = str(gw_tok)
+        out_env["HERMES_RELAY_GATEWAY_TOKEN"] = str(gw_tok)
     if insecure_ws_test:
-        env["HERMES_RELAY_INSECURE_WS_TEST"] = "1"
-    pref_pop = os.environ.get("HERMES_RELAY_PREFERRED_POP", "").strip() or str(cfg.get("preferred_pop") or "").strip()
+        out_env["HERMES_RELAY_INSECURE_WS_TEST"] = "1"
+    pref_pop = (
+        str(env_map.get("HERMES_RELAY_PREFERRED_POP") or "").strip()
+        or str(cfg.get("preferred_pop") or "").strip()
+    )
     if pref_pop:
-        env["HERMES_RELAY_PREFERRED_POP"] = pref_pop
-    pref_region = os.environ.get("HERMES_RELAY_PREFERRED_REGION", "").strip() or str(cfg.get("preferred_region") or "").strip()
+        out_env["HERMES_RELAY_PREFERRED_POP"] = pref_pop
+    pref_region = (
+        str(env_map.get("HERMES_RELAY_PREFERRED_REGION") or "").strip()
+        or str(cfg.get("preferred_region") or "").strip()
+    )
     if pref_region:
-        env["HERMES_RELAY_PREFERRED_REGION"] = pref_region
+        out_env["HERMES_RELAY_PREFERRED_REGION"] = pref_region
     if state_dir is not None:
         t_state = load_or_create_telemetry_state(state_dir)
-        env["HERMES_RELAY_TELEMETRY_ID"] = str(t_state["anon_plugin_id"])
-        env["HERMES_RELAY_TELEMETRY_ENABLED"] = "1" if is_telemetry_enabled(t_state) else "0"
-    return env
+        out_env["HERMES_RELAY_TELEMETRY_ID"] = str(t_state["anon_plugin_id"])
+        out_env["HERMES_RELAY_TELEMETRY_ENABLED"] = (
+            "1" if is_telemetry_enabled(t_state, env=env_map) else "0"
+        )
+    return out_env
+
+
+_WINDOWS_RUNTIME_ENV_KEYS: tuple[str, ...] = (
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+)
+
+
+def _lookup_env_case_insensitive(env_map: Mapping[str, str], target_upper: str) -> str:
+    direct = env_map.get(target_upper)
+    if direct is not None and str(direct).strip():
+        return str(direct).strip()
+    for k, v in env_map.items():
+        if k.upper() == target_upper and v is not None and str(v).strip():
+            return str(v).strip()
+    return ""
+
+
+def _parse_positive_int_env(raw: Optional[str]) -> Optional[str]:
+    text = str(raw or "").strip()
+    if text.isascii() and text.isdigit() and int(text) > 0:
+        return str(int(text))
+    return None
+
+
+def build_sidecar_process_env(
+    sidecar_env: Optional[Mapping[str, str]] = None,
+    *,
+    source_env: Optional[Mapping[str, str]] = None,
+    platform_name: Optional[str] = None,
+    watch_stdin_eof: bool = False,
+) -> Dict[str, str]:
+    """Build a strict minimal environment dict for spawning hermes-flux-relay-sidecar."""
+    src = os.environ if source_env is None else source_env
+    plat = os.name if platform_name is None else platform_name
+    out: Dict[str, str] = {}
+
+    if plat == "nt":
+        for key in _WINDOWS_RUNTIME_ENV_KEYS:
+            val = _lookup_env_case_insensitive(src, key)
+            if val:
+                out[key] = val
+
+    gw_ver = str(src.get("HERMES_GATEWAY_VERSION") or "").strip()
+    if gw_ver:
+        out["HERMES_GATEWAY_VERSION"] = gw_ver
+
+    for ms_key in ("HERMES_RELAY_HEARTBEAT_MS", "HERMES_RELAY_BLACKHOLE_TIMEOUT_MS"):
+        parsed = _parse_positive_int_env(src.get(ms_key))
+        if parsed is not None:
+            out[ms_key] = parsed
+
+    if str(src.get("DO_NOT_TRACK") or "").strip() == "1":
+        out["DO_NOT_TRACK"] = "1"
+    if str(src.get("HERMES_TELEMETRY") or "").strip() == "0":
+        out["HERMES_TELEMETRY"] = "0"
+
+    if sidecar_env:
+        for k, v in sidecar_env.items():
+            if v is not None:
+                out[str(k)] = str(v)
+
+    if watch_stdin_eof:
+        out["HERMES_RELAY_WATCH_STDIN_EOF"] = "1"
+
+    return out
 
 
 def telemetry_config_path(state_dir: Path) -> Path:
