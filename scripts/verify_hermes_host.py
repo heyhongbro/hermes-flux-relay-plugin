@@ -560,7 +560,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             env["USERPROFILE"] = str(isolated_home)
             env["HERMES_HOME"] = str(hermes_home)
             env["HERMES_RELAY_CONTROL_PLANE_URL"] = f"http://{cp_addr}"
+            env["OPENAI_API_KEY"] = "sk-sentinel-must-not-leak-to-sidecar"
+            env["ANTHROPIC_API_KEY"] = "sk-ant-sentinel-must-not-leak"
             env["HERMES_RELAY_INSECURE_WS_TEST"] = "1"
+            env["HERMES_RELAY_ROOT_KEYRING_HEX"] = "aa" * 32
             env["PYTHONUTF8"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
             env.pop("HERMES_GATEWAY_ADDR", None)
@@ -774,6 +777,34 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 if secret_val:
                                     assert secret_val not in cmdline_text, f"{secret_key} leaked in /proc/{pid1}/cmdline"
                             assert state.pre_auth_key not in cmdline_text
+
+                        environ_path = Path(f"/proc/{pid1}/environ")
+                        if environ_path.is_file():
+                            proc_env: Dict[str, str] = {}
+                            for entry in environ_path.read_bytes().split(b"\x00"):
+                                if not entry or b"=" not in entry:
+                                    continue
+                                raw_k, raw_v = entry.split(b"=", 1)
+                                proc_env[raw_k.decode("utf-8", errors="ignore")] = raw_v.decode("utf-8", errors="ignore")
+                            for forbidden_key in (
+                                "OPENAI_API_KEY",
+                                "ANTHROPIC_API_KEY",
+                                "HERMES_RELAY_INSECURE_WS_TEST",
+                                "HERMES_RELAY_ROOT_KEYRING_HEX",
+                                "PATH",
+                                "HOME",
+                            ):
+                                assert forbidden_key not in proc_env, f"{forbidden_key} leaked in /proc/{pid1}/environ"
+                            for sentinel_val in (
+                                "sk-sentinel-must-not-leak-to-sidecar",
+                                "sk-ant-sentinel-must-not-leak",
+                            ):
+                                assert sentinel_val not in proc_env.values(), (
+                                    f"sentinel secret leaked in /proc/{pid1}/environ"
+                                )
+                            assert proc_env.get("HERMES_RELAY_INSTANCE_ID") == state.canonical_instance_id, (
+                                f"missing HERMES_RELAY_INSTANCE_ID in /proc/{pid1}/environ"
+                            )
 
                         # Kill real Rust sidecar and verify truthful liveness + watchdog auto-restart
                         proc1.kill()

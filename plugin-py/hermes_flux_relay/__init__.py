@@ -30,6 +30,7 @@ from .state import (
     PLUGIN_VERSION,
     GatewayDiscoveryError,
     build_sidecar_env,
+    build_sidecar_process_env,
     clear_sidecar_pid_record,
     config_file_lock,
     config_path,
@@ -216,7 +217,7 @@ class SidecarLifecycleManager:
         )
         if self._running_stale_sidecar:
             self._last_stale_upgrade_attempt = time.monotonic()
-        env = os.environ.copy()
+        sidecar_env: Dict[str, str] = {}
         gateway_addr = self._resolve_gateway_addr(cfg, saved_cfg)
         if self._is_enrolled(saved_cfg):
             if saved_cfg.get("gateway_addr") != gateway_addr:
@@ -230,7 +231,7 @@ class SidecarLifecycleManager:
                             pass
                         saved_cfg = latest
             try:
-                env.update(
+                sidecar_env.update(
                     build_sidecar_env(
                         saved_cfg,
                         gateway_addr=gateway_addr,
@@ -240,14 +241,17 @@ class SidecarLifecycleManager:
                 )
             except ValueError:
                 pass
-        env["HERMES_GATEWAY_ADDR"] = gateway_addr
+        sidecar_env["HERMES_GATEWAY_ADDR"] = gateway_addr
+        sidecar_env.setdefault("HERMES_RELAY_STATE_DIR", str(state_dir))
         if cfg.get("instance_id"):
-            env["HERMES_RELAY_INSTANCE_ID"] = str(cfg["instance_id"])
+            sidecar_env["HERMES_RELAY_INSTANCE_ID"] = str(cfg["instance_id"])
+        if cfg.get("insecure_ws_test"):
+            sidecar_env["HERMES_RELAY_INSECURE_WS_TEST"] = "1"
         # Never pass auth tokens or pre-auth keys via command-line argv
         terminate_existing_sidecar(state_dir)
         popen = self._popen_fn or subprocess.Popen
-        env_with_stdin = dict(env)
-        env_with_stdin["HERMES_RELAY_WATCH_STDIN_EOF"] = "1"
+        env = build_sidecar_process_env(sidecar_env)
+        env_with_stdin = build_sidecar_process_env(sidecar_env, watch_stdin_eof=True)
         try:
             self._proc = popen(
                 [str(bin_path)],
