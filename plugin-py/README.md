@@ -27,7 +27,7 @@ pip install -e ./plugin-py
 在发布 GitHub Release 之前，可通过 `--sidecar-bin` 或环境变量 `HERMES_RELAY_SIDECAR_BIN` 指定编译好的 `hermes-flux-relay-sidecar` 可执行文件：
 
 ```bash
-# 浏览器扫码/登录授权绑定（默认控制面 https://cloud.hermesflux.com，测试期可用 --control-plane 覆盖）
+# 浏览器扫码/登录授权绑定（默认控制面 https://broker.hermesflux.com，测试期可用 --control-plane 覆盖）
 hermes-flux-relay login
 
 # 或无头服务器用一次性 Pre-Auth Key 入网（默认指向本地 Gateway 127.0.0.1:9119）

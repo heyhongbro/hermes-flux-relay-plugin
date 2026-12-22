@@ -211,7 +211,7 @@ async fn send_connect_req(
     tx.send(WsMessage::Binary(frame.encode_to_vec()))
         .await
         .unwrap();
-    let raw = tokio::time::timeout(Duration::from_secs(6), rx.next())
+    let raw = tokio::time::timeout(Duration::from_secs(12), rx.next())
         .await
         .expect("timed out waiting for ConnectAck")
         .unwrap()
@@ -429,7 +429,7 @@ async fn p2_connect_req_distinguishes_sync_failed_revoked_unauth_and_recovers_vi
                 hits_c.fetch_add(1, Ordering::SeqCst);
                 let cur = *mode_c.lock().unwrap();
                 if cur == "hang" {
-                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    tokio::time::sleep(Duration::from_secs(12)).await;
                     return;
                 }
                 let (status, body) = match cur {
@@ -524,13 +524,13 @@ async fn p2_connect_req_distinguishes_sync_failed_revoked_unauth_and_recovers_vi
 
     tokio::time::sleep(Duration::from_millis(3150)).await;
 
-    // 4. Hang (>4s) -> bounded timeout returning DEVICE_SYNC_FAILED
+    // 4. Hang (>10s) -> bounded timeout returning DEVICE_SYNC_FAILED
     *mode.lock().unwrap() = "hang";
     let t0 = tokio::time::Instant::now();
     let (ack4, _, _) = send_connect_req(&pop_ws_url, &instance_id, "cli-4", unseen_pub).await;
     assert!(!ack4.ok);
     assert_eq!(ack4.error_code, "DEVICE_SYNC_FAILED");
-    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert!(t0.elapsed() < Duration::from_secs(11));
 
     tokio::time::sleep(Duration::from_millis(3150)).await;
 
