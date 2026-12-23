@@ -330,6 +330,42 @@ class MultiProfileHermesHomeTests(unittest.TestCase):
                 os.environ.pop("HERMES_RELAY_STATE_DIR", None)
                 self.assertEqual(default_state_dir(), work_profile / "relay")
 
+    def test_enrollment_with_custom_state_dir_falls_back_to_active_hermes_home_install_id(self) -> None:
+        from hermes_flux_relay.enrollment import enroll_with_pre_auth_key, get_enrollment_status
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hermes_home = Path(tmp) / "active-hermes-home"
+            custom_state_dir = Path(tmp) / "isolated-dash-state"
+            hermes_home.mkdir()
+            custom_state_dir.mkdir()
+            (hermes_home / "install_id").write_text("gw_custom_state_dir_001\n", encoding="utf-8")
+
+            captured_bodies: list[dict[str, object]] = []
+
+            def fake_http(url: str, *, method: str = "POST", body=None, timeout_sec: int = 15):  # noqa: ARG001
+                captured_bodies.append(dict(body or {}))
+                return {
+                    "ok": True,
+                    "instanceId": "inst_custom_state",
+                    "popManifestB64": "AQID",
+                    "rootPubKeyHex": "11" * 32,
+                }
+
+            fake_mod = types.ModuleType("hermes_constants")
+            fake_mod.get_hermes_home = lambda: hermes_home  # type: ignore[attr-defined]
+
+            with mock.patch.dict(sys.modules, {"hermes_constants": fake_mod}):
+                st = get_enrollment_status(state_dir=custom_state_dir)
+                self.assertEqual(st.get("installId"), "gw_custom_state_dir_001")
+                res = enroll_with_pre_auth_key(
+                    "hf_pre_custom_state_dir_test",
+                    state_dir=custom_state_dir,
+                    control_plane_url="https://broker.example.invalid",
+                    http_json=fake_http,
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(captured_bodies[0].get("install_id"), "gw_custom_state_dir_001")
+
 
 class PinnedSidecarChecksumTests(unittest.TestCase):
     EXPECTED_ASSETS = (

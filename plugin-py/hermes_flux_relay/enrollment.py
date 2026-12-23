@@ -246,9 +246,10 @@ def get_enrollment_status(state_dir: Optional[Path] = None) -> Dict[str, Any]:
     }
     if enrolled and cfg.get("instance_id"):
         out["instanceId"] = str(cfg["instance_id"])
-    local_install_id = cfg.get("gateway_install_id") or read_local_install_id(
-        hermes_home=(target_dir.parent if state_dir is not None else None),
-        saved_cfg=cfg,
+    local_install_id = (
+        cfg.get("gateway_install_id")
+        or (read_local_install_id(hermes_home=target_dir.parent, saved_cfg=None) if state_dir is not None else None)
+        or read_local_install_id(saved_cfg=cfg)
     )
     if local_install_id:
         out["installId"] = str(local_install_id)
@@ -299,9 +300,14 @@ def enroll_with_pre_auth_key(
             instance_id = str(ident["instance_id"])
             gw_pub_hex = str(ident["gw_pub_key_hex"])
             gw_id_hex = str(ident["gw_identity_pub_key_hex"])
-            local_install_id = ident.get("gateway_install_id") or read_local_install_id(
-                hermes_home=(target_dir.parent if state_dir is not None else None),
-                saved_cfg=ident,
+            local_install_id = (
+                ident.get("gateway_install_id")
+                or (
+                    read_local_install_id(hermes_home=target_dir.parent, saved_cfg=None)
+                    if state_dir is not None
+                    else None
+                )
+                or read_local_install_id(saved_cfg=ident)
             )
 
         ex_body: Dict[str, Any] = {
