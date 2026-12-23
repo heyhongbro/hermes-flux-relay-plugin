@@ -17,6 +17,7 @@ message PopEndpoint {
   string wss_host = 3;
   uint32 port = 4;
   string spki_pin_sha256 = 5; // Optional TLS SPKI pin (base64)
+  bool allow_plaintext = 6; // Optional: allow ws:// / http:// on non-443 when spki_pin_sha256 is empty
 }
 
 message DelegatedSigningKey {

@@ -235,6 +235,7 @@ fn make_manifest(root_sk: &SigningKey, pop_addr: SocketAddr, pop_id: &str) -> he
             wss_host: "127.0.0.1".into(),
             port: pop_addr.port() as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
         cmd_signing_keys: vec![],
     };

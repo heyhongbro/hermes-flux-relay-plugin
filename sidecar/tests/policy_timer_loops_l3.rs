@@ -462,6 +462,7 @@ async fn tc_plug_p1_03_passive_only_2h_zero_probes_then_3x_high_rtt_switches_via
                 wss_host: "127.0.0.1".into(),
                 port: pop1.addr.port() as u32,
                 spki_pin_sha256: String::new(),
+            allow_plaintext: false,
             },
             PopEndpoint {
                 pop_id: "pop-2".into(),
@@ -469,6 +470,7 @@ async fn tc_plug_p1_03_passive_only_2h_zero_probes_then_3x_high_rtt_switches_via
                 wss_host: "127.0.0.1".into(),
                 port: pop2.addr.port() as u32,
                 spki_pin_sha256: String::new(),
+            allow_plaintext: false,
             },
         ],
         cmd_signing_keys: vec![DelegatedSigningKey {
@@ -646,6 +648,7 @@ async fn tc_plug_p1_03_three_timestamp_suppression_ping_timeout_escape_and_stick
             wss_host: "127.0.0.1".into(),
             port: pop_silent.addr.port() as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
         cmd_signing_keys: vec![],
     };
@@ -760,6 +763,7 @@ async fn tc_plug_p1_03_three_timestamp_suppression_ping_timeout_escape_and_stick
             wss_host: "127.0.0.1".into(),
             port: pop_sticky.addr.port() as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
         cmd_signing_keys: vec![DelegatedSigningKey {
             key_id: "kms-1".into(),
@@ -976,6 +980,7 @@ async fn tc_plug_p1_03_three_timestamp_data_suppression_and_rtt_floor() {
                 wss_host: "127.0.0.1".into(),
                 port: pop.addr.port() as u32,
                 spki_pin_sha256: String::new(),
+            allow_plaintext: false,
             }],
             cmd_signing_keys: vec![],
         }
@@ -1123,6 +1128,7 @@ fn tc_plug_p1_03_policy_clamp_and_tuf_anti_rollback_guards() {
             wss_host: "127.0.0.1".into(),
             port: 443,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
         cmd_signing_keys: vec![DelegatedSigningKey {
             key_id: "kms-1".into(),

@@ -62,6 +62,7 @@ fn build_manifest(
             wss_host: "127.0.0.1".into(),
             port: port as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
         cmd_signing_keys: vec![],
     };

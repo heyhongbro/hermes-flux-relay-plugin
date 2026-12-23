@@ -108,5 +108,14 @@
     "reason": "CLIENT_DISCONNECTED",
     "inner_hex": "08e8071213434c49454e545f444953434f4e4e4543544544",
     "tunnel_frame_hex": "08011205636c695f319a011808e8071213434c49454e545f444953434f4e4e4543544544"
+  },
+  "pop_endpoint_plaintext_wire": {
+    "pop_id": "pop-cn-plain-1",
+    "region_id": "cn-east",
+    "wss_host": "203.0.113.10",
+    "port": 14443,
+    "spki_pin_sha256": "",
+    "allow_plaintext": true,
+    "encoded_hex": "0a0e706f702d636e2d706c61696e2d311207636e2d656173741a0c3230332e302e3131332e313020eb703001"
   }
 }

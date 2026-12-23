@@ -884,9 +884,8 @@ async fn start_sidecar_with_policy_cookies_and_auth(
 ) -> Result<SidecarHandle, Box<dyn std::error::Error + Send + Sync>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     validate_loopback_target(config.gateway_addr)?;
-    let (pop_use_tls, normalized_pop_ws_url) = validate_pop_ws_url(&config.pop_ws_url)?;
-    let probe = probe_hermes_gateway_status(config.gateway_addr).await?;
-    info!(?probe, "verified local Hermes Gateway via /api/status");
+    let (pop_use_tls, pop_host_only, pop_port, normalized_pop_ws_url) =
+        parse_pop_ws_url_for_auth(&config.pop_ws_url)?;
 
     let mut anti_rollback = config.state_store.load_anti_rollback()?;
     let keyring = parse_env_root_keyring();
@@ -901,6 +900,17 @@ async fn start_sidecar_with_policy_cookies_and_auth(
     if let Some(env) = &config.initial_manifest {
         tuf.load_bootstrap_manifest(env, now_ms())?;
     }
+    if !pop_use_tls
+        && !crate::tuf::is_loopback_host(&pop_host_only)
+        && (pop_port == 443 || !tuf.ws_url_allows_plaintext(&normalized_pop_ws_url))
+    {
+        return Err(
+            "non-loopback pop_ws_url must use wss:// (plaintext ws:// not authorized by signed PopManifest)"
+                .into(),
+        );
+    }
+    let probe = probe_hermes_gateway_status(config.gateway_addr).await?;
+    info!(?probe, "verified local Hermes Gateway via /api/status");
     config.state_store.save_anti_rollback(tuf.anti_rollback_state())?;
     let expected_pin = tuf
         .pop_pin_for_ws_url(&normalized_pop_ws_url)
@@ -2672,9 +2682,10 @@ pub async fn start_sidecar_supervisor_with_options(
             cfg.preferred_region.as_deref(),
             &tuf,
         );
-        probe_pop_rtts_with_policy(
+        probe_pop_rtts_with_policy_and_plaintext(
             &cand_eps,
             tuf.pop_pins(),
+            tuf.pop_plaintext_ids(),
             &[],
             &active_policy,
             opts.extra_root_ca_der.as_deref(),
@@ -2839,9 +2850,10 @@ pub async fn start_sidecar_supervisor_with_options(
                             cfg.preferred_region.as_deref(),
                             &tuf,
                         );
-                        probe_pop_rtts_with_policy(
+                        probe_pop_rtts_with_policy_and_plaintext(
                             &cand_eps,
                             tuf.pop_pins(),
+                            tuf.pop_plaintext_ids(),
                             &[],
                             &active_policy,
                             extra_ca.as_deref(),
@@ -2950,6 +2962,7 @@ pub async fn start_sidecar_supervisor_with_options(
                     let alt_rtts = probe_candidates_with_telemetry(
                         &cand_eps,
                         tuf.pop_pins(),
+                        tuf.pop_plaintext_ids(),
                         &[current_pop_id.clone()],
                         &active_policy,
                         extra_ca.as_deref(),
@@ -3085,6 +3098,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                         probe_candidates_with_telemetry(
                                             &cand_eps,
                                             tuf.pop_pins(),
+                                            tuf.pop_plaintext_ids(),
                                             &[current_pop_id.clone()],
                                             &active_policy,
                                             extra_ca.as_deref(),
@@ -3223,6 +3237,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                 probe_candidates_with_telemetry(
                                     &cand_eps,
                                     tuf.pop_pins(),
+                                    tuf.pop_plaintext_ids(),
                                     &[],
                                     &active_policy,
                                     extra_ca.as_deref(),
@@ -3442,6 +3457,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                     probe_candidates_with_telemetry(
                                         &cand_eps,
                                         tuf.pop_pins(),
+                                        tuf.pop_plaintext_ids(),
                                         &exclude,
                                         &active_policy,
                                         extra_ca.as_deref(),
@@ -3965,26 +3981,33 @@ async fn control_plane_http_json(
 const MAX_CP_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_POP_PING_RESPONSE_BYTES: usize = 16 * 1024;
 
-fn validate_pop_ws_url(url: &str) -> Result<(bool, String), Box<dyn std::error::Error + Send + Sync>> {
+fn parse_pop_ws_url_for_auth(
+    url: &str,
+) -> Result<(bool, String, u16, String), Box<dyn std::error::Error + Send + Sync>> {
     let Some((scheme_raw, rest)) = url.split_once("://") else {
-        return Err("pop_ws_url must start with wss:// (or loopback ws://)".into());
+        return Err("pop_ws_url must start with wss:// (or authorized ws://)".into());
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
     if scheme_raw.eq_ignore_ascii_case("wss") {
-        let _ = parse_authority_host_and_connect(authority, 443)
+        let (host_only, connect_addr) = parse_authority_host_and_connect(authority, 443)
             .map_err(|e| format!("invalid pop_ws_url: {e}"))?;
-        return Ok((true, format!("wss://{rest}")));
+        let port = connect_addr
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .unwrap_or(443);
+        return Ok((true, host_only, port, format!("wss://{rest}")));
     }
     if scheme_raw.eq_ignore_ascii_case("ws") {
-        let (host_only, _) = parse_authority_host_and_connect(authority, 80)
+        let (host_only, connect_addr) = parse_authority_host_and_connect(authority, 80)
             .map_err(|e| format!("invalid pop_ws_url: {e}"))?;
-        if !crate::tuf::is_loopback_host(&host_only) {
-            return Err("non-loopback pop_ws_url must use wss://".into());
-        }
-        return Ok((false, format!("ws://{rest}")));
+        let port = connect_addr
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .unwrap_or(80);
+        return Ok((false, host_only, port, format!("ws://{rest}")));
     }
-    Err("pop_ws_url must start with wss:// (or loopback ws://)".into())
+    Err("pop_ws_url must start with wss:// (or authorized ws://)".into())
 }
 
 fn parse_authority_host_and_connect(
@@ -4325,6 +4348,7 @@ async fn sync_authorized_devices_from_cp_with_auth(
 async fn probe_candidates_with_telemetry(
     endpoints: &[(String, String, u16)],
     pop_pins: &HashMap<String, String>,
+    plaintext_pops: &HashSet<String>,
     exclude_pop_ids: &[String],
     policy: &SidecarRuntimePolicy,
     extra_root_ca_der: Option<&[u8]>,
@@ -4332,7 +4356,15 @@ async fn probe_candidates_with_telemetry(
     reason: &str,
 ) -> HashMap<String, u32> {
     let t0 = tokio::time::Instant::now();
-    let rtts = probe_pop_rtts_with_policy(endpoints, pop_pins, exclude_pop_ids, policy, extra_root_ca_der).await;
+    let rtts = probe_pop_rtts_with_policy_and_plaintext(
+        endpoints,
+        pop_pins,
+        plaintext_pops,
+        exclude_pop_ids,
+        policy,
+        extra_root_ca_der,
+    )
+    .await;
     if let Some(tel) = telemetry {
         let elapsed_ms = tokio::time::Instant::now().saturating_duration_since(t0).as_millis() as u64;
         tel.record_perf("sidecar_probe_duration_ms", elapsed_ms);
@@ -4480,18 +4512,19 @@ pub async fn probe_single_pop_sample_with_extra_root(
     } else {
         None
     };
-    probe_ws_upgrade_sample(host, port, tls_cfg, sample_budget).await
+    probe_ws_upgrade_sample(host, port, tls_cfg, false, sample_budget).await
 }
 
 async fn probe_ws_upgrade_sample(
     host: &str,
     port: u16,
     tls_cfg: Option<Arc<rustls::ClientConfig>>,
+    allow_non_loopback_plaintext: bool,
     sample_budget: std::time::Duration,
 ) -> Option<u32> {
     use rustls::pki_types::ServerName;
 
-    if tls_cfg.is_none() && !is_loopback_probe_host(host) {
+    if tls_cfg.is_none() && !allow_non_loopback_plaintext && !is_loopback_probe_host(host) {
         return None;
     }
     let bare_host = host
@@ -4507,7 +4540,7 @@ async fn probe_ws_upgrade_sample(
             .take(4)
             .collect();
         for addr in addrs {
-            if tls_cfg.is_none() && !addr.ip().is_loopback() {
+            if tls_cfg.is_none() && !allow_non_loopback_plaintext && !addr.ip().is_loopback() {
                 continue;
             }
             let Ok(tcp) = tokio::net::TcpStream::connect(addr).await else {
@@ -4626,6 +4659,7 @@ async fn probe_http_ping_keepalive(
     host: &str,
     port: u16,
     use_tls: bool,
+    allow_non_loopback_plaintext: bool,
     expected_pin: Option<&str>,
     extra_root_ca_der: Option<&[u8]>,
     samples_count: usize,
@@ -4635,7 +4669,7 @@ async fn probe_http_ping_keepalive(
     use hyper_util::rt::TokioIo;
     use rustls::pki_types::ServerName;
 
-    if !use_tls && !is_loopback_probe_host(host) {
+    if !use_tls && !allow_non_loopback_plaintext && !is_loopback_probe_host(host) {
         return HttpPingOutcome::Failed;
     }
     let bare_host = host
@@ -4658,7 +4692,7 @@ async fn probe_http_ping_keepalive(
     };
     let addrs: Vec<SocketAddr> = addrs_iter.take(4).collect();
     for addr in addrs {
-        if !use_tls && !addr.ip().is_loopback() {
+        if !use_tls && !allow_non_loopback_plaintext && !addr.ip().is_loopback() {
             continue;
         }
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -4706,6 +4740,7 @@ async fn probe_ws_upgrade_resumed(
     host: &str,
     port: u16,
     use_tls: bool,
+    allow_non_loopback_plaintext: bool,
     expected_pin: Option<&str>,
     extra_root_ca_der: Option<&[u8]>,
     samples_count: usize,
@@ -4726,7 +4761,15 @@ async fn probe_ws_upgrade_resumed(
             break;
         }
         let step_budget = rem.min(single_timeout);
-        if let Some(ms) = probe_ws_upgrade_sample(host, port, tls_cfg.clone(), step_budget).await {
+        if let Some(ms) = probe_ws_upgrade_sample(
+            host,
+            port,
+            tls_cfg.clone(),
+            allow_non_loopback_plaintext,
+            step_budget,
+        )
+        .await
+        {
             all_samples.push(ms);
         } else {
             break;
@@ -4767,6 +4810,26 @@ pub async fn probe_pop_rtts_with_policy(
     policy: &SidecarRuntimePolicy,
     extra_root_ca_der: Option<&[u8]>,
 ) -> HashMap<String, u32> {
+    let empty_plaintext = HashSet::new();
+    probe_pop_rtts_with_policy_and_plaintext(
+        endpoints,
+        pop_pins,
+        &empty_plaintext,
+        exclude_pop_ids,
+        policy,
+        extra_root_ca_der,
+    )
+    .await
+}
+
+pub async fn probe_pop_rtts_with_policy_and_plaintext(
+    endpoints: &[(String, String, u16)],
+    pop_pins: &HashMap<String, String>,
+    plaintext_pops: &HashSet<String>,
+    exclude_pop_ids: &[String],
+    policy: &SidecarRuntimePolicy,
+    extra_root_ca_der: Option<&[u8]>,
+) -> HashMap<String, u32> {
     let excluded: HashSet<&str> = exclude_pop_ids.iter().map(String::as_str).collect();
     let total_budget = std::time::Duration::from_millis(policy.probe_total_timeout_ms.max(500));
     let single_timeout = std::time::Duration::from_millis(policy.probe_single_timeout_ms.max(300));
@@ -4782,6 +4845,8 @@ pub async fn probe_pop_rtts_with_policy(
             let host = host.clone();
             let port = *port;
             let expected_pin = pop_pins.get(&pop_id).cloned();
+            let allow_pop_plaintext =
+                plaintext_pops.contains(&pop_id) && expected_pin.is_none() && port != 443;
             let sem_c = Arc::clone(&sem);
             let method = policy.probe_method;
             async move {
@@ -4789,13 +4854,15 @@ pub async fn probe_pop_rtts_with_policy(
                     return None;
                 };
                 let is_loopback = is_loopback_probe_host(&host);
-                let use_tls = !(is_loopback && port != 443);
+                let use_tls = expected_pin.is_some()
+                    || (!(is_loopback && port != 443) && !allow_pop_plaintext);
                 let median_ms = match method {
                     ProbeMethod::HttpPingKeepalive => {
                         match probe_http_ping_keepalive(
                             &host,
                             port,
                             use_tls,
+                            allow_pop_plaintext,
                             expected_pin.as_deref(),
                             extra_root_ca_der,
                             samples_count,
@@ -4810,6 +4877,7 @@ pub async fn probe_pop_rtts_with_policy(
                                     &host,
                                     port,
                                     use_tls,
+                                    allow_pop_plaintext,
                                     expected_pin.as_deref(),
                                     extra_root_ca_der,
                                     samples_count,
@@ -4826,6 +4894,7 @@ pub async fn probe_pop_rtts_with_policy(
                             &host,
                             port,
                             use_tls,
+                            allow_pop_plaintext,
                             expected_pin.as_deref(),
                             extra_root_ca_der,
                             samples_count,

@@ -236,6 +236,7 @@ async fn l3_live_wss_tls_webpki_and_spki_pinning_on_tunnel_and_rtt_probe() {
                 wss_host: "127.0.0.1".into(),
                 port: tls_port as u32,
                 spki_pin_sha256: pin.into(),
+                allow_plaintext: false,
             }],
             cmd_signing_keys: vec![],
         };
@@ -496,6 +497,7 @@ async fn tc_plug_p1_01_terminal_close_codes_stop_supervisor_loop() {
                 wss_host: "127.0.0.1".into(),
                 port: pop_port as u32,
                 spki_pin_sha256: String::new(),
+            allow_plaintext: false,
             }],
             cmd_signing_keys: vec![],
         };
@@ -648,6 +650,7 @@ async fn tc_plug_p1_02_signed_migrate_force_reconnect_and_cmd_epoch_persistence(
                 wss_host: "127.0.0.1".into(),
                 port: pop1_port as u32,
                 spki_pin_sha256: String::new(),
+            allow_plaintext: false,
             },
             PopEndpoint {
                 pop_id: "pop-p1-2".into(),
@@ -655,6 +658,7 @@ async fn tc_plug_p1_02_signed_migrate_force_reconnect_and_cmd_epoch_persistence(
                 wss_host: "127.0.0.1".into(),
                 port: pop2_port as u32,
                 spki_pin_sha256: String::new(),
+            allow_plaintext: false,
             },
         ],
         cmd_signing_keys: vec![DelegatedSigningKey {
@@ -882,6 +886,7 @@ async fn tc_sw_p1_02_sidecar_offline_catalog_and_cp_outage_isolation() {
             wss_host: "127.0.0.1".into(),
             port: pop_port as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
         cmd_signing_keys: vec![],
     };
@@ -1011,6 +1016,7 @@ async fn supervisor_reports_terminal_stop_on_ws_4009_session_displaced() {
             wss_host: "127.0.0.1".into(),
             port: pop_port as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
         cmd_signing_keys: vec![],
     };
