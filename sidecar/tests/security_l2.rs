@@ -556,7 +556,14 @@ fn l2_tuf_resolves_ip_non_443_as_ws_while_keeping_443_wss() {
             PopEndpoint {
                 pop_id: "pop-cn-1".into(),
                 region_id: "cn-east".into(),
-                wss_host: "81.68.249.159".into(),
+                wss_host: "203.0.113.10".into(),
+                port: 14443,
+                spki_pin_sha256: String::new(),
+            },
+            PopEndpoint {
+                pop_id: "pop-local-1".into(),
+                region_id: "local".into(),
+                wss_host: "127.0.0.1".into(),
                 port: 14443,
                 spki_pin_sha256: String::new(),
             },
@@ -566,7 +573,8 @@ fn l2_tuf_resolves_ip_non_443_as_ws_while_keeping_443_wss() {
     let env = sign_envelope(&root_sk, "root-1", DOMAIN_POP_MANIFEST, manifest.encode_to_vec());
     tuf.apply_manifest(&env, now).unwrap();
 
-    // Fail-closed by default: without HERMES_RELAY_INSECURE_WS_TEST=1, non-loopback uses wss://
+    // Non-loopback endpoints ALWAYS use wss://, even if HERMES_RELAY_INSECURE_WS_TEST=1 is set.
+    // Only loopback non-443 endpoints may use plaintext ws:// for local tests.
     std::env::remove_var("HERMES_RELAY_INSECURE_WS_TEST");
     assert_eq!(
         tuf.resolve_pop_ws_url("pop-us-1").as_deref(),
@@ -574,10 +582,13 @@ fn l2_tuf_resolves_ip_non_443_as_ws_while_keeping_443_wss() {
     );
     assert_eq!(
         tuf.resolve_pop_ws_url("pop-cn-1").as_deref(),
-        Some("wss://81.68.249.159:14443")
+        Some("wss://203.0.113.10:14443")
+    );
+    assert_eq!(
+        tuf.resolve_pop_ws_url("pop-local-1").as_deref(),
+        Some("ws://127.0.0.1:14443")
     );
 
-    // Explicit opt-in: HERMES_RELAY_INSECURE_WS_TEST=1 allows ws:// on non-443 while keeping 443 wss://
     std::env::set_var("HERMES_RELAY_INSECURE_WS_TEST", "1");
     assert_eq!(
         tuf.resolve_pop_ws_url("pop-us-1").as_deref(),
@@ -585,7 +596,11 @@ fn l2_tuf_resolves_ip_non_443_as_ws_while_keeping_443_wss() {
     );
     assert_eq!(
         tuf.resolve_pop_ws_url("pop-cn-1").as_deref(),
-        Some("ws://81.68.249.159:14443")
+        Some("wss://203.0.113.10:14443")
+    );
+    assert_eq!(
+        tuf.resolve_pop_ws_url("pop-local-1").as_deref(),
+        Some("ws://127.0.0.1:14443")
     );
     std::env::remove_var("HERMES_RELAY_INSECURE_WS_TEST");
 }
@@ -1293,4 +1308,184 @@ fn tc_plug_p2_02_root_keyring_rotation_and_manifest_expiry_rollback_rejection() 
         tuf.apply_manifest(&make_manifest(3, now - 1, &root_v2_sk, "root-v2"), now),
         Err(TufError::ManifestExpired)
     ));
+}
+
+#[tokio::test]
+async fn l2_network_hardening_rejects_non_loopback_plaintext_http_ws_redirects_and_oversized_body() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use hermes_flux_relay_sidecar::identity::{SidecarIdentity, SidecarStateStore};
+    use hermes_flux_relay_sidecar::tunnel::{request_pop_assignment, start_sidecar, SidecarConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Non-loopback plaintext http:// control plane MUST be rejected immediately (never dial or leak Bearer)
+    let err = request_pop_assignment(
+        "http://203.0.113.10:8080",
+        "inst_hardening",
+        Some("secret_gw_token"),
+        None,
+        &[],
+    )
+    .await
+    .expect_err("non-loopback http:// control plane must be rejected");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("https"),
+        "expected HTTPS enforcement error, got: {err}"
+    );
+
+    // 2. Non-loopback plaintext ws:// POP URL MUST be rejected immediately before connecting
+    let root_sk = SigningKey::from_bytes(&[0x55u8; 32]);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "hermes_sidecar_ws_guard_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let state_store = Arc::new(SidecarStateStore::new(&tmp_dir).unwrap());
+    let ws_err = start_sidecar(SidecarConfig {
+        instance_id: "inst_ws_guard".into(),
+        pop_ws_url: "ws://203.0.113.10:14443".into(),
+        pop_ticket: vec![1, 2, 3],
+        gateway_addr: "127.0.0.1:9119".parse().unwrap(),
+        identity: Arc::new(SidecarIdentity::generate()),
+        state_store,
+        root_verifying_key: root_sk.verifying_key(),
+        initial_manifest: None,
+        control_plane_url: None,
+        gateway_token: None,
+    })
+    .await
+    .err()
+    .expect("non-loopback ws:// POP URL must be rejected");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        ws_err.to_string().to_ascii_lowercase().contains("wss"),
+        "expected WSS enforcement error, got: {ws_err}"
+    );
+
+    // 3. Control plane 307 redirect MUST be refused and never forward Authorization to redirect target
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_addr = trap_listener.local_addr().unwrap();
+    let trap_hits_c = Arc::clone(&trap_hits);
+    let trap_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = trap_listener.accept().await {
+            trap_hits_c.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    let redir_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = redir_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{trap_addr}/steal\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let redir_err = request_pop_assignment(
+        &format!("http://{redir_addr}"),
+        "inst_redir",
+        Some("secret_gw_token"),
+        None,
+        &[],
+    )
+    .await
+    .expect_err("307 redirect from control plane must fail");
+    assert!(redir_err.to_string().contains("307"), "got: {redir_err}");
+    assert_eq!(trap_hits.load(Ordering::SeqCst), 0, "redirect target must receive 0 requests");
+    redir_task.abort();
+    trap_task.abort();
+
+    // 4. Oversized control-plane HTTP response (> 2 MiB) MUST fail with size bound error
+    let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let big_addr = big_listener.local_addr().unwrap();
+    let big_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = big_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let payload_len = 3 * 1024 * 1024;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {payload_len}\r\n\r\n"
+            );
+            let _ = s.write_all(header.as_bytes()).await;
+            let chunk = vec![b' '; 65536];
+            for _ in 0..(payload_len / chunk.len()) {
+                if s.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let big_err = request_pop_assignment(
+        &format!("http://{big_addr}"),
+        "inst_oversized",
+        Some("secret_gw_token"),
+        None,
+        &[],
+    )
+    .await
+    .expect_err("oversized control-plane response body must be rejected");
+    let big_msg = big_err.to_string().to_ascii_lowercase();
+    assert!(
+        big_msg.contains("length limit") || big_msg.contains("limit") || big_msg.contains("large"),
+        "expected size-limit error, got: {big_err}"
+    );
+    big_task.abort();
+
+    // 5. SPKI pin lookup must NOT be bypassed by uppercase host, trailing query, or case-variant scheme
+    let mut tuf = TufVerifier::new(
+        root_sk.verifying_key(),
+        "inst_spki_norm".into(),
+        [0x66u8; 32],
+        AntiRollbackState::default(),
+    );
+    let now = 1_700_000_000_000u64;
+    let m = PopManifest {
+        manifest_version: 1,
+        issued_at_ms: now - 1000,
+        expires_at_ms: now + 60_000,
+        pops: vec![PopEndpoint {
+            pop_id: "pop-us-1".into(),
+            region_id: "us-west".into(),
+            wss_host: "us1.relay.hermesflux.com".into(),
+            port: 443,
+            spki_pin_sha256: "pin-strict-us1".into(),
+        }],
+        cmd_signing_keys: vec![],
+    };
+    let env = sign_envelope(&root_sk, "root-1", DOMAIN_POP_MANIFEST, m.encode_to_vec());
+    tuf.apply_manifest(&env, now).unwrap();
+    assert_eq!(
+        tuf.pop_pin_for_ws_url("WSS://US1.RELAY.HERMESFLUX.COM:443?x=1"),
+        Some("pin-strict-us1")
+    );
+    assert_eq!(
+        tuf.pop_pin_for_ws_url("wss://us1.relay.hermesflux.com?foo=bar"),
+        Some("pin-strict-us1")
+    );
+
+    // 6. Plaintext non-loopback probe helper fails closed immediately
+    assert_eq!(
+        hermes_flux_relay_sidecar::tunnel::probe_single_pop_sample_with_extra_root(
+            "203.0.113.10",
+            14443,
+            false,
+            None,
+            None,
+            std::time::Duration::from_millis(200),
+        )
+        .await,
+        None
+    );
 }

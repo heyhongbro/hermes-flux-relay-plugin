@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import contextvars
 import json
 import logging
 import os
@@ -146,6 +147,7 @@ class SidecarLifecycleManager:
         if cfg.get("sidecar_bin") and cfg.get("instance_id") and not saved_cfg:
             return DEFAULT_GATEWAY_ADDR
         return discover_gateway_addr(
+            hermes_home=cfg.get("hermes_home"),
             saved_cfg=saved_cfg,
             probe_status_fn=self._probe_status_fn,
         )
@@ -537,7 +539,12 @@ class SidecarLifecycleManager:
                             os_errno=getattr(exc, "errno", None),
                         )
 
-            t = threading.Thread(target=_watch_loop, name="hermes-flux-relay-config-watch", daemon=True)
+            watch_ctx = contextvars.copy_context()
+            t = threading.Thread(
+                target=lambda: watch_ctx.run(_watch_loop),
+                name="hermes-flux-relay-config-watch",
+                daemon=True,
+            )
             self._watch_thread = t
             t.start()
 
@@ -549,6 +556,13 @@ class SidecarLifecycleManager:
         """Schedules a zero-restart standby fallback when hot-loaded inside an already-running gateway."""
         if delay_sec < 0:
             return None
+        caller_ctx = contextvars.copy_context()
+        fallback_ctx: Dict[str, Any] = {"watch_interval_sec": watch_interval_sec}
+        try:
+            fallback_ctx["hermes_home"] = str(resolve_hermes_home_dir())
+            fallback_ctx["state_dir"] = str(default_state_dir())
+        except RuntimeError:
+            pass
         with self._lock:
             if self._started or self._stopped:
                 return None
@@ -561,7 +575,7 @@ class SidecarLifecycleManager:
                     if self._started or self._stopped:
                         return
                 try:
-                    self.on_gateway_startup({"watch_interval_sec": watch_interval_sec})
+                    caller_ctx.run(self.on_gateway_startup, dict(fallback_ctx))
                 except Exception as exc:  # noqa: BLE001
                     _logger.warning("Live gateway standby fallback failed: %s", exc)
 
@@ -586,8 +600,20 @@ class SidecarLifecycleManager:
             if self._proc is not None and self._proc.poll() is None:
                 return self._proc
             cfg = dict(ctx or {})
-            self._startup_ctx = cfg
+            if not cfg.get("hermes_home"):
+                try:
+                    cfg["hermes_home"] = str(resolve_hermes_home_dir())
+                except RuntimeError:
+                    pass
             state_dir = self._resolve_state_dir(cfg)
+            if not cfg.get("state_dir"):
+                cfg["state_dir"] = str(state_dir)
+            if not cfg.get("cache_dir") and not cfg.get("sidecar_bin"):
+                try:
+                    cfg["cache_dir"] = str(_bootstrap.resolve_sidecar_cache_base_dir(None))
+                except RuntimeError:
+                    cfg["cache_dir"] = str(state_dir / "bin")
+            self._startup_ctx = cfg
             self._record_config_stat(state_dir)
             saved_cfg = load_config(state_dir)
 

@@ -884,6 +884,7 @@ async fn start_sidecar_with_policy_cookies_and_auth(
 ) -> Result<SidecarHandle, Box<dyn std::error::Error + Send + Sync>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     validate_loopback_target(config.gateway_addr)?;
+    let (pop_use_tls, normalized_pop_ws_url) = validate_pop_ws_url(&config.pop_ws_url)?;
     let probe = probe_hermes_gateway_status(config.gateway_addr).await?;
     info!(?probe, "verified local Hermes Gateway via /api/status");
 
@@ -901,16 +902,18 @@ async fn start_sidecar_with_policy_cookies_and_auth(
         tuf.load_bootstrap_manifest(env, now_ms())?;
     }
     config.state_store.save_anti_rollback(tuf.anti_rollback_state())?;
-    let expected_pin = tuf.pop_pin_for_ws_url(&config.pop_ws_url).map(str::to_string);
+    let expected_pin = tuf
+        .pop_pin_for_ws_url(&normalized_pop_ws_url)
+        .map(str::to_string);
 
-    let (ws_stream, _) = if config.pop_ws_url.starts_with("wss://") {
+    let (ws_stream, _) = if pop_use_tls {
         let tls_cfg = build_tls_client_config_with_extra_root(
             expected_pin.as_deref(),
             true,
             extra_root_ca_der.as_deref(),
         )?;
         let (stream, resp) = tokio_tungstenite::connect_async_tls_with_config(
-            &config.pop_ws_url,
+            &normalized_pop_ws_url,
             None,
             true,
             Some(Connector::Rustls(Arc::new(tls_cfg))),
@@ -918,7 +921,7 @@ async fn start_sidecar_with_policy_cookies_and_auth(
         .await?;
         (stream, resp)
     } else {
-        tokio_tungstenite::connect_async_with_config(&config.pop_ws_url, None, true).await?
+        tokio_tungstenite::connect_async_with_config(&normalized_pop_ws_url, None, true).await?
     };
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
@@ -3959,6 +3962,79 @@ async fn control_plane_http_json(
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
 }
 
+const MAX_CP_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_POP_PING_RESPONSE_BYTES: usize = 16 * 1024;
+
+fn validate_pop_ws_url(url: &str) -> Result<(bool, String), Box<dyn std::error::Error + Send + Sync>> {
+    let Some((scheme_raw, rest)) = url.split_once("://") else {
+        return Err("pop_ws_url must start with wss:// (or loopback ws://)".into());
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if scheme_raw.eq_ignore_ascii_case("wss") {
+        let _ = parse_authority_host_and_connect(authority, 443)
+            .map_err(|e| format!("invalid pop_ws_url: {e}"))?;
+        return Ok((true, format!("wss://{rest}")));
+    }
+    if scheme_raw.eq_ignore_ascii_case("ws") {
+        let (host_only, _) = parse_authority_host_and_connect(authority, 80)
+            .map_err(|e| format!("invalid pop_ws_url: {e}"))?;
+        if !crate::tuf::is_loopback_host(&host_only) {
+            return Err("non-loopback pop_ws_url must use wss://".into());
+        }
+        return Ok((false, format!("ws://{rest}")));
+    }
+    Err("pop_ws_url must start with wss:// (or loopback ws://)".into())
+}
+
+fn parse_authority_host_and_connect(
+    authority: &str,
+    default_port: u16,
+) -> Result<(String, String), String> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("invalid authority".into());
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err("unterminated IPv6 host".into());
+        };
+        let host = &rest[..end];
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("invalid IPv6 literal inside brackets".into());
+        }
+        let after = &rest[end + 1..];
+        let connect_addr = if after.is_empty() {
+            format!("[{host}]:{default_port}")
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            let port: u16 = port_str.parse().map_err(|_| "invalid port".to_string())?;
+            if port == 0 {
+                return Err("port must be non-zero".into());
+            }
+            format!("[{host}]:{port}")
+        } else {
+            return Err("unexpected characters after IPv6 host".into());
+        };
+        return Ok((host.to_string(), connect_addr));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return Err("invalid host:port".into());
+        }
+        let port: u16 = port_str.parse().map_err(|_| "invalid port".to_string())?;
+        if port == 0 {
+            return Err("port must be non-zero".into());
+        }
+        return Ok((host.to_string(), format!("{host}:{port}")));
+    }
+    Ok((authority.to_string(), format!("{authority}:{default_port}")))
+}
+
 async fn control_plane_http_json_typed(
     url: &str,
     method: &str,
@@ -3966,30 +4042,43 @@ async fn control_plane_http_json_typed(
     body: Option<&serde_json::Value>,
     timeout: std::time::Duration,
 ) -> Result<serde_json::Value, CpHttpError> {
-    use http_body_util::{BodyExt, Full};
+    use http_body_util::{BodyExt, Full, Limited};
     use hyper::Request;
     use hyper_util::rt::TokioIo;
     use rustls::pki_types::ServerName;
 
-    let (use_tls, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r, 443u16)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r, 80u16)
+    let Some((scheme_raw, rest)) = url.split_once("://") else {
+        return Err(CpHttpError::other(
+            "control_plane_url must start with http:// or https://",
+        ));
+    };
+    let (use_tls, default_port) = if scheme_raw.eq_ignore_ascii_case("https") {
+        (true, 443u16)
+    } else if scheme_raw.eq_ignore_ascii_case("http") {
+        (false, 80u16)
     } else {
         return Err(CpHttpError::other(
             "control_plane_url must start with http:// or https://",
         ));
     };
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    let no_frag = rest.split('#').next().unwrap_or(rest);
+    let (authority, path) = match no_frag.find(['/', '?']) {
+        Some(idx) if no_frag.as_bytes()[idx] == b'/' => (&no_frag[..idx], &no_frag[idx..]),
+        Some(idx) => (&no_frag[..idx], ""),
+        None => (no_frag, "/"),
     };
-    let host_only = authority.split(':').next().unwrap_or(authority).to_string();
-    let connect_addr = if authority.contains(':') {
-        authority.to_string()
+    let req_uri = if path.is_empty() {
+        format!("/{}", &no_frag[authority.len()..])
     } else {
-        format!("{authority}:{default_port}")
+        path.to_string()
     };
+    let (host_only, connect_addr) = parse_authority_host_and_connect(authority, default_port)
+        .map_err(|e| CpHttpError::other(format!("invalid control_plane_url authority: {e}")))?;
+    if !use_tls && !crate::tuf::is_loopback_host(&host_only) {
+        return Err(CpHttpError::other(
+            "non-loopback control_plane_url must use https://",
+        ));
+    }
 
     let body_bytes = match body {
         Some(v) => serde_json::to_vec(v).map_err(|e| CpHttpError::other(e.to_string()))?,
@@ -3997,7 +4086,7 @@ async fn control_plane_http_json_typed(
     };
     let mut builder = Request::builder()
         .method(method)
-        .uri(path)
+        .uri(&req_uri)
         .header("host", authority)
         .header("accept", "application/json");
     if body.is_some() {
@@ -4011,7 +4100,21 @@ async fn control_plane_http_json_typed(
         .map_err(|e| CpHttpError::other(e.to_string()))?;
 
     let (status, raw) = tokio::time::timeout(timeout, async {
-        let tcp = tokio::net::TcpStream::connect(&connect_addr).await?;
+        let tcp = if use_tls {
+            tokio::net::TcpStream::connect(&connect_addr).await?
+        } else {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&connect_addr).await?.collect();
+            let loopback_addr = addrs
+                .into_iter()
+                .find(|a| a.ip().is_loopback())
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "plaintext http:// resolved to non-loopback address",
+                    )
+                })?;
+            tokio::net::TcpStream::connect(loopback_addr).await?
+        };
         let (status, raw) = if use_tls {
             let mut root_store = rustls::RootCertStore::empty();
             root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -4031,7 +4134,10 @@ async fn control_plane_http_json_typed(
             });
             let res = sender.send_request(req).await?;
             let status = res.status();
-            let raw = res.into_body().collect().await?.to_bytes();
+            let raw = Limited::new(res.into_body(), MAX_CP_HTTP_RESPONSE_BYTES)
+                .collect()
+                .await?
+                .to_bytes();
             (status, raw)
         } else {
             let io = TokioIo::new(tcp);
@@ -4041,7 +4147,10 @@ async fn control_plane_http_json_typed(
             });
             let res = sender.send_request(req).await?;
             let status = res.status();
-            let raw = res.into_body().collect().await?.to_bytes();
+            let raw = Limited::new(res.into_body(), MAX_CP_HTTP_RESPONSE_BYTES)
+                .collect()
+                .await?
+                .to_bytes();
             (status, raw)
         };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((status, raw))
@@ -4350,7 +4459,7 @@ pub fn should_migrate_by_hysteresis(current_rtt_ms: u32, candidate_rtt_ms: u32) 
 }
 
 fn is_loopback_probe_host(host: &str) -> bool {
-    host == "127.0.0.1" || host == "localhost" || host == "::1"
+    crate::tuf::is_loopback_host(host)
 }
 
 pub async fn probe_single_pop_sample_with_extra_root(
@@ -4361,6 +4470,9 @@ pub async fn probe_single_pop_sample_with_extra_root(
     extra_root_ca_der: Option<&[u8]>,
     sample_budget: std::time::Duration,
 ) -> Option<u32> {
+    if !use_tls && !is_loopback_probe_host(host) {
+        return None;
+    }
     let tls_cfg = if use_tls {
         Some(Arc::new(
             build_tls_client_config_with_alpn(expected_pin, true, extra_root_ca_der, false).ok()?,
@@ -4379,7 +4491,14 @@ async fn probe_ws_upgrade_sample(
 ) -> Option<u32> {
     use rustls::pki_types::ServerName;
 
-    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    if tls_cfg.is_none() && !is_loopback_probe_host(host) {
+        return None;
+    }
+    let bare_host = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim());
     let url = probe_ws_url(bare_host, port, tls_cfg.is_some());
     tokio::time::timeout(sample_budget, async {
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare_host, port))
@@ -4388,6 +4507,9 @@ async fn probe_ws_upgrade_sample(
             .take(4)
             .collect();
         for addr in addrs {
+            if tls_cfg.is_none() && !addr.ip().is_loopback() {
+                continue;
+            }
             let Ok(tcp) = tokio::net::TcpStream::connect(addr).await else {
                 continue;
             };
@@ -4463,8 +4585,10 @@ where
             if status.as_u16() != 204 && status.as_u16() != 200 {
                 return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(status);
             }
-            use http_body_util::BodyExt;
-            let _ = res.into_body().collect().await?;
+            use http_body_util::{BodyExt, Limited};
+            let _ = Limited::new(res.into_body(), MAX_POP_PING_RESPONSE_BYTES)
+                .collect()
+                .await?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(status)
         })
         .await;
@@ -4511,7 +4635,14 @@ async fn probe_http_ping_keepalive(
     use hyper_util::rt::TokioIo;
     use rustls::pki_types::ServerName;
 
-    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    if !use_tls && !is_loopback_probe_host(host) {
+        return HttpPingOutcome::Failed;
+    }
+    let bare_host = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim());
     let url_host = crate::tuf::format_url_host(host);
     let authority = format!("{url_host}:{port}");
     let total_rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -4527,6 +4658,9 @@ async fn probe_http_ping_keepalive(
     };
     let addrs: Vec<SocketAddr> = addrs_iter.take(4).collect();
     for addr in addrs {
+        if !use_tls && !addr.ip().is_loopback() {
+            continue;
+        }
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() {
             return HttpPingOutcome::Failed;
@@ -4637,7 +4771,6 @@ pub async fn probe_pop_rtts_with_policy(
     let total_budget = std::time::Duration::from_millis(policy.probe_total_timeout_ms.max(500));
     let single_timeout = std::time::Duration::from_millis(policy.probe_single_timeout_ms.max(300));
     let samples_count = policy.probe_samples.clamp(1, 5);
-    let allow_insecure = std::env::var("HERMES_RELAY_INSECURE_WS_TEST").as_deref() == Ok("1");
     let sem = Arc::new(Semaphore::new(policy.probe_concurrency.clamp(1, 4)));
     let deadline = tokio::time::Instant::now() + total_budget;
 
@@ -4656,7 +4789,7 @@ pub async fn probe_pop_rtts_with_policy(
                     return None;
                 };
                 let is_loopback = is_loopback_probe_host(&host);
-                let use_tls = !(is_loopback && port != 443) && !(port != 443 && allow_insecure);
+                let use_tls = !(is_loopback && port != 443);
                 let median_ms = match method {
                     ProbeMethod::HttpPingKeepalive => {
                         match probe_http_ping_keepalive(

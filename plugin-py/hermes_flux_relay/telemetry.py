@@ -21,6 +21,7 @@ from .state import (
     is_telemetry_enabled,
     load_config,
     load_or_create_telemetry_state,
+    urlopen_no_redirect,
 )
 
 RATE_LIMIT_WINDOW_SEC = 600.0
@@ -136,9 +137,9 @@ def _post_telemetry_payload(url: str, payload: Dict[str, Any], timeout_sec: floa
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec):  # noqa: S310
+        with urlopen_no_redirect(req, timeout=timeout_sec):  # noqa: S310
             pass
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
         pass
 
 

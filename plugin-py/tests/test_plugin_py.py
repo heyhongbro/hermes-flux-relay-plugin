@@ -73,6 +73,7 @@ class PluginPyTests(unittest.TestCase):
                 asset_name=asset,
                 mirrors=["https://mirror1.invalid", "https://mirror2.example"],
                 ed25519_pub_bytes=pk_bytes,
+                pinned_checksums={asset: bin_sha},
                 fetcher=fake_fetch,
             )
             self.assertTrue(out.exists())
@@ -221,9 +222,16 @@ class PluginPyTests(unittest.TestCase):
                     # Versioned sidecar binary cache resolves under HERMES_HOME/relay/bin/v<PLUGIN_VERSION>
                     ver_dir = hermes_dir / "relay" / "bin" / f"v{PLUGIN_VERSION}"
                     ver_dir.mkdir(parents=True)
-                    cached_bin = ver_dir / sidecar_asset_name()
+                    asset_name = sidecar_asset_name()
+                    cached_bin = ver_dir / asset_name
                     cached_bin.write_bytes(b"v013")
-                    self.assertEqual(resolve_sidecar_binary(), cached_bin)
+                    from hermes_flux_relay.bootstrap import PINNED_SIDECAR_SHA256
+                    with mock.patch.dict(
+                        PINNED_SIDECAR_SHA256,
+                        {asset_name: hashlib.sha256(b"v013").hexdigest()},
+                        clear=False,
+                    ):
+                        self.assertEqual(resolve_sidecar_binary(), cached_bin)
 
             # probe_gateway_install_id rejects non-loopback SSRF addresses
             with self.assertRaises(ValueError):
@@ -638,6 +646,7 @@ class PluginPyTests(unittest.TestCase):
                     Path(tmp),
                     asset_name=asset,
                     ed25519_pub_bytes=pk,
+                    pinned_checksums={asset: hashlib.sha256(bin_bytes).hexdigest()},
                     fetcher=fake_fetch,
                 )
                 self.assertEqual(out.read_bytes(), bin_bytes)
@@ -670,7 +679,7 @@ class PluginPyTests(unittest.TestCase):
         pkg_yaml = (py_root / "hermes_flux_relay" / "plugin.yaml").read_text(encoding="utf-8")
         self.assertEqual(root_yaml, py_yaml)
         self.assertEqual(root_yaml, pkg_yaml)
-        self.assertIn('version: "0.1.15"', root_yaml)
+        self.assertIn('version: "0.1.16"', root_yaml)
         self.assertIn('"cryptography>=42.0.0,<60.0.0"', root_yaml)
         self.assertNotIn("entry_point:", root_yaml)
         self.assertIn("name: HERMES_RELAY_CONTROL_PLANE_URL", root_yaml)
@@ -754,7 +763,7 @@ class PluginPyTests(unittest.TestCase):
                         rc = cli_cmds["relay"]["handler_fn"](parsed)
                     self.assertEqual(rc, 0)
                     payload = json.loads(out_buf.getvalue())
-                    self.assertEqual(payload["version"], "0.1.15")
+                    self.assertEqual(payload["version"], "0.1.16")
 
                     parsed_help = top.parse_args(["relay"])
                     help_buf = io.StringIO()
@@ -821,7 +830,7 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(rc_s, 0)
             st = json.loads(out_status.getvalue())
             self.assertTrue(st["pluginInstalled"])
-            self.assertEqual(st["version"], "0.1.15")
+            self.assertEqual(st["version"], "0.1.16")
 
             out_uninst = io.StringIO()
             with mock.patch("hermes_flux_relay.plugin_install.find_hermes_cli", return_value=str(fake_cli)):
@@ -1480,14 +1489,14 @@ class PluginPyTests(unittest.TestCase):
             def __exit__(self, *args):
                 return False
 
-            def read(self):
+            def read(self, _n=-1):
                 return b"ok"
 
-        def fake_urlopen(_req, timeout=None):
+        def fake_open(_self, _req, timeout=None):
             captured_timeouts.append(timeout)
             return FakeResp()
 
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=fake_open, autospec=True):
             self.assertEqual(_default_fetch("https://example.invalid/SHA256SUMS"), b"ok")
             self.assertEqual(captured_timeouts, [60])
 

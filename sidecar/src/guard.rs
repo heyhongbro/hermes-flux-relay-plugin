@@ -36,44 +36,48 @@ pub fn validate_loopback_target(addr: SocketAddr) -> Result<(), GuardError> {
 }
 
 pub async fn probe_hermes_gateway_status(addr: SocketAddr) -> Result<GatewayProbeInfo, GuardError> {
+    const MAX_GATEWAY_STATUS_BYTES: usize = 256 * 1024;
     validate_loopback_target(addr)?;
-    let stream = TcpStream::connect(addr)
-        .await
-        .map_err(|e| GuardError::GatewayProbeFailed(e.to_string()))?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(|e| GuardError::GatewayProbeFailed(e.to_string()))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    let body = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let stream = TcpStream::connect(addr)
+            .await
+            .map_err(|e| GuardError::GatewayProbeFailed(e.to_string()))?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| GuardError::GatewayProbeFailed(e.to_string()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
 
-    let origin = format!("http://{addr}");
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri("/api/status")
-        .header("host", addr.to_string())
-        .header("origin", origin)
-        .header("accept", "application/json")
-        .body(http_body_util::Empty::<Bytes>::new())
-        .map_err(|e| GuardError::GatewayProbeFailed(e.to_string()))?;
+        let origin = format!("http://{addr}");
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/status")
+            .header("host", addr.to_string())
+            .header("origin", origin)
+            .header("accept", "application/json")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .map_err(|e| GuardError::GatewayProbeFailed(e.to_string()))?;
 
-    let res = sender
-        .send_request(req)
-        .await
-        .map_err(|e| GuardError::GatewayProbeFailed(e.to_string()))?;
-    if res.status() != hyper::StatusCode::OK {
-        return Err(GuardError::GatewayProbeFailed(format!(
-            "HTTP {}",
-            res.status()
-        )));
-    }
-    let body = res
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| GuardError::GatewayProbeFailed(e.to_string()))?
-        .to_bytes();
+        let res = sender
+            .send_request(req)
+            .await
+            .map_err(|e| GuardError::GatewayProbeFailed(e.to_string()))?;
+        if res.status() != hyper::StatusCode::OK {
+            return Err(GuardError::GatewayProbeFailed(format!(
+                "HTTP {}",
+                res.status()
+            )));
+        }
+        http_body_util::Limited::new(res.into_body(), MAX_GATEWAY_STATUS_BYTES)
+            .collect()
+            .await
+            .map_err(|e| GuardError::GatewayProbeFailed(e.to_string()))
+            .map(|collected| collected.to_bytes())
+    })
+    .await
+    .map_err(|_| GuardError::GatewayProbeFailed("gateway /api/status probe timed out".into()))??;
     let json: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| GuardError::GatewayProbeFailed(format!("non-JSON /api/status: {e}")))?;
     let obj = json

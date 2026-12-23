@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from .state import PLUGIN_VERSION
+from .state import PLUGIN_VERSION, resolve_hermes_home_dir
 
 PLUGIN_DIR_NAME = "hermes-flux-relay"
 
@@ -73,12 +73,7 @@ __all__ = ["router"]
 
 
 def resolve_hermes_home(explicit: Optional[str | Path] = None) -> Path:
-    if explicit is not None and str(explicit).strip():
-        return Path(str(explicit).strip()).expanduser()
-    env_home = os.environ.get("HERMES_HOME", "").strip()
-    if env_home:
-        return Path(env_home).expanduser()
-    return Path.home() / ".hermes"
+    return resolve_hermes_home_dir(explicit)
 
 
 def find_hermes_cli(explicit: Optional[str] = None) -> Optional[str]:

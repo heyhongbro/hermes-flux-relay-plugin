@@ -20,7 +20,7 @@ if str(PLUGIN_PY_ROOT) not in sys.path:
 
 def _write_fake_sidecar(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.write_bytes(b"#!/bin/sh\nexit 0\n")
     if os.name != "nt":
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return path
@@ -143,8 +143,9 @@ class AntiBrickRecoveryTests(unittest.TestCase):
                 mgr.on_gateway_shutdown()
 
     def test_watcher_upgrades_from_stale_fallback_sidecar_when_target_version_becomes_available(self) -> None:
+        import hashlib
         from hermes_flux_relay import SidecarLifecycleManager
-        from hermes_flux_relay.bootstrap import sidecar_asset_name
+        from hermes_flux_relay.bootstrap import PINNED_SIDECAR_SHA256, sidecar_asset_name
         from hermes_flux_relay.state import PLUGIN_VERSION, save_config
 
         asset = sidecar_asset_name()
@@ -199,8 +200,12 @@ class AntiBrickRecoveryTests(unittest.TestCase):
                 watch_interval_sec=0.05,
                 stale_upgrade_interval_sec=0.05,
             )
+            fake_sha = hashlib.sha256(b"#!/bin/sh\nexit 0\n").hexdigest()
             try:
-                with mock.patch("hermes_flux_relay.bootstrap.download_sidecar_with_fallback", side_effect=flaky_download):
+                with (
+                    mock.patch.dict(PINNED_SIDECAR_SHA256, {asset: fake_sha}, clear=False),
+                    mock.patch("hermes_flux_relay.bootstrap.download_sidecar_with_fallback", side_effect=flaky_download),
+                ):
                     proc = mgr.on_gateway_startup(
                         {
                             "state_dir": str(sdir),

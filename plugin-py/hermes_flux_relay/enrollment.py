@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Optional, Sequence
 from .plugin_install import find_installed_plugin_dir
 from .state import (
     DEFAULT_CONTROL_PLANE_URL,
+    MAX_CONTROL_PLANE_JSON_BYTES,
     PLUGIN_VERSION,
     config_file_lock,
     default_state_dir,
@@ -21,11 +22,13 @@ from .state import (
     is_recorded_sidecar_running,
     load_config,
     read_anti_rollback_root_vk_hex,
+    read_bounded,
     read_local_install_id,
     read_sidecar_pid_record,
     resolve_hermes_home_dir,
     save_config,
     terminate_existing_sidecar,
+    urlopen_no_redirect,
 )
 
 _YAML_TOP_LEVEL_NAME_RE = re.compile(r'^name\s*:\s*["\']?([^"\'\s#]+)["\']?\s*(?:#.*)?$')
@@ -150,8 +153,8 @@ def _default_http_json(
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:  # noqa: S310
-        return json.loads(resp.read().decode("utf-8"))
+    with urlopen_no_redirect(req, timeout=timeout_sec) as resp:  # noqa: S310
+        return json.loads(read_bounded(resp, MAX_CONTROL_PLANE_JSON_BYTES).decode("utf-8"))
 
 
 def validate_pre_auth_key(raw: Any) -> str:
@@ -243,7 +246,10 @@ def get_enrollment_status(state_dir: Optional[Path] = None) -> Dict[str, Any]:
     }
     if enrolled and cfg.get("instance_id"):
         out["instanceId"] = str(cfg["instance_id"])
-    local_install_id = cfg.get("gateway_install_id") or read_local_install_id(saved_cfg=cfg)
+    local_install_id = cfg.get("gateway_install_id") or read_local_install_id(
+        hermes_home=(target_dir.parent if state_dir is not None else None),
+        saved_cfg=cfg,
+    )
     if local_install_id:
         out["installId"] = str(local_install_id)
     return out
@@ -293,7 +299,10 @@ def enroll_with_pre_auth_key(
             instance_id = str(ident["instance_id"])
             gw_pub_hex = str(ident["gw_pub_key_hex"])
             gw_id_hex = str(ident["gw_identity_pub_key_hex"])
-            local_install_id = ident.get("gateway_install_id") or read_local_install_id(saved_cfg=ident)
+            local_install_id = ident.get("gateway_install_id") or read_local_install_id(
+                hermes_home=(target_dir.parent if state_dir is not None else None),
+                saved_cfg=ident,
+            )
 
         ex_body: Dict[str, Any] = {
             "pre_auth_key": pre_auth_key,
@@ -328,6 +337,11 @@ def enroll_with_pre_auth_key(
                         err_msg = f"Control plane exchange failed: {cp_detail}"
             except Exception:  # noqa: BLE001
                 pass
+            finally:
+                try:
+                    exc.close()
+                except Exception:  # noqa: BLE001
+                    pass
             raise EnrollmentError(
                 redact_enrollment_secrets(err_msg),
                 code=err_code,

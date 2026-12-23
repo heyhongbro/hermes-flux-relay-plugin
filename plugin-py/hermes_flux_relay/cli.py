@@ -34,6 +34,7 @@ from .plugin_install import (
 from .state import (
     DEFAULT_CONTROL_PLANE_URL,
     DEFAULT_GATEWAY_ADDR,
+    MAX_CONTROL_PLANE_JSON_BYTES,
     PLUGIN_VERSION,
     GatewayDiscoveryError,
     build_sidecar_env,
@@ -45,10 +46,12 @@ from .state import (
     is_recorded_sidecar_running,
     load_config,
     probe_gateway_install_id,
+    read_bounded,
     read_local_install_id,
     read_sidecar_pid_record,
     save_config,
     terminate_existing_sidecar,
+    urlopen_no_redirect,
     validate_loopback_gateway_addr,
     write_sidecar_pid_record,
 )
@@ -165,8 +168,8 @@ def _http_json(
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
-        return json.loads(resp.read().decode("utf-8"))
+    with urlopen_no_redirect(req, timeout=15) as resp:  # noqa: S310
+        return json.loads(read_bounded(resp, MAX_CONTROL_PLANE_JSON_BYTES).decode("utf-8"))
 
 
 def _verify_and_pin_root_key(
