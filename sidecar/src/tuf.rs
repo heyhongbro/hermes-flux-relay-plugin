@@ -73,7 +73,12 @@ pub struct TufVerifier {
     pop_endpoints: HashMap<String, (String, u32)>,
     pop_regions: HashMap<String, String>,
     pop_pins: HashMap<String, String>,
+    pop_plaintext: HashSet<String>,
     delegated_keys: HashMap<String, (VerifyingKey, u64, u64)>,
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
 impl TufVerifier {
@@ -93,6 +98,7 @@ impl TufVerifier {
             pop_endpoints: HashMap::new(),
             pop_regions: HashMap::new(),
             pop_pins: HashMap::new(),
+            pop_plaintext: HashSet::new(),
             delegated_keys: HashMap::new(),
         }
     }
@@ -126,10 +132,35 @@ impl TufVerifier {
         &self.pop_pins
     }
 
+    pub fn pop_allows_plaintext(&self, pop_id: &str) -> bool {
+        self.pop_plaintext.contains(pop_id)
+    }
+
+    pub fn pop_plaintext_ids(&self) -> &HashSet<String> {
+        &self.pop_plaintext
+    }
+
+    pub fn ws_url_allows_plaintext(&self, ws_url: &str) -> bool {
+        let Some(authority) = ws_url
+            .strip_prefix("ws://")
+            .map(|rest| rest.split('/').next().unwrap_or(rest))
+        else {
+            return false;
+        };
+        for (pop_id, (host, port)) in &self.pop_endpoints {
+            let formatted_host = format_url_host(host);
+            let matches_host_port = authority == format!("{formatted_host}:{port}")
+                || (*port == 80 && authority == formatted_host.as_str());
+            if matches_host_port {
+                return self.pop_plaintext.contains(pop_id);
+            }
+        }
+        false
+    }
+
     pub fn pop_pin_for_ws_url(&self, ws_url: &str) -> Option<&str> {
         let authority = ws_url
             .strip_prefix("wss://")
-            .or_else(|| ws_url.strip_prefix("ws://"))
             .map(|rest| rest.split('/').next().unwrap_or(rest))?;
         for (pop_id, (host, port)) in &self.pop_endpoints {
             let formatted_host = format_url_host(host);
@@ -160,8 +191,9 @@ impl TufVerifier {
     pub fn resolve_pop_ws_url(&self, pop_id: &str) -> Option<String> {
         let (host, port) = self.pop_endpoints.get(pop_id)?;
         let allow_insecure = std::env::var("HERMES_RELAY_INSECURE_WS_TEST").as_deref() == Ok("1");
-        let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "::1";
-        let scheme = if *port != 443 && (is_loopback || allow_insecure) {
+        let is_loopback = is_loopback_host(host);
+        let allow_plaintext = self.pop_plaintext.contains(pop_id);
+        let scheme = if *port != 443 && (is_loopback || allow_insecure || allow_plaintext) {
             "ws"
         } else {
             "wss"
@@ -260,6 +292,22 @@ impl TufVerifier {
             .filter(|p| !p.spki_pin_sha256.trim().is_empty())
             .map(|p| (p.pop_id.clone(), p.spki_pin_sha256.clone()))
             .collect();
+        let mut next_plaintext = HashSet::new();
+        for p in &manifest.pops {
+            if !p.allow_plaintext {
+                continue;
+            }
+            if !p.spki_pin_sha256.trim().is_empty() || p.port == 443 {
+                tracing::warn!(
+                    pop_id = %p.pop_id,
+                    port = p.port,
+                    "ignoring allow_plaintext on POP with spki_pin_sha256 or port 443; keeping TLS fail-closed"
+                );
+                continue;
+            }
+            next_plaintext.insert(p.pop_id.clone());
+        }
+        self.pop_plaintext = next_plaintext;
         self.delegated_keys = next_keys;
         self.state.manifest_version = manifest.manifest_version;
         Ok(manifest)

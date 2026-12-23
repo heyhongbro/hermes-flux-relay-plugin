@@ -29,6 +29,18 @@ struct Vectors {
     pkce_and_pop: PkceVec,
     gw_auth_pop: GwAuthPopVec,
     client_disconnect_wire: ClientDisconnectVec,
+    pop_endpoint_plaintext_wire: PopEndpointPlaintextVec,
+}
+
+#[derive(Deserialize)]
+struct PopEndpointPlaintextVec {
+    pop_id: String,
+    region_id: String,
+    wss_host: String,
+    port: u32,
+    spki_pin_sha256: String,
+    allow_plaintext: bool,
+    encoded_hex: String,
 }
 
 #[derive(Deserialize)]
@@ -421,7 +433,25 @@ fn l1_pop_manifest_region_pin_pingpong_and_close_codes_parity() {
         wss_host: "cn1.relay.hermesflux.com".into(),
         port: 443,
         spki_pin_sha256: "pin-cn-1".into(),
+        allow_plaintext: false,
     };
+    assert!(
+        !endpoint.encode_to_vec().windows(2).any(|w| w == [0x30, 0x01]),
+        "allow_plaintext=false must omit field 6"
+    );
+    let plain_vec = &load_vectors().pop_endpoint_plaintext_wire;
+    let plain_ep = PopEndpoint {
+        pop_id: plain_vec.pop_id.clone(),
+        region_id: plain_vec.region_id.clone(),
+        wss_host: plain_vec.wss_host.clone(),
+        port: plain_vec.port,
+        spki_pin_sha256: plain_vec.spki_pin_sha256.clone(),
+        allow_plaintext: plain_vec.allow_plaintext,
+    };
+    let plain_bytes = plain_ep.encode_to_vec();
+    assert_eq!(hex::encode(&plain_bytes), plain_vec.encoded_hex);
+    assert!(plain_bytes.ends_with(&[0x30, 0x01]));
+    assert_eq!(PopEndpoint::decode(plain_bytes.as_slice()).unwrap(), plain_ep);
     let manifest_sk = ed25519_dalek::SigningKey::from_bytes(&[0x55u8; 32]);
     let manifest = PopManifest {
         manifest_version: 7,

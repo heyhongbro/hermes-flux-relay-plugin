@@ -766,6 +766,7 @@ async fn rg_1a_credit_floor_preemption_no_negative_overshoot_and_tiny_16kib_wind
             wss_host: "127.0.0.1".into(),
             port: pop_addr.port() as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
     );
     let cli_priv = [0xA1u8; 32];
@@ -912,6 +913,7 @@ async fn rg_1a_credit_floor_preemption_no_negative_overshoot_and_tiny_16kib_wind
             wss_host: "127.0.0.1".into(),
             port: pop_addr2.port() as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
     );
     let (tmp_dir2, store2) = setup_temp_store("rg1a-p2", cli_pub);
@@ -992,6 +994,7 @@ async fn rg_2a_yamux_rst_cancels_active_http_get_and_closes_upstream_within_100m
             wss_host: "127.0.0.1".into(),
             port: pop_addr.port() as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
     );
     let cli_priv = [0xA2u8; 32];
@@ -1088,6 +1091,7 @@ async fn rg_3_ws_oversized_frame_and_upstream_eof_send_explicit_close_with_zero_
             wss_host: "127.0.0.1".into(),
             port: pop_addr.port() as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
     );
     let cli_priv = [0xA3u8; 32];
@@ -1243,6 +1247,7 @@ async fn rg_9_no_silent_noise_frame_drop_or_task_ab_deadlock_when_credit_exhaust
             wss_host: "127.0.0.1".into(),
             port: pop_addr.port() as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
     );
     let cli_priv = [0xA9u8; 32];
@@ -1348,6 +1353,7 @@ async fn wave2_three_tier_http_boost_and_per_stream_fair_interleaving() {
             wss_host: "127.0.0.1".into(),
             port: pop_addr.port() as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
     );
     let cli_priv = [0xA4u8; 32];
@@ -1545,6 +1551,7 @@ async fn wave2_cookie_jar_persists_across_supervisor_reconnect() {
                 wss_host: "127.0.0.1".into(),
                 port: pop1_addr.port() as u32,
                 spki_pin_sha256: String::new(),
+            allow_plaintext: false,
             },
             PopEndpoint {
                 pop_id: "pop-cookie-2".into(),
@@ -1552,6 +1559,7 @@ async fn wave2_cookie_jar_persists_across_supervisor_reconnect() {
                 wss_host: "127.0.0.1".into(),
                 port: pop2_addr.port() as u32,
                 spki_pin_sha256: String::new(),
+            allow_plaintext: false,
             },
         ],
     );

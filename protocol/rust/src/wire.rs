@@ -497,6 +497,8 @@ pub struct PopEndpoint {
     pub port: u32,
     #[prost(string, tag = "5")]
     pub spki_pin_sha256: String,
+    #[prost(bool, tag = "6")]
+    pub allow_plaintext: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

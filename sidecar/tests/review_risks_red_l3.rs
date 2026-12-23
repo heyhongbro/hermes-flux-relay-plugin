@@ -698,6 +698,7 @@ async fn boot_sidecar(
             wss_host: "127.0.0.1".into(),
             port: pop_addr.port() as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
     );
     let cli_pub = X25519Pub::from(&StaticSecret::from(cli_priv)).to_bytes();

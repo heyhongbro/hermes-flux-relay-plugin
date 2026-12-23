@@ -244,6 +244,19 @@ test('L1: PingPong & PopEndpoint proto3 wire parity matches Rust prost', () => {
   ]);
   assert.ok(epBytes.includes(Buffer.from('cn-east', 'utf8')));
   assert.ok(epBytes.includes(Buffer.from('pin-cn-1', 'utf8')));
+  assert.equal(epBytes.includes(Buffer.from([0x30, 0x01])), false);
+
+  const plainEp = V.pop_endpoint_plaintext_wire;
+  assert.ok(plainEp, 'missing pop_endpoint_plaintext_wire golden vector');
+  const plainEpBytes = Buffer.concat([
+    encodeProtoFieldString(1, plainEp.pop_id),
+    encodeProtoFieldString(2, plainEp.region_id),
+    encodeProtoFieldString(3, plainEp.wss_host),
+    encodeProtoFieldVarint(4, plainEp.port),
+    encodeProtoFieldVarint(6, plainEp.allow_plaintext ? 1 : 0),
+  ]);
+  assert.equal(plainEpBytes.toString('hex'), plainEp.encoded_hex);
+  assert.ok(plainEpBytes.subarray(-2).equals(Buffer.from([0x30, 0x01])));
 
   const cd = V.client_disconnect_wire;
   const cdInner = Buffer.concat([

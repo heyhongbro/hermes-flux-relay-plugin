@@ -917,8 +917,26 @@ async fn start_sidecar_with_policy_cookies_and_auth(
         )
         .await?;
         (stream, resp)
-    } else {
+    } else if let Some(rest) = config.pop_ws_url.strip_prefix("ws://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+            let (h, tail) = bracketed.split_once(']').unwrap_or((bracketed, ""));
+            let p = tail.strip_prefix(':').and_then(|s| s.parse::<u16>().ok()).unwrap_or(80);
+            (h, p)
+        } else if let Some((h, ps)) = authority.rsplit_once(':') {
+            (h, ps.parse::<u16>().unwrap_or(80))
+        } else {
+            (authority, 80)
+        };
+        let is_loopback = is_loopback_probe_host(host) && port != 443;
+        let allow_insecure = std::env::var("HERMES_RELAY_INSECURE_WS_TEST").as_deref() == Ok("1") && port != 443;
+        let allow_manifest = tuf.ws_url_allows_plaintext(&config.pop_ws_url);
+        if !is_loopback && !allow_insecure && !allow_manifest {
+            return Err("plaintext ws:// POP URL not authorized by signed PopManifest".into());
+        }
         tokio_tungstenite::connect_async_with_config(&config.pop_ws_url, None, true).await?
+    } else {
+        return Err("unsupported POP WebSocket URL scheme".into());
     };
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
@@ -2669,9 +2687,10 @@ pub async fn start_sidecar_supervisor_with_options(
             cfg.preferred_region.as_deref(),
             &tuf,
         );
-        probe_pop_rtts_with_policy(
+        probe_pop_rtts_with_policy_and_plaintext(
             &cand_eps,
             tuf.pop_pins(),
+            tuf.pop_plaintext_ids(),
             &[],
             &active_policy,
             opts.extra_root_ca_der.as_deref(),
@@ -2836,9 +2855,10 @@ pub async fn start_sidecar_supervisor_with_options(
                             cfg.preferred_region.as_deref(),
                             &tuf,
                         );
-                        probe_pop_rtts_with_policy(
+                        probe_pop_rtts_with_policy_and_plaintext(
                             &cand_eps,
                             tuf.pop_pins(),
+                            tuf.pop_plaintext_ids(),
                             &[],
                             &active_policy,
                             extra_ca.as_deref(),
@@ -2947,6 +2967,7 @@ pub async fn start_sidecar_supervisor_with_options(
                     let alt_rtts = probe_candidates_with_telemetry(
                         &cand_eps,
                         tuf.pop_pins(),
+                        tuf.pop_plaintext_ids(),
                         &[current_pop_id.clone()],
                         &active_policy,
                         extra_ca.as_deref(),
@@ -3082,6 +3103,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                         probe_candidates_with_telemetry(
                                             &cand_eps,
                                             tuf.pop_pins(),
+                                            tuf.pop_plaintext_ids(),
                                             &[current_pop_id.clone()],
                                             &active_policy,
                                             extra_ca.as_deref(),
@@ -3220,6 +3242,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                 probe_candidates_with_telemetry(
                                     &cand_eps,
                                     tuf.pop_pins(),
+                                    tuf.pop_plaintext_ids(),
                                     &[],
                                     &active_policy,
                                     extra_ca.as_deref(),
@@ -3439,6 +3462,7 @@ pub async fn start_sidecar_supervisor_with_options(
                                     probe_candidates_with_telemetry(
                                         &cand_eps,
                                         tuf.pop_pins(),
+                                        tuf.pop_plaintext_ids(),
                                         &exclude,
                                         &active_policy,
                                         extra_ca.as_deref(),
@@ -4216,6 +4240,7 @@ async fn sync_authorized_devices_from_cp_with_auth(
 async fn probe_candidates_with_telemetry(
     endpoints: &[(String, String, u16)],
     pop_pins: &HashMap<String, String>,
+    plaintext_pops: &HashSet<String>,
     exclude_pop_ids: &[String],
     policy: &SidecarRuntimePolicy,
     extra_root_ca_der: Option<&[u8]>,
@@ -4223,7 +4248,15 @@ async fn probe_candidates_with_telemetry(
     reason: &str,
 ) -> HashMap<String, u32> {
     let t0 = tokio::time::Instant::now();
-    let rtts = probe_pop_rtts_with_policy(endpoints, pop_pins, exclude_pop_ids, policy, extra_root_ca_der).await;
+    let rtts = probe_pop_rtts_with_policy_and_plaintext(
+        endpoints,
+        pop_pins,
+        plaintext_pops,
+        exclude_pop_ids,
+        policy,
+        extra_root_ca_der,
+    )
+    .await;
     if let Some(tel) = telemetry {
         let elapsed_ms = tokio::time::Instant::now().saturating_duration_since(t0).as_millis() as u64;
         tel.record_perf("sidecar_probe_duration_ms", elapsed_ms);
@@ -4350,7 +4383,7 @@ pub fn should_migrate_by_hysteresis(current_rtt_ms: u32, candidate_rtt_ms: u32) 
 }
 
 fn is_loopback_probe_host(host: &str) -> bool {
-    host == "127.0.0.1" || host == "localhost" || host == "::1"
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
 pub async fn probe_single_pop_sample_with_extra_root(
@@ -4633,6 +4666,26 @@ pub async fn probe_pop_rtts_with_policy(
     policy: &SidecarRuntimePolicy,
     extra_root_ca_der: Option<&[u8]>,
 ) -> HashMap<String, u32> {
+    let empty_plaintext = HashSet::new();
+    probe_pop_rtts_with_policy_and_plaintext(
+        endpoints,
+        pop_pins,
+        &empty_plaintext,
+        exclude_pop_ids,
+        policy,
+        extra_root_ca_der,
+    )
+    .await
+}
+
+pub async fn probe_pop_rtts_with_policy_and_plaintext(
+    endpoints: &[(String, String, u16)],
+    pop_pins: &HashMap<String, String>,
+    plaintext_pops: &HashSet<String>,
+    exclude_pop_ids: &[String],
+    policy: &SidecarRuntimePolicy,
+    extra_root_ca_der: Option<&[u8]>,
+) -> HashMap<String, u32> {
     let excluded: HashSet<&str> = exclude_pop_ids.iter().map(String::as_str).collect();
     let total_budget = std::time::Duration::from_millis(policy.probe_total_timeout_ms.max(500));
     let single_timeout = std::time::Duration::from_millis(policy.probe_single_timeout_ms.max(300));
@@ -4649,6 +4702,8 @@ pub async fn probe_pop_rtts_with_policy(
             let host = host.clone();
             let port = *port;
             let expected_pin = pop_pins.get(&pop_id).cloned();
+            let allow_pop_plaintext =
+                plaintext_pops.contains(&pop_id) && expected_pin.is_none();
             let sem_c = Arc::clone(&sem);
             let method = policy.probe_method;
             async move {
@@ -4656,7 +4711,9 @@ pub async fn probe_pop_rtts_with_policy(
                     return None;
                 };
                 let is_loopback = is_loopback_probe_host(&host);
-                let use_tls = !(is_loopback && port != 443) && !(port != 443 && allow_insecure);
+                let use_tls = expected_pin.is_some()
+                    || (!(is_loopback && port != 443)
+                        && !(port != 443 && (allow_insecure || allow_pop_plaintext)));
                 let median_ms = match method {
                     ProbeMethod::HttpPingKeepalive => {
                         match probe_http_ping_keepalive(

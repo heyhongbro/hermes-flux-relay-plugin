@@ -691,6 +691,7 @@ async fn l3_dataplane_cookiejar_isolation_header_strip_redirect_range_ws_and_sec
             wss_host: "127.0.0.1".into(),
             port: pop_addr.port() as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
         cmd_signing_keys: vec![],
     };

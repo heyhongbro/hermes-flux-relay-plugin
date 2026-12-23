@@ -138,6 +138,7 @@ fn l2_tuf_rejects_forged_replayed_and_untrusted_pop_commands() {
             wss_host: "hk1.relay.example".into(),
             port: 443,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
         cmd_signing_keys: vec![DelegatedSigningKey {
             key_id: "kms-1".into(),
@@ -318,6 +319,7 @@ async fn test_scheduler_assign_bearer_and_manifest_refresh() {
             wss_host: "81.68.249.159".into(),
             port: 8443,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
         cmd_signing_keys: vec![],
     };
@@ -337,6 +339,7 @@ async fn test_scheduler_assign_bearer_and_manifest_refresh() {
             wss_host: "cn1.relay.hermesflux.com".into(),
             port: 443,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
         cmd_signing_keys: vec![DelegatedSigningKey {
             key_id: "kms-1".into(),
@@ -552,6 +555,7 @@ fn l2_tuf_resolves_ip_non_443_as_ws_while_keeping_443_wss() {
                 wss_host: "us1.relay.hermesflux.com".into(),
                 port: 443,
                 spki_pin_sha256: String::new(),
+                allow_plaintext: false,
             },
             PopEndpoint {
                 pop_id: "pop-cn-1".into(),
@@ -559,6 +563,7 @@ fn l2_tuf_resolves_ip_non_443_as_ws_while_keeping_443_wss() {
                 wss_host: "81.68.249.159".into(),
                 port: 14443,
                 spki_pin_sha256: String::new(),
+                allow_plaintext: false,
             },
         ],
         cmd_signing_keys: vec![],
@@ -613,6 +618,7 @@ fn l2_tuf_retains_region_and_spki_pin_and_rejects_expired_manifest() {
                 wss_host: "us1.relay.hermesflux.com".into(),
                 port: 443,
                 spki_pin_sha256: "pin-us-1".into(),
+                allow_plaintext: false,
             },
             PopEndpoint {
                 pop_id: "pop-cn-1".into(),
@@ -620,6 +626,7 @@ fn l2_tuf_retains_region_and_spki_pin_and_rejects_expired_manifest() {
                 wss_host: "cn1.relay.hermesflux.com".into(),
                 port: 443,
                 spki_pin_sha256: "pin-cn-1".into(),
+                allow_plaintext: false,
             },
         ],
         cmd_signing_keys: vec![],
@@ -909,6 +916,7 @@ fn l2_adaptive_heartbeat_jitter_and_spki_pin_builders() {
             wss_host: "::1".into(),
             port: 443,
             spki_pin_sha256: real_pin.clone(),
+            allow_plaintext: false,
         }],
         cmd_signing_keys: vec![],
     };
@@ -1010,6 +1018,7 @@ async fn l2_failover_authack_failure_triggers_backoff_without_busy_spin() {
             wss_host: pop_addr.ip().to_string(),
             port: pop_addr.port() as u32,
             spki_pin_sha256: String::new(),
+            allow_plaintext: false,
         }],
         cmd_signing_keys: vec![],
     };
@@ -1256,6 +1265,7 @@ fn tc_plug_p2_02_root_keyring_rotation_and_manifest_expiry_rollback_rejection() 
                 wss_host: "pop.relay.hermesflux.com".into(),
                 port: 443,
                 spki_pin_sha256: String::new(),
+                allow_plaintext: false,
             }],
             cmd_signing_keys: vec![],
         };
@@ -1293,4 +1303,248 @@ fn tc_plug_p2_02_root_keyring_rotation_and_manifest_expiry_rollback_rejection() 
         tuf.apply_manifest(&make_manifest(3, now - 1, &root_v2_sk, "root-v2"), now),
         Err(TufError::ManifestExpired)
     ));
+}
+
+#[test]
+fn l2_tuf_allow_plaintext_per_pop_and_anti_downgrade() {
+    let root_sk = SigningKey::from_bytes(&[0x71u8; 32]);
+    let gw_pub = [0x72u8; 32];
+    let now = 1_700_000_000_000u64;
+
+    let mut tuf = TufVerifier::new(
+        root_sk.verifying_key(),
+        "inst_plaintext".into(),
+        gw_pub,
+        AntiRollbackState::default(),
+    );
+    let manifest = PopManifest {
+        manifest_version: 1,
+        issued_at_ms: now - 1000,
+        expires_at_ms: now + 60_000,
+        pops: vec![
+            PopEndpoint {
+                pop_id: "pop-us-1".into(),
+                region_id: "us-west".into(),
+                wss_host: "us1.relay.hermesflux.com".into(),
+                port: 443,
+                spki_pin_sha256: String::new(),
+                allow_plaintext: false,
+            },
+            PopEndpoint {
+                pop_id: "pop-cn-plain-1".into(),
+                region_id: "cn-east".into(),
+                wss_host: "203.0.113.10".into(),
+                port: 14443,
+                spki_pin_sha256: String::new(),
+                allow_plaintext: true,
+            },
+            PopEndpoint {
+                pop_id: "pop-cn-tls-1".into(),
+                region_id: "cn-east".into(),
+                wss_host: "203.0.113.11".into(),
+                port: 14443,
+                spki_pin_sha256: String::new(),
+                allow_plaintext: false,
+            },
+            PopEndpoint {
+                pop_id: "pop-conflict-pin".into(),
+                region_id: "cn-east".into(),
+                wss_host: "203.0.113.12".into(),
+                port: 14443,
+                spki_pin_sha256: "pin-1".into(),
+                allow_plaintext: true,
+            },
+            PopEndpoint {
+                pop_id: "pop-conflict-443".into(),
+                region_id: "cn-east".into(),
+                wss_host: "203.0.113.13".into(),
+                port: 443,
+                spki_pin_sha256: String::new(),
+                allow_plaintext: true,
+            },
+        ],
+        cmd_signing_keys: vec![],
+    };
+    let env = sign_envelope(&root_sk, "root-1", DOMAIN_POP_MANIFEST, manifest.encode_to_vec());
+    tuf.apply_manifest(&env, now).unwrap();
+
+    std::env::remove_var("HERMES_RELAY_INSECURE_WS_TEST");
+    assert_eq!(
+        tuf.resolve_pop_ws_url("pop-us-1").as_deref(),
+        Some("wss://us1.relay.hermesflux.com:443")
+    );
+    assert_eq!(
+        tuf.resolve_pop_ws_url("pop-cn-plain-1").as_deref(),
+        Some("ws://203.0.113.10:14443")
+    );
+    assert_eq!(
+        tuf.resolve_pop_ws_url("pop-cn-tls-1").as_deref(),
+        Some("wss://203.0.113.11:14443")
+    );
+    assert_eq!(
+        tuf.resolve_pop_ws_url("pop-conflict-pin").as_deref(),
+        Some("wss://203.0.113.12:14443")
+    );
+    assert_eq!(
+        tuf.resolve_pop_ws_url("pop-conflict-443").as_deref(),
+        Some("wss://203.0.113.13:443")
+    );
+    assert!(tuf.pop_allows_plaintext("pop-cn-plain-1"));
+    assert!(!tuf.pop_allows_plaintext("pop-cn-tls-1"));
+    assert!(!tuf.pop_allows_plaintext("pop-conflict-pin"));
+    assert!(!tuf.pop_allows_plaintext("pop-conflict-443"));
+    assert!(tuf.ws_url_allows_plaintext("ws://203.0.113.10:14443"));
+    assert!(!tuf.ws_url_allows_plaintext("ws://203.0.113.11:14443"));
+    assert_eq!(tuf.pop_pin_for_ws_url("ws://203.0.113.12:14443"), None);
+    assert_eq!(
+        tuf.pop_pin_for_ws_url("wss://203.0.113.12:14443"),
+        Some("pin-1")
+    );
+}
+
+#[tokio::test]
+async fn l2_probe_pop_rtts_with_policy_and_plaintext_allows_authorized_plaintext_and_blocks_pinned() {
+    use std::collections::{HashMap, HashSet};
+    use hermes_flux_relay_sidecar::policy::SidecarRuntimePolicy;
+    use hermes_flux_relay_sidecar::tunnel::probe_pop_rtts_with_policy_and_plaintext;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    let Ok(n) = s.read(&mut buf).await else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let mut plaintext_pops = HashSet::new();
+    plaintext_pops.insert("pop-plain".to_string());
+    plaintext_pops.insert("pop-pinned".to_string());
+    let mut pins = HashMap::new();
+    pins.insert("pop-pinned".to_string(), "AAAA".to_string());
+
+    let mut policy = SidecarRuntimePolicy::local_fallback();
+    policy.probe_total_timeout_ms = 2000;
+    policy.probe_single_timeout_ms = 800;
+    policy.probe_samples = 2;
+
+    let rtts = probe_pop_rtts_with_policy_and_plaintext(
+        &[
+            ("pop-plain".into(), "127.0.0.1".into(), port),
+            ("pop-pinned".into(), "127.0.0.1".into(), port),
+        ],
+        &pins,
+        &plaintext_pops,
+        &[],
+        &policy,
+        None,
+    )
+    .await;
+    srv.abort();
+    assert!(rtts.contains_key("pop-plain"), "authorized plaintext POP probe should succeed");
+    assert!(!rtts.contains_key("pop-pinned"), "pinned POP must fail-closed to TLS even if in plaintext_pops");
+}
+
+#[tokio::test]
+async fn l2_direct_start_sidecar_rejects_unauthorized_non_loopback_ws() {
+    use std::sync::Arc;
+    use hermes_flux_relay_sidecar::identity::{SidecarIdentity, SidecarStateStore};
+    use hermes_flux_relay_sidecar::tunnel::{
+        start_sidecar_with_heartbeat, SidecarConfig, DEFAULT_IDLE_BLACKHOLE_TIMEOUT_MS,
+        DEFAULT_IDLE_HEARTBEAT_MS,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    std::env::remove_var("HERMES_RELAY_INSECURE_WS_TEST");
+    let gw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = gw.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let b = "{\"auth_required\":false}";
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                            b.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let root_sk = SigningKey::from_bytes(&[0x73u8; 32]);
+    let now = now_ms_test();
+    let manifest = PopManifest {
+        manifest_version: 1,
+        issued_at_ms: now - 1000,
+        expires_at_ms: now + 60_000,
+        pops: vec![PopEndpoint {
+            pop_id: "pop-cn-tls-1".into(),
+            region_id: "cn-east".into(),
+            wss_host: "203.0.113.11".into(),
+            port: 14443,
+            spki_pin_sha256: String::new(),
+            allow_plaintext: false,
+        }],
+        cmd_signing_keys: vec![],
+    };
+    let env = sign_envelope(&root_sk, "root-1", DOMAIN_POP_MANIFEST, manifest.encode_to_vec());
+    let tmp = std::env::temp_dir().join(format!("hermes-plaintext-reject-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let store = Arc::new(SidecarStateStore::new(&tmp).unwrap());
+    let identity = Arc::new(SidecarIdentity::generate());
+    let cfg = SidecarConfig {
+        instance_id: "inst_plain_reject".into(),
+        gateway_addr: gw_addr,
+        pop_ws_url: "ws://203.0.113.11:14443".into(),
+        pop_ticket: vec![1, 2, 3],
+        identity,
+        root_verifying_key: root_sk.verifying_key(),
+        initial_manifest: Some(env),
+        state_store: store,
+        control_plane_url: None,
+        gateway_token: None,
+    };
+    let res = start_sidecar_with_heartbeat(
+        cfg,
+        DEFAULT_IDLE_HEARTBEAT_MS,
+        DEFAULT_IDLE_BLACKHOLE_TIMEOUT_MS,
+    )
+    .await;
+    gw_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let err = match res {
+        Ok(h) => {
+            h.shutdown();
+            panic!("unauthorized non-loopback ws:// must be rejected before dialing");
+        }
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("not authorized"),
+        "unexpected error: {err}"
+    );
+}
+
+fn now_ms_test() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }

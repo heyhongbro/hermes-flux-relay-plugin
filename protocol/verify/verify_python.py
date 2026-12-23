@@ -136,6 +136,18 @@ def main() -> int:
         encode_varint((5 << 3) | 2) + encode_varint(8) + b"pin-cn-1",
     ])
     assert b"cn-east" in ep_bytes and b"pin-cn-1" in ep_bytes
+    assert b"\x30\x01" not in ep_bytes
+
+    plain_ep = v["pop_endpoint_plaintext_wire"]
+    plain_ep_bytes = b"".join([
+        encode_varint((1 << 3) | 2) + encode_varint(len(plain_ep["pop_id"])) + plain_ep["pop_id"].encode("utf-8"),
+        encode_varint((2 << 3) | 2) + encode_varint(len(plain_ep["region_id"])) + plain_ep["region_id"].encode("utf-8"),
+        encode_varint((3 << 3) | 2) + encode_varint(len(plain_ep["wss_host"])) + plain_ep["wss_host"].encode("utf-8"),
+        encode_varint((4 << 3) | 0) + encode_varint(plain_ep["port"]),
+        encode_varint((6 << 3) | 0) + encode_varint(1 if plain_ep["allow_plaintext"] else 0),
+    ])
+    assert plain_ep_bytes.hex() == plain_ep["encoded_hex"]
+    assert plain_ep_bytes.endswith(b"\x30\x01")
 
     cd = v["client_disconnect_wire"]
     cd_inner = (
