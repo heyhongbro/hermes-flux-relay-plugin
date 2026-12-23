@@ -18,6 +18,51 @@ use prost::Message;
 use tokio::io::AsyncReadExt;
 
 const EXIT_CODE_TERMINAL_STOP: i32 = 78;
+const DEFAULT_PLUGIN_MANIFEST_POLL_MS: u64 = 3_000;
+
+fn resolve_watch_plugin_manifest(env_val: Option<&str>) -> Option<PathBuf> {
+    let trimmed = env_val.map(str::trim).filter(|s| !s.is_empty())?;
+    let path = PathBuf::from(trimmed);
+    if path.exists() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+async fn wait_plugin_manifest_removed_with<F, Fut>(mut exists: F, interval: std::time::Duration)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<bool>>,
+{
+    let mut missing_streak: u32 = 0;
+    loop {
+        tokio::time::sleep(interval).await;
+        match exists().await {
+            Ok(false) => {
+                missing_streak = missing_streak.saturating_add(1);
+                if missing_streak >= 2 {
+                    return;
+                }
+            }
+            Ok(true) => {
+                missing_streak = 0;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+async fn wait_plugin_manifest_removed(path: PathBuf, interval: std::time::Duration) {
+    wait_plugin_manifest_removed_with(
+        move || {
+            let p = path.clone();
+            async move { tokio::fs::try_exists(&p).await }
+        },
+        interval,
+    )
+    .await;
+}
 
 async fn wait_stdin_eof() {
     let mut stdin = tokio::io::stdin();
@@ -30,7 +75,10 @@ async fn wait_stdin_eof() {
     }
 }
 
-async fn wait_shutdown_signal(watch_stdin_eof: bool) -> &'static str {
+async fn wait_shutdown_signal(
+    watch_stdin_eof: bool,
+    watch_plugin_manifest: Option<(PathBuf, std::time::Duration)>,
+) -> &'static str {
     #[cfg(unix)]
     let mut term_sig =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -58,6 +106,13 @@ async fn wait_shutdown_signal(watch_stdin_eof: bool) -> &'static str {
                 std::future::pending::<()>().await;
             }
         } => "stdin_eof",
+        _ = async {
+            if let Some((path, interval)) = watch_plugin_manifest {
+                wait_plugin_manifest_removed(path, interval).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => "plugin_uninstalled",
     }
 }
 
@@ -88,6 +143,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt::init();
 
     let watch_stdin_eof = std::env::var("HERMES_RELAY_WATCH_STDIN_EOF").as_deref() == Ok("1");
+    let manifest_poll_ms = std::env::var("HERMES_RELAY_WATCH_PLUGIN_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(50, 60_000))
+        .unwrap_or(DEFAULT_PLUGIN_MANIFEST_POLL_MS);
+    let watch_plugin_manifest = resolve_watch_plugin_manifest(
+        std::env::var("HERMES_RELAY_WATCH_PLUGIN_MANIFEST").ok().as_deref(),
+    )
+    .map(|p| (p, std::time::Duration::from_millis(manifest_poll_ms)));
     let instance_id = std::env::var("HERMES_RELAY_INSTANCE_ID")?;
     let gateway_addr: SocketAddr = std::env::var("HERMES_GATEWAY_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:9119".to_string())
@@ -217,10 +281,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
         tokio::select! {
-            sig_reason = wait_shutdown_signal(watch_stdin_eof) => {
+            sig_reason = wait_shutdown_signal(watch_stdin_eof, watch_plugin_manifest.clone()) => {
                 tracing::info!(reason = sig_reason, "sidecar shutting down cleanly");
                 let _ = tel_shutdown_tx.send(());
                 sup.shutdown();
+                if sig_reason == "plugin_uninstalled" {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    std::process::exit(EXIT_CODE_TERMINAL_STOP);
+                }
                 return Ok(());
             }
             term_reason = async {
@@ -256,9 +324,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     })
     .await?;
 
-    let sig_reason = wait_shutdown_signal(watch_stdin_eof).await;
+    let sig_reason = wait_shutdown_signal(watch_stdin_eof, watch_plugin_manifest).await;
     tracing::info!(reason = sig_reason, "direct sidecar shutting down cleanly");
     handle.shutdown();
+    if sig_reason == "plugin_uninstalled" {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        std::process::exit(EXIT_CODE_TERMINAL_STOP);
+    }
     Ok(())
 }
 
@@ -278,6 +350,89 @@ mod tests {
             resolve_root_vk_hex(Some("   \n"), Some(SAMPLE_VK)).unwrap(),
             SAMPLE_VK
         );
+    }
+
+    #[test]
+    fn resolve_watch_plugin_manifest_requires_existing_file_at_boot() {
+        let dir = std::env::temp_dir().join(format!(
+            "hermes-relay-manifest-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("plugin.yaml");
+
+        assert!(super::resolve_watch_plugin_manifest(None).is_none());
+        assert!(super::resolve_watch_plugin_manifest(Some("   ")).is_none());
+        assert!(super::resolve_watch_plugin_manifest(Some(manifest.to_str().unwrap())).is_none());
+
+        std::fs::write(&manifest, "name: hermes-flux-relay\n").unwrap();
+        let resolved = super::resolve_watch_plugin_manifest(Some(manifest.to_str().unwrap()));
+        assert_eq!(resolved, Some(manifest));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_plugin_manifest_removed_debounces_transient_and_triggers_on_confirm() {
+        use std::sync::{Arc, Mutex};
+        use std::collections::VecDeque;
+
+        let seq = Arc::new(Mutex::new(VecDeque::from([
+            Ok(false), // 1st miss
+            Ok(true),  // restore resets streak
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "busy")), // transient err ignored
+            Ok(false), // 1st miss after reset (must NOT finish!)
+            Ok(false), // 2nd consecutive miss -> finishes
+        ])));
+        let interval = std::time::Duration::from_millis(20);
+        let seq_clone = Arc::clone(&seq);
+        let handle = tokio::spawn(async move {
+            super::wait_plugin_manifest_removed_with(
+                move || {
+                    let next = seq_clone.lock().unwrap().pop_front().unwrap_or(Ok(false));
+                    async move { next }
+                },
+                interval,
+            )
+            .await;
+        });
+
+        // Let the spawned task register its initial sleep before advancing fake time
+        tokio::task::yield_now().await;
+        for step in 1..=4 {
+            tokio::time::advance(interval).await;
+            tokio::task::yield_now().await;
+            assert!(!handle.is_finished(), "must not trigger shutdown at step {step}");
+        }
+        tokio::time::advance(interval).await;
+        tokio::task::yield_now().await;
+        assert!(handle.is_finished(), "2nd consecutive miss must trigger shutdown");
+        handle.await.unwrap();
+
+        // Also smoke-test the real filesystem wrapper completes once the file is removed
+        let dir = std::env::temp_dir().join(format!(
+            "hermes-relay-manifest-wait-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("plugin.yaml");
+        std::fs::write(&manifest, "name: hermes-flux-relay\n").unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        let real_handle = tokio::spawn(super::wait_plugin_manifest_removed(
+            manifest,
+            std::time::Duration::from_millis(5),
+        ));
+        let mut ticks = 0;
+        while !real_handle.is_finished() && ticks < 200 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(std::time::Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
+            ticks += 1;
+        }
+        assert!(real_handle.is_finished(), "real fs wrapper must finish after removal");
+        real_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

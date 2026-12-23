@@ -132,7 +132,7 @@ impl SidecarRuntimePolicy {
             rtt_sample_floor_ms: 60_000,
 
             probe_mode: ProbeMode::PassiveOnly,
-            degraded_rtt_threshold_ms: 250,
+            degraded_rtt_threshold_ms: 150,
             degraded_consecutive_rtt_count: 3,
             health_window_size: 5,
             degraded_loss_count_in_window: 2,
@@ -286,5 +286,6 @@ mod tests {
         let pol = SidecarRuntimePolicy::local_fallback();
         assert_eq!(pol.probe_concurrency, 4);
         assert_eq!(pol.probe_total_timeout_ms, 5_000);
+        assert_eq!(pol.degraded_rtt_threshold_ms, 150);
     }
 }

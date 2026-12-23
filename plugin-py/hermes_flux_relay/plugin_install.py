@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from .state import PLUGIN_VERSION
+from .state import PLUGIN_VERSION, resolve_hermes_home_dir, terminate_existing_sidecar
 
 PLUGIN_DIR_NAME = "hermes-flux-relay"
 
@@ -73,12 +73,7 @@ __all__ = ["router"]
 
 
 def resolve_hermes_home(explicit: Optional[str | Path] = None) -> Path:
-    if explicit is not None and str(explicit).strip():
-        return Path(str(explicit).strip()).expanduser()
-    env_home = os.environ.get("HERMES_HOME", "").strip()
-    if env_home:
-        return Path(env_home).expanduser()
-    return Path.home() / ".hermes"
+    return resolve_hermes_home_dir(explicit)
 
 
 def find_hermes_cli(explicit: Optional[str] = None) -> Optional[str]:
@@ -322,10 +317,12 @@ def uninstall_plugin_dir(
     disable: bool = True,
     hermes_bin: Optional[str] = None,
     run_fn: Optional[Callable[..., Any]] = None,
+    state_dir: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
-    """Disable and remove ``$HERMES_HOME/plugins/hermes-flux-relay``."""
+    """Disable, stop managed sidecar, and remove ``$HERMES_HOME/plugins/hermes-flux-relay``."""
     home = resolve_hermes_home(hermes_home)
     target = find_installed_plugin_dir(home) or (home / "plugins" / PLUGIN_DIR_NAME)
+    target_state_dir = Path(state_dir) if state_dir is not None else (home / "relay")
     disabled = False
     disable_error: Optional[str] = None
     cli = find_hermes_cli(hermes_bin)
@@ -355,6 +352,12 @@ def uninstall_plugin_dir(
         shutil.rmtree(target)
         removed = True
 
+    sidecar_stopped = False
+    try:
+        sidecar_stopped = bool(terminate_existing_sidecar(target_state_dir))
+    except OSError:
+        sidecar_stopped = False
+
     out: Dict[str, Any] = {
         "ok": True,
         "hermesHome": str(home),
@@ -362,6 +365,7 @@ def uninstall_plugin_dir(
         "pluginName": PLUGIN_DIR_NAME,
         "removed": removed,
         "pluginDisabled": disabled,
+        "sidecarStopped": sidecar_stopped,
     }
     if disable_error:
         out["disableError"] = disable_error

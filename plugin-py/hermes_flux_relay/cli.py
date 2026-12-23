@@ -34,9 +34,11 @@ from .plugin_install import (
 from .state import (
     DEFAULT_CONTROL_PLANE_URL,
     DEFAULT_GATEWAY_ADDR,
+    MAX_CONTROL_PLANE_JSON_BYTES,
     PLUGIN_VERSION,
     GatewayDiscoveryError,
     build_sidecar_env,
+    build_sidecar_process_env,
     clear_sidecar_pid_record,
     default_state_dir,
     discover_gateway_addr,
@@ -44,10 +46,12 @@ from .state import (
     is_recorded_sidecar_running,
     load_config,
     probe_gateway_install_id,
+    read_bounded,
     read_local_install_id,
     read_sidecar_pid_record,
     save_config,
     terminate_existing_sidecar,
+    urlopen_no_redirect,
     validate_loopback_gateway_addr,
     write_sidecar_pid_record,
 )
@@ -164,8 +168,8 @@ def _http_json(
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
-        return json.loads(resp.read().decode("utf-8"))
+    with urlopen_no_redirect(req, timeout=15) as resp:  # noqa: S310
+        return json.loads(read_bounded(resp, MAX_CONTROL_PLANE_JSON_BYTES).decode("utf-8"))
 
 
 def _verify_and_pin_root_key(
@@ -500,6 +504,11 @@ def _dispatch_args(
         res = uninstall_plugin_dir(
             hermes_home=args.hermes_home,
             disable=not args.no_disable,
+            state_dir=(
+                Path(state_dir_raw)
+                if state_dir_raw
+                else (state_dir if not args.hermes_home else None)
+            ),
         )
         out_stream.write(redact_secrets(json.dumps(res)) + "\n")
         return 0
@@ -750,14 +759,19 @@ def _dispatch_args(
                 cfg["preferred_pop"] = str(args.preferred_pop).strip()
             if getattr(args, "preferred_region", None):
                 cfg["preferred_region"] = str(args.preferred_region).strip()
-            env = os.environ.copy()
-            env.update(
+            watched_manifest: Optional[Path] = None
+            if not args.no_install_plugin and out_payload.get("pluginDir"):
+                candidate = Path(str(out_payload["pluginDir"])) / "plugin.yaml"
+                if candidate.exists():
+                    watched_manifest = candidate
+            env = build_sidecar_process_env(
                 build_sidecar_env(
                     cfg,
                     gateway_addr=gateway_addr,
                     state_dir=state_dir,
                     insecure_ws_test=bool(args.insecure_ws_test),
-                )
+                ),
+                watch_plugin_manifest=watched_manifest,
             )
             bin_path = resolve_sidecar_binary(explicit_path=args.sidecar_bin)
             terminate_existing_sidecar(state_dir)
@@ -798,20 +812,17 @@ def _dispatch_args(
             explicit_addr=args.gateway_addr,
             saved_cfg=cfg,
         )
-        env = os.environ.copy()
-        env.update(
-            build_sidecar_env(
-                cfg,
-                gateway_addr=gateway_addr,
-                state_dir=state_dir,
-                insecure_ws_test=bool(args.insecure_ws_test),
-            )
+        sidecar_env = build_sidecar_env(
+            cfg,
+            gateway_addr=gateway_addr,
+            state_dir=state_dir,
+            insecure_ws_test=bool(args.insecure_ws_test),
         )
+        env = build_sidecar_process_env(sidecar_env)
         bin_path = resolve_sidecar_binary(explicit_path=args.sidecar_bin)
         terminate_existing_sidecar(state_dir)
         popen = popen_fn or subprocess.Popen
-        env_with_stdin = dict(env)
-        env_with_stdin["HERMES_RELAY_WATCH_STDIN_EOF"] = "1"
+        env_with_stdin = build_sidecar_process_env(sidecar_env, watch_stdin_eof=True)
         try:
             proc = popen([str(bin_path)], env=env_with_stdin, stdin=subprocess.PIPE)
         except TypeError:

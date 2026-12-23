@@ -12,7 +12,32 @@ permissions:
   attestations: write
 
 jobs:
+  detect-sidecar-mode:
+    runs-on: ubuntu-24.04
+    outputs:
+      is_prerelease: ${{ steps.mode.outputs.is_prerelease }}
+      channel: ${{ steps.mode.outputs.channel }}
+      sidecar_mode: ${{ steps.mode.outputs.sidecar_mode }}
+      source_tag: ${{ steps.mode.outputs.source_tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Classify tag and sidecar build/promotion mode
+        id: mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG=""
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          python3 scripts/verify_pinned_sidecar_release.py detect-mode --tag "$TAG" >> "$GITHUB_OUTPUT"
+
   build-sidecar:
+    needs: [detect-sidecar-mode]
+    if: needs.detect-sidecar-mode.outputs.sidecar_mode == 'build'
     strategy:
       fail-fast: false
       matrix:
@@ -96,6 +121,40 @@ jobs:
           if-no-files-found: ignore
           path: dist-symbols/*
 
+  promote-sidecar:
+    needs: [detect-sidecar-mode]
+    if: needs.detect-sidecar-mode.outputs.sidecar_mode == 'promote'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install cryptography for signature verification
+        run: pip install cryptography
+      - name: Download prebuilt attested sidecar binaries from source release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ needs.detect-sidecar-mode.outputs.source_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p promoted
+          gh release download "$SOURCE_TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir promoted \
+            --pattern 'hermes-flux-relay-sidecar-*' \
+            --pattern 'SHA256SUMS' \
+            --pattern 'SHA256SUMS.sig'
+      - name: Verify promoted sidecar binaries match source-pinned SHA-256 and Ed25519 signature
+        run: |
+          python3 scripts/verify_pinned_sidecar_release.py verify \
+            --artifacts-dir promoted \
+            --require-sig
+      - uses: actions/upload-artifact@v4
+        with:
+          name: promoted-sidecar
+          path: promoted/*
+
   build-python-wheel:
     runs-on: ubuntu-24.04
     steps:
@@ -117,10 +176,19 @@ jobs:
           path: dist-py/*
 
   publish-release:
-    needs: [build-sidecar, build-python-wheel]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [detect-sidecar-mode, build-sidecar, promote-sidecar, build-python-wheel]
+    if: >-
+      always()
+      && startsWith(github.ref, 'refs/tags/v')
+      && needs.detect-sidecar-mode.result == 'success'
+      && needs.build-python-wheel.result == 'success'
+      && (
+        (needs.detect-sidecar-mode.outputs.sidecar_mode == 'build' && needs.build-sidecar.result == 'success')
+        || (needs.detect-sidecar-mode.outputs.sidecar_mode == 'promote' && needs.promote-sidecar.result == 'success')
+      )
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -128,25 +196,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install cryptography for release signing
+      - name: Install cryptography for release signing & verification
         run: pip install cryptography
-      - name: Classify tag channel (stable vs pre-release)
-        id: tag_meta
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
-            echo "channel=stable" >> "$GITHUB_OUTPUT"
-          elif [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-(pre|rc|alpha|beta)\.[0-9A-Za-z.-]+$ ]]; then
-            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
-            echo "channel=prerelease" >> "$GITHUB_OUTPUT"
-          else
-            echo "ERROR: Invalid release tag '$TAG'. Expected vX.Y.Z or vX.Y.Z-pre.N" >&2
-            exit 1
-          fi
-      - name: Generate SHA256SUMS and sign SHA256SUMS.sig
+      - name: Generate SHA256SUMS and sign SHA256SUMS.sig (source build mode only)
+        if: needs.detect-sidecar-mode.outputs.sidecar_mode == 'build'
         working-directory: artifacts
         env:
           RELEASE_ED25519_SEED_HEX: ${{ secrets.RELEASE_ED25519_SEED_HEX }}
@@ -154,18 +207,40 @@ jobs:
           sha256sum hermes-flux-relay-sidecar-* > SHA256SUMS
           python - <<'PY'
           import os
+          import sys
           from pathlib import Path
           from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
           seed_hex = os.environ.get("RELEASE_ED25519_SEED_HEX", "").strip()
-          if seed_hex:
-              sk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed_hex))
-              sig = sk.sign(Path("SHA256SUMS").read_bytes())
-              Path("SHA256SUMS.sig").write_bytes(sig)
-          else:
-              print("RELEASE_ED25519_SEED_HEX not set; skipping SHA256SUMS.sig generation")
+          if not seed_hex:
+              print("ERROR: RELEASE_ED25519_SEED_HEX secret is required for tagged releases", file=sys.stderr)
+              sys.exit(1)
+          sk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed_hex))
+          sig = sk.sign(Path("SHA256SUMS").read_bytes())
+          Path("SHA256SUMS.sig").write_bytes(sig)
           PY
-      - name: Generate GitHub build provenance attestations
+      - name: Enforce whole-package completeness and pinned SHA-256 gate
+        shell: bash
+        env:
+          IS_PRERELEASE: ${{ needs.detect-sidecar-mode.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            python3 scripts/verify_pinned_sidecar_release.py verify \
+              --artifacts-dir artifacts \
+              --require-sig \
+              --skip-pinned-match \
+              --require-python-dist \
+              --expected-tag "${GITHUB_REF_NAME}"
+          else
+            python3 scripts/verify_pinned_sidecar_release.py verify \
+              --artifacts-dir artifacts \
+              --require-sig \
+              --require-python-dist \
+              --expected-tag "${GITHUB_REF_NAME}"
+          fi
+      - name: Generate GitHub build provenance attestations (source build mode only)
+        if: needs.detect-sidecar-mode.outputs.sidecar_mode == 'build'
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
@@ -173,11 +248,11 @@ jobs:
             artifacts/SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
-          prerelease: ${{ steps.tag_meta.outputs.is_prerelease == 'true' }}
-          make_latest: ${{ steps.tag_meta.outputs.is_prerelease != 'true' }}
+          prerelease: ${{ needs.detect-sidecar-mode.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.detect-sidecar-mode.outputs.is_prerelease != 'true' }}
           files: artifacts/*
       - name: Trigger website deploy hook (stable releases only)
-        if: steps.tag_meta.outputs.is_prerelease != 'true'
+        if: needs.detect-sidecar-mode.outputs.is_prerelease != 'true'
         env:
           WEBSITE_DEPLOY_HOOK: ${{ secrets.WEBSITE_DEPLOY_HOOK || '' }}
         run: |

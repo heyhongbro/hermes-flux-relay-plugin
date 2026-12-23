@@ -15,6 +15,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from contextlib import contextmanager
@@ -25,7 +27,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-PLUGIN_VERSION = "0.1.14"
+PLUGIN_VERSION = "0.1.17"
 LEGACY_CONTROL_PLANE_URL = "https://cloud.hermesflux.com"
 DEFAULT_CONTROL_PLANE_URL = "https://broker.hermesflux.com"
 
@@ -44,6 +46,135 @@ class GatewayDiscoveryError(RuntimeError):
     """Raised when no verified local Hermes Gateway instance could be discovered."""
 
 
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses all HTTP 3xx redirects so credentials/bodies are never forwarded elsewhere."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:  # noqa: ARG002
+        if fp is not None and hasattr(fp, "close"):
+            try:
+                fp.close()
+            except Exception:  # noqa: BLE001
+                pass
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirect ({code}) refused",
+            headers,
+            None,
+        )
+
+    def http_error_302(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        if fp is not None and hasattr(fp, "close"):
+            try:
+                fp.close()
+            except Exception:  # noqa: BLE001
+                pass
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirect ({code}) refused",
+            headers,
+            None,
+        )
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+MAX_CONTROL_PLANE_JSON_BYTES = 2 * 1024 * 1024
+MAX_GATEWAY_STATUS_JSON_BYTES = 256 * 1024
+
+
+def read_bounded(resp: Any, max_bytes: int) -> bytes:
+    """Read at most *max_bytes* from an HTTP response stream, raising ValueError if exceeded."""
+    data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"HTTP response body exceeded limit of {max_bytes} bytes")
+    return data
+
+
+def is_loopback_hostname(hostname: Optional[str]) -> bool:
+    raw = str(hostname or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("[") or raw.endswith("]"):
+        if not (raw.startswith("[") and raw.endswith("]")):
+            return False
+        inner = raw[1:-1]
+        try:
+            ip = ipaddress.ip_address(inner)
+            return ip.version == 6 and ip.is_loopback
+        except ValueError:
+            return False
+    if raw.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(raw).is_loopback
+    except ValueError:
+        return False
+
+
+def urlopen_no_redirect(
+    req: urllib.request.Request,
+    *,
+    timeout: float = 15,
+    bypass_proxies: bool = False,
+) -> Any:
+    """Open an HTTP(S) request without following any HTTP redirects.
+
+    Non-loopback targets must use HTTPS so bearer tokens and enrollment keys
+    are never transmitted in plaintext. Loopback requests always bypass proxies.
+    """
+    parsed = urllib.parse.urlparse(req.full_url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
+    if not parsed.hostname:
+        raise ValueError("URL must include a non-empty hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL must not contain embedded credentials")
+    is_loopback = is_loopback_hostname(parsed.hostname)
+    if scheme == "http" and not is_loopback:
+        raise ValueError(f"Non-loopback HTTP URL rejected (use https://): {parsed.hostname!r}")
+    handlers: list[Any] = [NoRedirectHandler()]
+    if bypass_proxies or is_loopback:
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=timeout)
+
+
+def _call_hermes_get_hermes_home() -> Optional[Path]:
+    """Call Hermes's dynamic ``get_hermes_home()`` on every lookup when running inside Hermes."""
+    try:
+        from hermes_constants import get_hermes_home  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    if not callable(get_hermes_home):
+        return None
+    val = get_hermes_home()
+    if val is None or not str(val).strip():
+        return None
+    return Path(str(val).strip()).expanduser()
+
+
+def _has_active_hermes_profile_scope(resolved_home: Path) -> bool:
+    """True when Hermes is serving a scoped/non-default profile home."""
+    if resolved_home.parent.name == "profiles":
+        return True
+    try:
+        import hermes_constants  # type: ignore[import-not-found]
+    except ImportError:
+        return False
+    override_fn = getattr(hermes_constants, "get_hermes_home_override", None)
+    if callable(override_fn) and override_fn():
+        return True
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    baseline = Path(env_home).expanduser() if env_home else (Path.home() / ".hermes")
+    try:
+        return resolved_home.resolve(strict=False) != baseline.resolve(strict=False)
+    except OSError:
+        return resolved_home != baseline
+
+
 def resolve_hermes_home_dir(
     explicit: Optional[str | Path] = None,
     *,
@@ -51,6 +182,10 @@ def resolve_hermes_home_dir(
 ) -> Path:
     if explicit is not None and str(explicit).strip():
         return Path(str(explicit).strip()).expanduser()
+    if env is None:
+        live_home = _call_hermes_get_hermes_home()
+        if live_home is not None:
+            return live_home
     env_map = os.environ if env is None else env
     override = str(env_map.get("HERMES_HOME") or "").strip()
     if override:
@@ -100,10 +235,16 @@ def default_state_dir() -> Path:
     override = os.environ.get("HERMES_RELAY_STATE_DIR", "").strip()
     if override:
         return Path(override)
+    hermes_dir = resolve_hermes_home_dir()
+    hermes_relay_dir = hermes_dir / "relay"
+
+    # Inside a multiplexed Hermes gateway serving multiple profiles, never fall back
+    # to the global legacy ~/.hermes-flux-relay directory or another profile's identity.
+    if _has_active_hermes_profile_scope(hermes_dir):
+        return hermes_relay_dir
+
     legacy_dir = Path.home() / ".hermes-flux-relay"
     hermes_home_env = os.environ.get("HERMES_HOME", "").strip()
-    hermes_dir = Path(hermes_home_env) if hermes_home_env else (Path.home() / ".hermes")
-    hermes_relay_dir = hermes_dir / "relay"
 
     # Prevent split-brain between systemd ($HERMES_HOME/relay) and interactive SSH CLI
     if hermes_home_env:
@@ -247,7 +388,7 @@ def collect_gateway_candidates(
     proc_root: Optional[Path] = None,
 ) -> List[str]:
     env_map = os.environ if env is None else env
-    home = resolve_hermes_home_dir(hermes_home, env=env_map)
+    home = resolve_hermes_home_dir(hermes_home, env=env)
     candidates: List[str] = []
 
     def add(cand: Optional[str]) -> None:
@@ -322,12 +463,11 @@ def probe_gateway_status(gateway_addr: str, *, timeout: float = 1.0) -> Optional
         headers={"Accept": "application/json", "User-Agent": f"hermes-flux-relay-cli/{PLUGIN_VERSION}"},
         method="GET",
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=timeout) as resp:  # noqa: S310
+        with urlopen_no_redirect(req, timeout=timeout, bypass_proxies=True) as resp:  # noqa: S310
             if getattr(resp, "status", 200) != 200:
                 return None
-            payload = json.loads(resp.read().decode("utf-8"))
+            payload = json.loads(read_bounded(resp, MAX_GATEWAY_STATUS_JSON_BYTES).decode("utf-8"))
             return payload if isinstance(payload, dict) else None
     except Exception:  # noqa: BLE001
         return None
@@ -356,11 +496,11 @@ def discover_gateway_addr(
     if env_addr:
         return validate_loopback_gateway_addr(env_addr)
 
-    expected_id = read_local_install_id(hermes_home=hermes_home, saved_cfg=saved_cfg, env=env_map)
+    expected_id = read_local_install_id(hermes_home=hermes_home, saved_cfg=saved_cfg, env=env)
     candidates = collect_gateway_candidates(
         hermes_home=hermes_home,
         saved_cfg=saved_cfg,
-        env=env_map,
+        env=env,
         proc_root=proc_root,
     )
     probe = probe_status_fn or probe_gateway_status
@@ -597,6 +737,7 @@ def build_sidecar_env(
     gateway_addr: Optional[str] = None,
     state_dir: Optional[Path] = None,
     insecure_ws_test: bool = False,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, str]:
     required = [
         "instance_id",
@@ -612,16 +753,17 @@ def build_sidecar_env(
             f"Relay gateway not enrolled yet (missing {', '.join(missing)}). Run `hermes-flux-relay login` or `hermes-flux-relay up` first."
         )
 
+    env_map = os.environ if env is None else env
     resolved_gateway_addr = validate_loopback_gateway_addr(
         str(
             gateway_addr
-            or os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
+            or str(env_map.get("HERMES_GATEWAY_ADDR") or "").strip()
             or cfg.get("gateway_addr")
             or DEFAULT_GATEWAY_ADDR
         )
     )
 
-    env: Dict[str, str] = {
+    out_env: Dict[str, str] = {
         "HERMES_RELAY_INSTANCE_ID": str(cfg["instance_id"]),
         "HERMES_RELAY_CONTROL_PLANE_URL": migrate_legacy_control_plane_url(str(cfg["control_plane_url"])),
         "HERMES_RELAY_POP_MANIFEST_B64": str(cfg["pop_manifest_b64"]),
@@ -631,23 +773,103 @@ def build_sidecar_env(
         "HERMES_GATEWAY_ADDR": resolved_gateway_addr,
     }
     if state_dir is not None:
-        env["HERMES_RELAY_STATE_DIR"] = str(state_dir)
+        out_env["HERMES_RELAY_STATE_DIR"] = str(state_dir)
     gw_tok = cfg.get("gateway_token") or cfg.get("session_token")
     if gw_tok:
-        env["HERMES_RELAY_GATEWAY_TOKEN"] = str(gw_tok)
+        out_env["HERMES_RELAY_GATEWAY_TOKEN"] = str(gw_tok)
     if insecure_ws_test:
-        env["HERMES_RELAY_INSECURE_WS_TEST"] = "1"
-    pref_pop = os.environ.get("HERMES_RELAY_PREFERRED_POP", "").strip() or str(cfg.get("preferred_pop") or "").strip()
+        out_env["HERMES_RELAY_INSECURE_WS_TEST"] = "1"
+    pref_pop = (
+        str(env_map.get("HERMES_RELAY_PREFERRED_POP") or "").strip()
+        or str(cfg.get("preferred_pop") or "").strip()
+    )
     if pref_pop:
-        env["HERMES_RELAY_PREFERRED_POP"] = pref_pop
-    pref_region = os.environ.get("HERMES_RELAY_PREFERRED_REGION", "").strip() or str(cfg.get("preferred_region") or "").strip()
+        out_env["HERMES_RELAY_PREFERRED_POP"] = pref_pop
+    pref_region = (
+        str(env_map.get("HERMES_RELAY_PREFERRED_REGION") or "").strip()
+        or str(cfg.get("preferred_region") or "").strip()
+    )
     if pref_region:
-        env["HERMES_RELAY_PREFERRED_REGION"] = pref_region
+        out_env["HERMES_RELAY_PREFERRED_REGION"] = pref_region
     if state_dir is not None:
         t_state = load_or_create_telemetry_state(state_dir)
-        env["HERMES_RELAY_TELEMETRY_ID"] = str(t_state["anon_plugin_id"])
-        env["HERMES_RELAY_TELEMETRY_ENABLED"] = "1" if is_telemetry_enabled(t_state) else "0"
-    return env
+        out_env["HERMES_RELAY_TELEMETRY_ID"] = str(t_state["anon_plugin_id"])
+        out_env["HERMES_RELAY_TELEMETRY_ENABLED"] = (
+            "1" if is_telemetry_enabled(t_state, env=env_map) else "0"
+        )
+    return out_env
+
+
+_WINDOWS_RUNTIME_ENV_KEYS: tuple[str, ...] = (
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+)
+
+
+def _lookup_env_case_insensitive(env_map: Mapping[str, str], target_upper: str) -> str:
+    direct = env_map.get(target_upper)
+    if direct is not None and str(direct).strip():
+        return str(direct).strip()
+    for k, v in env_map.items():
+        if k.upper() == target_upper and v is not None and str(v).strip():
+            return str(v).strip()
+    return ""
+
+
+def _parse_positive_int_env(raw: Optional[str]) -> Optional[str]:
+    text = str(raw or "").strip()
+    if text.isascii() and text.isdigit() and int(text) > 0:
+        return str(int(text))
+    return None
+
+
+def build_sidecar_process_env(
+    sidecar_env: Optional[Mapping[str, str]] = None,
+    *,
+    source_env: Optional[Mapping[str, str]] = None,
+    platform_name: Optional[str] = None,
+    watch_stdin_eof: bool = False,
+    watch_plugin_manifest: Optional[str | Path] = None,
+) -> Dict[str, str]:
+    """Build a strict minimal environment dict for spawning hermes-flux-relay-sidecar."""
+    src = os.environ if source_env is None else source_env
+    plat = os.name if platform_name is None else platform_name
+    out: Dict[str, str] = {}
+
+    if plat == "nt":
+        for key in _WINDOWS_RUNTIME_ENV_KEYS:
+            val = _lookup_env_case_insensitive(src, key)
+            if val:
+                out[key] = val
+
+    gw_ver = str(src.get("HERMES_GATEWAY_VERSION") or "").strip()
+    if gw_ver:
+        out["HERMES_GATEWAY_VERSION"] = gw_ver
+
+    for ms_key in ("HERMES_RELAY_HEARTBEAT_MS", "HERMES_RELAY_BLACKHOLE_TIMEOUT_MS"):
+        parsed = _parse_positive_int_env(src.get(ms_key))
+        if parsed is not None:
+            out[ms_key] = parsed
+
+    if str(src.get("DO_NOT_TRACK") or "").strip() == "1":
+        out["DO_NOT_TRACK"] = "1"
+    if str(src.get("HERMES_TELEMETRY") or "").strip() == "0":
+        out["HERMES_TELEMETRY"] = "0"
+
+    if sidecar_env:
+        for k, v in sidecar_env.items():
+            if v is not None:
+                out[str(k)] = str(v)
+
+    if watch_stdin_eof:
+        out["HERMES_RELAY_WATCH_STDIN_EOF"] = "1"
+
+    manifest_str = str(watch_plugin_manifest or "").strip()
+    if manifest_str:
+        out["HERMES_RELAY_WATCH_PLUGIN_MANIFEST"] = manifest_str
+
+    return out
 
 
 def telemetry_config_path(state_dir: Path) -> Path:

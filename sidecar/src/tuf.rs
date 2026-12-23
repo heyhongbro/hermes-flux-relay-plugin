@@ -56,11 +56,80 @@ impl TufError {
 }
 
 pub fn format_url_host(host: &str) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]")
     } else {
-        host.to_string()
+        trimmed.to_string()
     }
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn normalize_host_for_match(host: &str) -> String {
+    let trimmed = host.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return ip.to_string();
+    }
+    bare.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn parse_ws_authority_host_port(ws_url: &str) -> Option<(String, u16)> {
+    let (scheme_raw, rest) = ws_url.split_once("://")?;
+    let default_port = if scheme_raw.eq_ignore_ascii_case("wss") {
+        443u16
+    } else if scheme_raw.eq_ignore_ascii_case("ws") {
+        80u16
+    } else {
+        return None;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let host = &after_open[..close];
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        let after_close = &after_open[close + 1..];
+        let port = if after_close.is_empty() {
+            default_port
+        } else {
+            after_close.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        return (port > 0).then(|| (normalize_host_for_match(host), port));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return (port > 0).then(|| (normalize_host_for_match(host), port));
+    }
+    Some((normalize_host_for_match(authority), default_port))
 }
 
 pub struct TufVerifier {
@@ -75,10 +144,6 @@ pub struct TufVerifier {
     pop_pins: HashMap<String, String>,
     pop_plaintext: HashSet<String>,
     delegated_keys: HashMap<String, (VerifyingKey, u64, u64)>,
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
 impl TufVerifier {
@@ -141,17 +206,19 @@ impl TufVerifier {
     }
 
     pub fn ws_url_allows_plaintext(&self, ws_url: &str) -> bool {
-        let Some(authority) = ws_url
-            .strip_prefix("ws://")
-            .map(|rest| rest.split('/').next().unwrap_or(rest))
-        else {
+        if !ws_url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ws://")) {
+            return false;
+        }
+        let Some((target_host, target_port)) = parse_ws_authority_host_port(ws_url) else {
             return false;
         };
+        if target_port == 443 {
+            return false;
+        }
         for (pop_id, (host, port)) in &self.pop_endpoints {
-            let formatted_host = format_url_host(host);
-            let matches_host_port = authority == format!("{formatted_host}:{port}")
-                || (*port == 80 && authority == formatted_host.as_str());
-            if matches_host_port {
+            if u16::try_from(*port).ok() == Some(target_port)
+                && normalize_host_for_match(host) == target_host
+            {
                 return self.pop_plaintext.contains(pop_id);
             }
         }
@@ -159,14 +226,14 @@ impl TufVerifier {
     }
 
     pub fn pop_pin_for_ws_url(&self, ws_url: &str) -> Option<&str> {
-        let authority = ws_url
-            .strip_prefix("wss://")
-            .map(|rest| rest.split('/').next().unwrap_or(rest))?;
+        if !ws_url.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("wss://")) {
+            return None;
+        }
+        let (target_host, target_port) = parse_ws_authority_host_port(ws_url)?;
         for (pop_id, (host, port)) in &self.pop_endpoints {
-            let formatted_host = format_url_host(host);
-            let matches_host_port = authority == format!("{formatted_host}:{port}")
-                || (*port == 443 && authority == formatted_host.as_str());
-            if matches_host_port {
+            if u16::try_from(*port).ok() == Some(target_port)
+                && normalize_host_for_match(host) == target_host
+            {
                 return self.pop_pin(pop_id);
             }
         }
@@ -190,10 +257,7 @@ impl TufVerifier {
 
     pub fn resolve_pop_ws_url(&self, pop_id: &str) -> Option<String> {
         let (host, port) = self.pop_endpoints.get(pop_id)?;
-        let allow_insecure = std::env::var("HERMES_RELAY_INSECURE_WS_TEST").as_deref() == Ok("1");
-        let is_loopback = is_loopback_host(host);
-        let allow_plaintext = self.pop_plaintext.contains(pop_id);
-        let scheme = if *port != 443 && (is_loopback || allow_insecure || allow_plaintext) {
+        let scheme = if *port != 443 && (is_loopback_host(host) || self.pop_plaintext.contains(pop_id)) {
             "ws"
         } else {
             "wss"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import contextvars
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ from typing import Any, Callable, Dict, Optional
 from . import bootstrap as _bootstrap
 from .bootstrap import resolve_sidecar_binary
 from .cli import handle_hermes_cli_args, setup_hermes_cli_parser
+from .plugin_install import find_installed_plugin_dir
 from .telemetry import report_plugin_error, start_stderr_drain_thread
 from .platform_adapter import (
     PLATFORM_LABEL,
@@ -30,6 +32,7 @@ from .state import (
     PLUGIN_VERSION,
     GatewayDiscoveryError,
     build_sidecar_env,
+    build_sidecar_process_env,
     clear_sidecar_pid_record,
     config_file_lock,
     config_path,
@@ -74,9 +77,14 @@ class SidecarLifecycleManager:
         watch_interval_sec: Optional[float] = None,
         probe_status_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
         stale_upgrade_interval_sec: float = 30.0,
+        plugin_manifest_path: Optional[str | Path] = None,
     ) -> None:
         self._popen_fn = popen_fn
         self._probe_status_fn = probe_status_fn
+        self._explicit_manifest_path: Optional[Path] = (
+            Path(plugin_manifest_path) if plugin_manifest_path is not None and str(plugin_manifest_path).strip() else None
+        )
+        self._watched_manifest_path: Optional[Path] = None
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._proc_pid: Optional[int] = None
         self._proc_state_dir: Optional[Path] = None
@@ -131,6 +139,31 @@ class SidecarLifecycleManager:
     def _resolve_state_dir(cfg: Dict[str, Any]) -> Path:
         return Path(cfg["state_dir"]) if cfg.get("state_dir") else default_state_dir()
 
+    def _resolve_watched_manifest_path(self, cfg: Dict[str, Any]) -> Optional[Path]:
+        if self._explicit_manifest_path is not None:
+            return self._explicit_manifest_path if self._explicit_manifest_path.exists() else None
+        cfg_manifest = str(cfg.get("plugin_manifest_path") or "").strip()
+        if cfg_manifest:
+            p = Path(cfg_manifest)
+            return p if p.exists() else None
+        pkg_dir = Path(__file__).resolve().parent
+        if any(parent.name == "plugins" for parent in pkg_dir.parents):
+            root_candidate = (
+                pkg_dir.parent.parent / "plugin.yaml"
+                if pkg_dir.parent.name == "plugin-py"
+                else pkg_dir.parent / "plugin.yaml"
+            )
+            if root_candidate.exists():
+                return root_candidate
+        hermes_home_raw = cfg.get("hermes_home")
+        if hermes_home_raw:
+            installed_dir = find_installed_plugin_dir(Path(hermes_home_raw))
+            if installed_dir is not None:
+                candidate = installed_dir / "plugin.yaml"
+                if candidate.exists():
+                    return candidate
+        return None
+
     @staticmethod
     def _is_enrolled(saved_cfg: Dict[str, Any]) -> bool:
         return bool(saved_cfg.get("pop_manifest_b64") and saved_cfg.get("instance_id"))
@@ -145,6 +178,7 @@ class SidecarLifecycleManager:
         if cfg.get("sidecar_bin") and cfg.get("instance_id") and not saved_cfg:
             return DEFAULT_GATEWAY_ADDR
         return discover_gateway_addr(
+            hermes_home=cfg.get("hermes_home"),
             saved_cfg=saved_cfg,
             probe_status_fn=self._probe_status_fn,
         )
@@ -216,7 +250,7 @@ class SidecarLifecycleManager:
         )
         if self._running_stale_sidecar:
             self._last_stale_upgrade_attempt = time.monotonic()
-        env = os.environ.copy()
+        sidecar_env: Dict[str, str] = {}
         gateway_addr = self._resolve_gateway_addr(cfg, saved_cfg)
         if self._is_enrolled(saved_cfg):
             if saved_cfg.get("gateway_addr") != gateway_addr:
@@ -230,7 +264,7 @@ class SidecarLifecycleManager:
                             pass
                         saved_cfg = latest
             try:
-                env.update(
+                sidecar_env.update(
                     build_sidecar_env(
                         saved_cfg,
                         gateway_addr=gateway_addr,
@@ -240,14 +274,24 @@ class SidecarLifecycleManager:
                 )
             except ValueError:
                 pass
-        env["HERMES_GATEWAY_ADDR"] = gateway_addr
+        sidecar_env["HERMES_GATEWAY_ADDR"] = gateway_addr
+        sidecar_env.setdefault("HERMES_RELAY_STATE_DIR", str(state_dir))
         if cfg.get("instance_id"):
-            env["HERMES_RELAY_INSTANCE_ID"] = str(cfg["instance_id"])
+            sidecar_env["HERMES_RELAY_INSTANCE_ID"] = str(cfg["instance_id"])
+        if cfg.get("insecure_ws_test"):
+            sidecar_env["HERMES_RELAY_INSECURE_WS_TEST"] = "1"
         # Never pass auth tokens or pre-auth keys via command-line argv
         terminate_existing_sidecar(state_dir)
         popen = self._popen_fn or subprocess.Popen
-        env_with_stdin = dict(env)
-        env_with_stdin["HERMES_RELAY_WATCH_STDIN_EOF"] = "1"
+        watched_manifest = self._watched_manifest_path or self._resolve_watched_manifest_path(cfg)
+        if watched_manifest is not None:
+            self._watched_manifest_path = watched_manifest
+        env = build_sidecar_process_env(sidecar_env, watch_plugin_manifest=watched_manifest)
+        env_with_stdin = build_sidecar_process_env(
+            sidecar_env,
+            watch_stdin_eof=True,
+            watch_plugin_manifest=watched_manifest,
+        )
         try:
             self._proc = popen(
                 [str(bin_path)],
@@ -430,10 +474,25 @@ class SidecarLifecycleManager:
 
             def _watch_loop() -> None:
                 consecutive_failures = 0
+                missing_manifest_streak = 0
                 while True:
                     wait_sec = min(interval_sec * (2 ** min(consecutive_failures, 4)), 30.0)
                     if self._watch_stop.wait(wait_sec):
                         return
+                    with self._lock:
+                        watched_manifest = self._watched_manifest_path
+                    if watched_manifest is not None:
+                        if not watched_manifest.exists():
+                            missing_manifest_streak += 1
+                            if missing_manifest_streak >= 2:
+                                _logger.warning(
+                                    "Plugin manifest removed (%s); stopping managed sidecar and halting watcher",
+                                    watched_manifest,
+                                )
+                                self.on_gateway_shutdown()
+                                return
+                            continue
+                        missing_manifest_streak = 0
                     if self.is_running():
                         consecutive_failures = 0
                         if self.config_changed():
@@ -533,7 +592,12 @@ class SidecarLifecycleManager:
                             os_errno=getattr(exc, "errno", None),
                         )
 
-            t = threading.Thread(target=_watch_loop, name="hermes-flux-relay-config-watch", daemon=True)
+            watch_ctx = contextvars.copy_context()
+            t = threading.Thread(
+                target=lambda: watch_ctx.run(_watch_loop),
+                name="hermes-flux-relay-config-watch",
+                daemon=True,
+            )
             self._watch_thread = t
             t.start()
 
@@ -545,6 +609,13 @@ class SidecarLifecycleManager:
         """Schedules a zero-restart standby fallback when hot-loaded inside an already-running gateway."""
         if delay_sec < 0:
             return None
+        caller_ctx = contextvars.copy_context()
+        fallback_ctx: Dict[str, Any] = {"watch_interval_sec": watch_interval_sec}
+        try:
+            fallback_ctx["hermes_home"] = str(resolve_hermes_home_dir())
+            fallback_ctx["state_dir"] = str(default_state_dir())
+        except RuntimeError:
+            pass
         with self._lock:
             if self._started or self._stopped:
                 return None
@@ -557,7 +628,7 @@ class SidecarLifecycleManager:
                     if self._started or self._stopped:
                         return
                 try:
-                    self.on_gateway_startup({"watch_interval_sec": watch_interval_sec})
+                    caller_ctx.run(self.on_gateway_startup, dict(fallback_ctx))
                 except Exception as exc:  # noqa: BLE001
                     _logger.warning("Live gateway standby fallback failed: %s", exc)
 
@@ -582,8 +653,22 @@ class SidecarLifecycleManager:
             if self._proc is not None and self._proc.poll() is None:
                 return self._proc
             cfg = dict(ctx or {})
-            self._startup_ctx = cfg
+            if not cfg.get("hermes_home"):
+                try:
+                    cfg["hermes_home"] = str(resolve_hermes_home_dir())
+                except RuntimeError:
+                    pass
             state_dir = self._resolve_state_dir(cfg)
+            if not cfg.get("state_dir"):
+                cfg["state_dir"] = str(state_dir)
+            if not cfg.get("cache_dir") and not cfg.get("sidecar_bin"):
+                try:
+                    cfg["cache_dir"] = str(_bootstrap.resolve_sidecar_cache_base_dir(None))
+                except RuntimeError:
+                    cfg["cache_dir"] = str(state_dir / "bin")
+            self._startup_ctx = cfg
+            if self._watched_manifest_path is None:
+                self._watched_manifest_path = self._resolve_watched_manifest_path(cfg)
             self._record_config_stat(state_dir)
             saved_cfg = load_config(state_dir)
 
