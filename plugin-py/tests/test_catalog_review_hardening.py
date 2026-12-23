@@ -681,8 +681,9 @@ class WholePackageReleaseGateTests(unittest.TestCase):
             (art / "hermes_flux_relay-0.1.16-py3-none-any.whl").write_bytes(b"wheel")
 
             # detect-mode works in stdlib-only environments (e.g. CI job without cryptography installed)
-            self.assertEqual(gate_mod.read_promotion_source_tag_stdlib(), "")
-            self.assertEqual(gate_mod.classify_release_mode("v0.1.16-pre.2")["sidecar_mode"], "build")
+            self.assertEqual(gate_mod.read_promotion_source_tag_stdlib(), "v0.1.16-pre.4")
+            self.assertEqual(gate_mod.classify_release_mode("v0.1.16")["sidecar_mode"], "promote")
+            self.assertEqual(gate_mod.classify_release_mode("v0.1.16-pre.4")["sidecar_mode"], "build")
 
             # classify_release_mode covers stable promote, prerelease build, and rejects self-promotion
             self.assertEqual(

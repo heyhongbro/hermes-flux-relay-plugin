@@ -29,28 +29,26 @@ DEFAULT_RELEASE_ED25519_PUB_HEX = (
 
 # Release tag whose prebuilt, attested sidecar binaries are promoted verbatim into the
 # complete v{PLUGIN_VERSION} release so SHA-256 digests stay locked to reviewed source.
-# Empty until v0.1.16-pre.1 builds the hardened v0.1.16 sidecar binaries; then set to
-# "v0.1.16-pre.1" alongside the 5 freshly built SHA-256 digests below before tagging v0.1.16.
-SIDECAR_PROMOTION_SOURCE_TAG = ""
+SIDECAR_PROMOTION_SOURCE_TAG = "v0.1.16-pre.4"
 
 # Source-pinned per-platform SHA-256 checksums for the sidecar helper binary.
 # Enforced alongside Ed25519 SHA256SUMS.sig verification (Hermes Catalog Rule 17)
 # so a binary for a reviewed plugin commit cannot be replaced post-review.
 PINNED_SIDECAR_SHA256: dict[str, str] = {
     "hermes-flux-relay-sidecar-x86_64-unknown-linux-musl": (
-        "c1742e5cb30bc4eed473bb81bdc82da2bb8f1a110e2daff387fa2646e1f616fc"
+        "47143ac48c147820adbb5e016a7f5f12c60f8b91fa190796b85e1c105323b28d"
     ),
     "hermes-flux-relay-sidecar-aarch64-unknown-linux-musl": (
-        "4b827109ee18a87915a1ad72fb02ef1a607ed5dbe88726e6075d8d4d246ab748"
+        "90004f9c93fd6fc42306f65eb8d79faa5522cb1369c65c3c6da0d46d665faed7"
     ),
     "hermes-flux-relay-sidecar-x86_64-apple-darwin": (
-        "7c61478f65c09fe4a1b6c7f1c4e768fd1b6dd3324359249e6a3f8a2f882993bd"
+        "1ba3e00fe9c42de60639f253765e0554adb27c44c16b66dd89ded5f5199afb54"
     ),
     "hermes-flux-relay-sidecar-aarch64-apple-darwin": (
-        "320f47eb36a5c605c0631ffa3b82b43d3367e11e591d2da6ccdfca9550993bce"
+        "27b6f38f7400a2b279c4e91d2bd7c093f282edbd5a1cabf4295082ade7992ca4"
     ),
     "hermes-flux-relay-sidecar-x86_64-pc-windows-msvc.exe": (
-        "b464e5d63d7360889a2f7241a7cd207c797de1b39c97225895f182a18900a726"
+        "fba4ae6fa5322552834aa0e1ca649334a27da4d7c91f85756159a7a9a74aef18"
     ),
 }
 
