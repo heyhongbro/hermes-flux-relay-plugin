@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import re
 import sys
@@ -12,17 +13,7 @@ from typing import Mapping, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_PY_ROOT = REPO_ROOT / "plugin-py"
-if str(PLUGIN_PY_ROOT) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_PY_ROOT))
-
-from hermes_flux_relay.bootstrap import (  # noqa: E402
-    DEFAULT_RELEASE_ED25519_PUB_HEX,
-    PINNED_SIDECAR_SHA256,
-    SIDECAR_PROMOTION_SOURCE_TAG,
-    parse_expected_sha256,
-    verify_sha256sums_signature,
-)
-from hermes_flux_relay.state import PLUGIN_VERSION  # noqa: E402
+BOOTSTRAP_PY_PATH = PLUGIN_PY_ROOT / "hermes_flux_relay" / "bootstrap.py"
 
 _STABLE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 _PRERELEASE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+-(pre|rc|alpha|beta)\.[0-9A-Za-z.-]+$")
@@ -35,6 +26,28 @@ EXPECTED_SIDECAR_ASSETS = frozenset(
         "hermes-flux-relay-sidecar-x86_64-pc-windows-msvc.exe",
     }
 )
+
+
+def read_promotion_source_tag_stdlib(bootstrap_path: Path = BOOTSTRAP_PY_PATH) -> str:
+    """Read SIDECAR_PROMOTION_SOURCE_TAG via stdlib AST so detect-mode needs no third-party deps."""
+    tree = ast.parse(bootstrap_path.read_text(encoding="utf-8"), filename=str(bootstrap_path))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "SIDECAR_PROMOTION_SOURCE_TAG":
+                    val = ast.literal_eval(node.value)
+                    if not isinstance(val, str):
+                        raise ValueError("SIDECAR_PROMOTION_SOURCE_TAG must be a string literal")
+                    return val.strip()
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == "SIDECAR_PROMOTION_SOURCE_TAG":
+                if node.value is None:
+                    return ""
+                val = ast.literal_eval(node.value)
+                if not isinstance(val, str):
+                    raise ValueError("SIDECAR_PROMOTION_SOURCE_TAG must be a string literal")
+                return val.strip()
+    raise ValueError(f"SIDECAR_PROMOTION_SOURCE_TAG not found in {bootstrap_path}")
 
 
 def _normalize_pep440_version(raw_version: str) -> str:
@@ -74,7 +87,7 @@ def classify_release_mode(
 ) -> dict[str, str]:
     clean_tag = tag.strip()
     source_tag = (
-        SIDECAR_PROMOTION_SOURCE_TAG if promotion_source_tag is None else promotion_source_tag
+        read_promotion_source_tag_stdlib() if promotion_source_tag is None else promotion_source_tag
     ).strip()
 
     if source_tag and not (_STABLE_TAG_RE.match(source_tag) or _PRERELEASE_TAG_RE.match(source_tag)):
@@ -125,6 +138,16 @@ def verify_release_artifacts(
     expected_tag: Optional[str] = None,
 ) -> None:
     """Validate that a release directory is a complete, checksum-pinned whole package."""
+    if str(PLUGIN_PY_ROOT) not in sys.path:
+        sys.path.insert(0, str(PLUGIN_PY_ROOT))
+    from hermes_flux_relay.bootstrap import (
+        DEFAULT_RELEASE_ED25519_PUB_HEX,
+        PINNED_SIDECAR_SHA256,
+        parse_expected_sha256,
+        verify_sha256sums_signature,
+    )
+    from hermes_flux_relay.state import PLUGIN_VERSION
+
     root = Path(artifacts_dir)
     if not root.is_dir():
         raise ValueError(f"Artifacts directory does not exist: {root}")
