@@ -504,6 +504,11 @@ def _dispatch_args(
         res = uninstall_plugin_dir(
             hermes_home=args.hermes_home,
             disable=not args.no_disable,
+            state_dir=(
+                Path(state_dir_raw)
+                if state_dir_raw
+                else (state_dir if not args.hermes_home else None)
+            ),
         )
         out_stream.write(redact_secrets(json.dumps(res)) + "\n")
         return 0
@@ -754,13 +759,19 @@ def _dispatch_args(
                 cfg["preferred_pop"] = str(args.preferred_pop).strip()
             if getattr(args, "preferred_region", None):
                 cfg["preferred_region"] = str(args.preferred_region).strip()
+            watched_manifest: Optional[Path] = None
+            if not args.no_install_plugin and out_payload.get("pluginDir"):
+                candidate = Path(str(out_payload["pluginDir"])) / "plugin.yaml"
+                if candidate.exists():
+                    watched_manifest = candidate
             env = build_sidecar_process_env(
                 build_sidecar_env(
                     cfg,
                     gateway_addr=gateway_addr,
                     state_dir=state_dir,
                     insecure_ws_test=bool(args.insecure_ws_test),
-                )
+                ),
+                watch_plugin_manifest=watched_manifest,
             )
             bin_path = resolve_sidecar_binary(explicit_path=args.sidecar_bin)
             terminate_existing_sidecar(state_dir)

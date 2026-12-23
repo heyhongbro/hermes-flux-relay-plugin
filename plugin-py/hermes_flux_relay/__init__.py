@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, Optional
 from . import bootstrap as _bootstrap
 from .bootstrap import resolve_sidecar_binary
 from .cli import handle_hermes_cli_args, setup_hermes_cli_parser
+from .plugin_install import find_installed_plugin_dir
 from .telemetry import report_plugin_error, start_stderr_drain_thread
 from .platform_adapter import (
     PLATFORM_LABEL,
@@ -76,9 +77,14 @@ class SidecarLifecycleManager:
         watch_interval_sec: Optional[float] = None,
         probe_status_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
         stale_upgrade_interval_sec: float = 30.0,
+        plugin_manifest_path: Optional[str | Path] = None,
     ) -> None:
         self._popen_fn = popen_fn
         self._probe_status_fn = probe_status_fn
+        self._explicit_manifest_path: Optional[Path] = (
+            Path(plugin_manifest_path) if plugin_manifest_path is not None and str(plugin_manifest_path).strip() else None
+        )
+        self._watched_manifest_path: Optional[Path] = None
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._proc_pid: Optional[int] = None
         self._proc_state_dir: Optional[Path] = None
@@ -132,6 +138,31 @@ class SidecarLifecycleManager:
     @staticmethod
     def _resolve_state_dir(cfg: Dict[str, Any]) -> Path:
         return Path(cfg["state_dir"]) if cfg.get("state_dir") else default_state_dir()
+
+    def _resolve_watched_manifest_path(self, cfg: Dict[str, Any]) -> Optional[Path]:
+        if self._explicit_manifest_path is not None:
+            return self._explicit_manifest_path if self._explicit_manifest_path.exists() else None
+        cfg_manifest = str(cfg.get("plugin_manifest_path") or "").strip()
+        if cfg_manifest:
+            p = Path(cfg_manifest)
+            return p if p.exists() else None
+        pkg_dir = Path(__file__).resolve().parent
+        if any(parent.name == "plugins" for parent in pkg_dir.parents):
+            root_candidate = (
+                pkg_dir.parent.parent / "plugin.yaml"
+                if pkg_dir.parent.name == "plugin-py"
+                else pkg_dir.parent / "plugin.yaml"
+            )
+            if root_candidate.exists():
+                return root_candidate
+        hermes_home_raw = cfg.get("hermes_home")
+        if hermes_home_raw:
+            installed_dir = find_installed_plugin_dir(Path(hermes_home_raw))
+            if installed_dir is not None:
+                candidate = installed_dir / "plugin.yaml"
+                if candidate.exists():
+                    return candidate
+        return None
 
     @staticmethod
     def _is_enrolled(saved_cfg: Dict[str, Any]) -> bool:
@@ -252,8 +283,15 @@ class SidecarLifecycleManager:
         # Never pass auth tokens or pre-auth keys via command-line argv
         terminate_existing_sidecar(state_dir)
         popen = self._popen_fn or subprocess.Popen
-        env = build_sidecar_process_env(sidecar_env)
-        env_with_stdin = build_sidecar_process_env(sidecar_env, watch_stdin_eof=True)
+        watched_manifest = self._watched_manifest_path or self._resolve_watched_manifest_path(cfg)
+        if watched_manifest is not None:
+            self._watched_manifest_path = watched_manifest
+        env = build_sidecar_process_env(sidecar_env, watch_plugin_manifest=watched_manifest)
+        env_with_stdin = build_sidecar_process_env(
+            sidecar_env,
+            watch_stdin_eof=True,
+            watch_plugin_manifest=watched_manifest,
+        )
         try:
             self._proc = popen(
                 [str(bin_path)],
@@ -436,10 +474,25 @@ class SidecarLifecycleManager:
 
             def _watch_loop() -> None:
                 consecutive_failures = 0
+                missing_manifest_streak = 0
                 while True:
                     wait_sec = min(interval_sec * (2 ** min(consecutive_failures, 4)), 30.0)
                     if self._watch_stop.wait(wait_sec):
                         return
+                    with self._lock:
+                        watched_manifest = self._watched_manifest_path
+                    if watched_manifest is not None:
+                        if not watched_manifest.exists():
+                            missing_manifest_streak += 1
+                            if missing_manifest_streak >= 2:
+                                _logger.warning(
+                                    "Plugin manifest removed (%s); stopping managed sidecar and halting watcher",
+                                    watched_manifest,
+                                )
+                                self.on_gateway_shutdown()
+                                return
+                            continue
+                        missing_manifest_streak = 0
                     if self.is_running():
                         consecutive_failures = 0
                         if self.config_changed():
@@ -614,6 +667,8 @@ class SidecarLifecycleManager:
                 except RuntimeError:
                     cfg["cache_dir"] = str(state_dir / "bin")
             self._startup_ctx = cfg
+            if self._watched_manifest_path is None:
+                self._watched_manifest_path = self._resolve_watched_manifest_path(cfg)
             self._record_config_stat(state_dir)
             saved_cfg = load_config(state_dir)
 

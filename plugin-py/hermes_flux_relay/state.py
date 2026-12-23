@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-PLUGIN_VERSION = "0.1.16"
+PLUGIN_VERSION = "0.1.17"
 LEGACY_CONTROL_PLANE_URL = "https://cloud.hermesflux.com"
 DEFAULT_CONTROL_PLANE_URL = "https://broker.hermesflux.com"
 
@@ -830,6 +830,7 @@ def build_sidecar_process_env(
     source_env: Optional[Mapping[str, str]] = None,
     platform_name: Optional[str] = None,
     watch_stdin_eof: bool = False,
+    watch_plugin_manifest: Optional[str | Path] = None,
 ) -> Dict[str, str]:
     """Build a strict minimal environment dict for spawning hermes-flux-relay-sidecar."""
     src = os.environ if source_env is None else source_env
@@ -863,6 +864,10 @@ def build_sidecar_process_env(
 
     if watch_stdin_eof:
         out["HERMES_RELAY_WATCH_STDIN_EOF"] = "1"
+
+    manifest_str = str(watch_plugin_manifest or "").strip()
+    if manifest_str:
+        out["HERMES_RELAY_WATCH_PLUGIN_MANIFEST"] = manifest_str
 
     return out
 

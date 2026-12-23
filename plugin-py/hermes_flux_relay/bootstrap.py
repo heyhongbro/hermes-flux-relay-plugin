@@ -29,7 +29,7 @@ DEFAULT_RELEASE_ED25519_PUB_HEX = (
 
 # Release tag whose prebuilt, attested sidecar binaries are promoted verbatim into the
 # complete v{PLUGIN_VERSION} release so SHA-256 digests stay locked to reviewed source.
-SIDECAR_PROMOTION_SOURCE_TAG = "v0.1.16-pre.4"
+SIDECAR_PROMOTION_SOURCE_TAG = ""
 
 # Source-pinned per-platform SHA-256 checksums for the sidecar helper binary.
 # Enforced alongside Ed25519 SHA256SUMS.sig verification (Hermes Catalog Rule 17)
