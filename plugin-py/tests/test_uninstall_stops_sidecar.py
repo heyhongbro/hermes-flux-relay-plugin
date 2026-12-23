@@ -304,7 +304,9 @@ class TestUninstallStopsSidecar(unittest.TestCase):
                     # Wait for miss3 (2nd consecutive miss): must stop, clear pid, and halt without respawn
                     self.assertTrue(checkpoints[3].wait(timeout=2.0), "watcher did not reach 4th check")
                     deadline = time.monotonic() + 1.5
-                    while time.monotonic() < deadline and not mgr.stopped:
+                    while time.monotonic() < deadline and (
+                        not mgr.stopped or read_sidecar_pid_record(state_dir) is not None
+                    ):
                         time.sleep(0.01)
 
                     self.assertTrue(mgr.stopped, "2nd consecutive miss must stop manager")
