@@ -483,6 +483,8 @@ def _dispatch_args(
                     "sidecarRunning": is_recorded_sidecar_running(pid_rec),
                     "configured": bool(cfg.get("pop_manifest_b64") and cfg.get("instance_id")),
                     "instanceId": cfg.get("instance_id"),
+                    "relayEnabled": cfg["relay_enabled"] if isinstance(cfg.get("relay_enabled"), bool) else None,
+                    "relayQuota": cfg.get("relay_quota") if isinstance(cfg.get("relay_quota"), dict) else None,
                     "controlPlaneUrl": cfg.get("control_plane_url") or base,
                     "gwPubKeyHex": cfg.get("gw_pub_key_hex"),
                     "detectedGatewayAddr": detected_addr,
@@ -643,21 +645,30 @@ def _dispatch_args(
                 ident["session_token"] = tok_resp["sessionToken"]
             if tok_resp.get("gatewayToken"):
                 ident["gateway_token"] = tok_resp["gatewayToken"]
+            tok_relay_enabled = tok_resp.get("relayEnabled") if isinstance(tok_resp.get("relayEnabled"), bool) else True
+            tok_relay_quota = tok_resp.get("relayQuota") if isinstance(tok_resp.get("relayQuota"), dict) else None
+            ident["relay_enabled"] = tok_relay_enabled
+            if tok_relay_quota is not None:
+                ident["relay_quota"] = tok_relay_quota
+            else:
+                ident.pop("relay_quota", None)
             save_config(state_dir, ident)
-            out_stream.write(
-                redact_secrets(
-                    json.dumps(
-                        {
-                            "ok": bool(tok_resp.get("ok")),
-                            "instanceId": canonical_id,
-                            "controlPlaneUrl": base,
-                            "gatewayAddr": gateway_addr,
-                            "stateDir": str(state_dir),
-                        }
-                    )
+            login_out: Dict[str, Any] = {
+                "ok": bool(tok_resp.get("ok")),
+                "instanceId": canonical_id,
+                "controlPlaneUrl": base,
+                "gatewayAddr": gateway_addr,
+                "stateDir": str(state_dir),
+                "relayEnabled": tok_relay_enabled,
+            }
+            if tok_relay_quota is not None:
+                login_out["relayQuota"] = tok_relay_quota
+            out_stream.write(redact_secrets(json.dumps(login_out)) + "\n")
+            if tok_relay_enabled is False:
+                sys.stderr.write(
+                    "Note: Cloud Relay gateway slots are full; this gateway is bound and waiting on standby. "
+                    "You can enable Cloud Relay access anytime in Hermes Flux Settings -> Gateways.\n"
                 )
-                + "\n"
-            )
             return 0
         finally:
             cb_server.shutdown()
@@ -716,7 +727,17 @@ def _dispatch_args(
                 ident["session_token"] = resp["sessionToken"]
             if resp.get("gatewayToken"):
                 ident["gateway_token"] = resp["gatewayToken"]
+            up_relay_enabled = resp.get("relayEnabled") if isinstance(resp.get("relayEnabled"), bool) else True
+            up_relay_quota = resp.get("relayQuota") if isinstance(resp.get("relayQuota"), dict) else None
+            ident["relay_enabled"] = up_relay_enabled
+            if up_relay_quota is not None:
+                ident["relay_quota"] = up_relay_quota
+            else:
+                ident.pop("relay_quota", None)
             save_config(state_dir, ident)
+        else:
+            up_relay_enabled = resp.get("relayEnabled") if isinstance(resp.get("relayEnabled"), bool) else True
+            up_relay_quota = resp.get("relayQuota") if isinstance(resp.get("relayQuota"), dict) else None
 
         out_payload: Dict[str, Any] = {
             "ok": resp.get("ok"),
@@ -724,7 +745,15 @@ def _dispatch_args(
             "gatewayAddr": gateway_addr,
             "stateDir": str(state_dir),
             "readyForServe": bool(resp.get("ok") or (resp.get("popManifestB64") and resp.get("rootPubKeyHex"))),
+            "relayEnabled": up_relay_enabled,
         }
+        if up_relay_quota is not None:
+            out_payload["relayQuota"] = up_relay_quota
+        if up_relay_enabled is False:
+            sys.stderr.write(
+                "Note: Cloud Relay gateway slots are full; this gateway is bound and waiting on standby. "
+                "You can enable Cloud Relay access anytime in Hermes Flux Settings -> Gateways.\n"
+            )
         if local_install_id:
             out_payload["installId"] = local_install_id
         if resp.get("keyEpoch") is not None:

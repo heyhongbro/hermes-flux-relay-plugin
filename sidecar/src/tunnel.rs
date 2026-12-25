@@ -37,6 +37,11 @@ use crate::mux::{
 };
 use crate::policy::{ProbeMethod, ProbeMode, SidecarRuntimePolicy};
 use crate::proxy::run_substream_handler_with_cancel;
+use crate::standby::{
+    jittered_standby_backoff, StandbyKeepAliveClient, StandbyPollResult, StandbyReason,
+    DEFAULT_STANDBY_ERROR_BACKOFF_BASE_MS, DEFAULT_STANDBY_LEGACY_FALLBACK_BASE_MS,
+    DEFAULT_STANDBY_POLL_TIMEOUT,
+};
 use crate::telemetry::{DiagnosticContext, SharedRuntimeDiag, SidecarTelemetryCollector};
 use crate::tuf::{TufError, TufVerifier};
 
@@ -1282,6 +1287,12 @@ async fn start_sidecar_with_policy_cookies_and_auth(
                         }
                         Some(Body::AuthAck(ack)) => {
                             if !ack.ok {
+                                if StandbyReason::from_error_code(&ack.error_code).is_some() {
+                                    warn!(err = %ack.error_code, "AUTH_ACK entered standby quota state");
+                                    disconnect_reason =
+                                        Some(format!("standby_quota:{}", ack.error_code.trim()));
+                                    break;
+                                }
                                 warn!(err = %ack.error_code, "AUTH_ACK failed");
                                 if let Some(ref tel) = telemetry {
                                     tel.record_error(
@@ -2526,6 +2537,9 @@ pub struct SupervisorOptions {
     pub cookie_jars: Option<Arc<CookieJarMap>>,
     pub manifest_refresh_interval: Option<std::time::Duration>,
     pub unknown_pop_refresh_cooldown: Option<std::time::Duration>,
+    pub standby_poll_timeout: Option<std::time::Duration>,
+    pub standby_error_backoff_base_ms: Option<u64>,
+    pub standby_legacy_fallback_base_ms: Option<u64>,
 }
 
 impl Default for SupervisorOptions {
@@ -2541,6 +2555,9 @@ impl Default for SupervisorOptions {
             cookie_jars: None,
             manifest_refresh_interval: None,
             unknown_pop_refresh_cooldown: None,
+            standby_poll_timeout: None,
+            standby_error_backoff_base_ms: None,
+            standby_legacy_fallback_base_ms: None,
         }
     }
 }
@@ -2705,42 +2722,58 @@ pub async fn start_sidecar_supervisor_with_options(
         .await
     };
     let init_rtts_opt = (!init_rtts.is_empty()).then_some(&init_rtts);
-    let (mut current_pop_id, current_ticket, fresh_manifest, init_policy_env) =
-        request_pop_assignment_full_with_auth(
-            &cfg.control_plane_url,
-            &cfg.instance_id,
-            Some(token_provider.as_ref()),
-            cfg.gateway_token.as_deref(),
-            cfg.preferred_pop_id.as_deref(),
-            cfg.preferred_region.as_deref(),
-            &[],
-            init_rtts_opt,
-        )
-        .await?;
-    if let Some(env) = fresh_manifest {
-        tuf.load_bootstrap_manifest(&env, now_ms())?;
-        active_manifest = env;
-    } else {
-        bootstrap_res?;
-    }
-    if opts.policy_override.is_none() {
-        if let Some(p_env) = init_policy_env {
-            if let Ok(disk_ar) = cfg.state_store.load_anti_rollback() {
-                tuf.sync_anti_rollback_floor(&disk_ar);
+    let init_assign_res = request_pop_assignment_full_with_auth(
+        &cfg.control_plane_url,
+        &cfg.instance_id,
+        Some(token_provider.as_ref()),
+        cfg.gateway_token.as_deref(),
+        cfg.preferred_pop_id.as_deref(),
+        cfg.preferred_region.as_deref(),
+        &[],
+        init_rtts_opt,
+    )
+    .await;
+
+    let mut initial_standby: Option<StandbyReason> = None;
+    let mut initial_tunnel_params: Option<(String, Vec<u8>)> = None;
+    match init_assign_res {
+        Ok((pop_id, ticket, fresh_manifest, init_policy_env)) => {
+            if let Some(env) = fresh_manifest {
+                tuf.load_bootstrap_manifest(&env, now_ms())?;
+                active_manifest = env;
+            } else {
+                bootstrap_res?;
             }
-            match tuf.verify_runtime_policy(&p_env, now_ms()) {
-                Ok(verified_pol) => {
-                    active_policy = verified_pol;
-                    let _ = cfg
-                        .state_store
-                        .save_cached_policy(&encode_base64(&p_env.encode_to_vec()));
+            if opts.policy_override.is_none() {
+                if let Some(p_env) = init_policy_env {
+                    if let Ok(disk_ar) = cfg.state_store.load_anti_rollback() {
+                        tuf.sync_anti_rollback_floor(&disk_ar);
+                    }
+                    match tuf.verify_runtime_policy(&p_env, now_ms()) {
+                        Ok(verified_pol) => {
+                            active_policy = verified_pol;
+                            let _ = cfg
+                                .state_store
+                                .save_cached_policy(&encode_base64(&p_env.encode_to_vec()));
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "ignoring invalid runtimePolicyEnvelopeB64 from assign");
+                        }
+                    }
                 }
-                Err(e) => {
-                    warn!(error = %e, "ignoring invalid runtimePolicyEnvelopeB64 from assign");
-                }
+            }
+            initial_tunnel_params = Some((pop_id, ticket));
+        }
+        Err(err) => {
+            if let Some(reason) = extract_standby_reason_from_err(err.as_ref()) {
+                bootstrap_res?;
+                initial_standby = Some(reason);
+            } else {
+                return Err(err);
             }
         }
     }
+
     if let Ok(disk_ar) = cfg.state_store.load_anti_rollback() {
         tuf.sync_anti_rollback_floor(&disk_ar);
     }
@@ -2748,9 +2781,6 @@ pub async fn start_sidecar_supervisor_with_options(
     let _ = cfg
         .state_store
         .save_cached_manifest(&encode_base64(&active_manifest.encode_to_vec()));
-    let first_ws_url = tuf
-        .resolve_pop_ws_url(&current_pop_id)
-        .ok_or_else(|| format!("untrusted initial POP from scheduler: {current_pop_id}"))?;
 
     let (policy_tx, policy_rx) = watch::channel(active_policy.clone());
     let sup_policy_rx = policy_rx.clone();
@@ -2764,43 +2794,71 @@ pub async fn start_sidecar_supervisor_with_options(
         .clone()
         .unwrap_or_else(|| Arc::new(CookieJarMap::default()));
 
-    update_shared_diag(
-        shared_diag.as_ref(),
-        Some(&current_pop_id),
-        "tunnel",
-        active_policy.policy_version,
-    );
-
-    let mut current_handle = start_sidecar_with_policy_cookies_and_auth(
-        build_supervisor_sidecar_config(&cfg, first_ws_url, current_ticket.clone(), &active_manifest),
-        policy_rx.clone(),
-        hb_ov,
-        bh_ov,
-        extra_ca.clone(),
-        telemetry.clone(),
-        Arc::clone(&cookie_jars),
-        Some(Arc::clone(&token_provider)),
-    )
-    .await?;
-    let mut current_events = current_handle.take_events_rx().expect("events rx");
+    let initial_active = if let Some((pop_id, ticket)) = initial_tunnel_params {
+        let first_ws_url = tuf
+            .resolve_pop_ws_url(&pop_id)
+            .ok_or_else(|| format!("untrusted initial POP from scheduler: {pop_id}"))?;
+        let ticket_cap = extract_ticket_max_session_secs(&ticket)
+            .unwrap_or(active_policy.max_session_sec)
+            .clamp(3_600, 604_800);
+        update_shared_diag(
+            shared_diag.as_ref(),
+            Some(&pop_id),
+            "tunnel",
+            active_policy.policy_version,
+        );
+        let handle = start_sidecar_with_policy_cookies_and_auth(
+            build_supervisor_sidecar_config(&cfg, first_ws_url, ticket, &active_manifest),
+            policy_rx.clone(),
+            hb_ov,
+            bh_ov,
+            extra_ca.clone(),
+            telemetry.clone(),
+            Arc::clone(&cookie_jars),
+            Some(Arc::clone(&token_provider)),
+        )
+        .await?;
+        let events = handle.take_events_rx().expect("events rx");
+        Some((pop_id, handle, events, ticket_cap))
+    } else {
+        update_shared_diag(
+            shared_diag.as_ref(),
+            None,
+            "standby",
+            active_policy.policy_version,
+        );
+        None
+    };
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let (terminal_stop_tx, terminal_stop_rx) = watch::channel::<Option<String>>(None);
     let policy_override_locked = opts.policy_override.is_some();
-
-    let initial_ticket_cap_secs = extract_ticket_max_session_secs(&current_ticket)
-        .unwrap_or(active_policy.max_session_sec)
-        .clamp(3_600, 604_800);
+    let standby_poll_timeout = opts
+        .standby_poll_timeout
+        .unwrap_or(DEFAULT_STANDBY_POLL_TIMEOUT);
+    let standby_error_backoff_base_ms = opts
+        .standby_error_backoff_base_ms
+        .unwrap_or(DEFAULT_STANDBY_ERROR_BACKOFF_BASE_MS);
+    let standby_legacy_fallback_base_ms = opts
+        .standby_legacy_fallback_base_ms
+        .unwrap_or(DEFAULT_STANDBY_LEGACY_FALLBACK_BASE_MS);
 
     tokio::spawn(async move {
         let mut health_monitor = TunnelHealthMonitor::new(&active_policy);
         let mut better_pop_streak: HashMap<String, u8> = HashMap::new();
-        let mut session_started_at = tokio::time::Instant::now();
-        let mut session_hard_cap_at =
-            session_started_at + std::time::Duration::from_secs(initial_ticket_cap_secs);
-        let mut max_session_deadline = (session_started_at
-            + std::time::Duration::from_secs(next_jittered_max_session_secs_with_policy(&active_policy)))
-        .min(session_hard_cap_at);
+        let manifest_refresh_every = opts
+            .manifest_refresh_interval
+            .unwrap_or_else(|| std::time::Duration::from_secs(300));
+        let mut next_manifest_refresh_at = tokio::time::Instant::now() + manifest_refresh_every;
+        let mut last_unknown_pop_refresh_at: Option<tokio::time::Instant> = None;
+        let unknown_pop_refresh_cooldown = opts
+            .unknown_pop_refresh_cooldown
+            .unwrap_or_else(|| std::time::Duration::from_secs(2));
+        let mut standby_client =
+            StandbyKeepAliveClient::new(&cfg.control_plane_url, extra_ca.clone()).ok();
+
+        let mut pending_active = initial_active;
+        let mut pending_standby = initial_standby;
 
         let compute_next_hybrid_reprobe_at = |pol: &SidecarRuntimePolicy, now: tokio::time::Instant| {
             if pol.probe_mode == ProbeMode::Hybrid && pol.periodic_reprobe_interval_sec > 0 {
@@ -2813,30 +2871,261 @@ pub async fn start_sidecar_supervisor_with_options(
                 None
             }
         };
-        let mut periodic_reprobe_at =
-            compute_next_hybrid_reprobe_at(&active_policy, session_started_at);
-
-        let mut perf_interval_secs = active_policy.telemetry.perf_sample_interval_sec.max(10);
-        let mut next_perf_sample_at =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(perf_interval_secs);
-        let mut perf_scheduled_at = next_perf_sample_at;
-
-        let manifest_refresh_every = opts
-            .manifest_refresh_interval
-            .unwrap_or_else(|| std::time::Duration::from_secs(300));
-        let mut next_manifest_refresh_at = tokio::time::Instant::now() + manifest_refresh_every;
-        let mut last_unknown_pop_refresh_at: Option<tokio::time::Instant> = None;
-        let unknown_pop_refresh_cooldown = opts
-            .unknown_pop_refresh_cooldown
-            .unwrap_or_else(|| std::time::Duration::from_secs(2));
 
         enum FailoverAction {
             None,
             Failover { exclude_current: bool },
+            EnterStandby(StandbyReason),
             StopTerminal(String),
         }
 
-        loop {
+        'outer: loop {
+            let (mut current_pop_id, mut current_handle, mut current_events, active_ticket_cap_secs) =
+                if let Some(active) = pending_active.take() {
+                    active
+                } else {
+                    let reason = pending_standby.take().unwrap_or(StandbyReason::RelayDisabled);
+                    update_shared_diag(
+                        shared_diag.as_ref(),
+                        None,
+                        "standby",
+                        active_policy.policy_version,
+                    );
+                    let mut cur_reason = reason;
+                    let mut unsupported_fallback_attempt: u32 = 0;
+                    let mut wake_error_attempt: u32 = 0;
+                    let mut use_legacy_fallback = standby_client.is_none();
+                    let mut bounce_streak: u32 = 0;
+                    loop {
+                        if use_legacy_fallback {
+                            let delay = jittered_standby_backoff(
+                                standby_legacy_fallback_base_ms,
+                                unsupported_fallback_attempt,
+                                60_000,
+                            );
+                            unsupported_fallback_attempt = unsupported_fallback_attempt.saturating_add(1);
+                            tokio::select! {
+                                _ = &mut shutdown_rx => break 'outer,
+                                _ = tokio::time::sleep_until(next_manifest_refresh_at) => {
+                                    next_manifest_refresh_at = tokio::time::Instant::now() + manifest_refresh_every;
+                                    if let Some(env) = fetch_manifest_envelope(&cfg.control_plane_url).await {
+                                        try_apply_refreshed_manifest(
+                                            &mut tuf,
+                                            &cfg.state_store,
+                                            &mut active_manifest,
+                                            Some(env),
+                                        );
+                                    }
+                                    continue;
+                                }
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                        } else if let Some(ref mut sc) = standby_client {
+                            let tok_res = token_provider.current_token(standby_poll_timeout).await;
+                            let bearer = tok_res.ok().flatten();
+                            let poll_res = tokio::select! {
+                                _ = &mut shutdown_rx => break 'outer,
+                                _ = tokio::time::sleep_until(next_manifest_refresh_at) => {
+                                    next_manifest_refresh_at = tokio::time::Instant::now() + manifest_refresh_every;
+                                    if let Some(env) = fetch_manifest_envelope(&cfg.control_plane_url).await {
+                                        try_apply_refreshed_manifest(
+                                            &mut tuf,
+                                            &cfg.state_store,
+                                            &mut active_manifest,
+                                            Some(env),
+                                        );
+                                    }
+                                    continue;
+                                }
+                                r = sc.poll_once(
+                                    &cfg.instance_id,
+                                    bearer.as_deref(),
+                                    cur_reason,
+                                    standby_poll_timeout,
+                                    standby_error_backoff_base_ms,
+                                ) => r,
+                            };
+                            match poll_res {
+                                StandbyPollResult::ContinueStandby => {
+                                    wake_error_attempt = 0;
+                                    tokio::select! {
+                                        _ = &mut shutdown_rx => break 'outer,
+                                        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+                                    }
+                                    continue;
+                                }
+                                StandbyPollResult::Unauthorized => {
+                                    let _ = token_provider
+                                        .refresh_after_401(bearer.as_deref(), standby_poll_timeout)
+                                        .await;
+                                    continue;
+                                }
+                                StandbyPollResult::EndpointUnsupported => {
+                                    use_legacy_fallback = true;
+                                    unsupported_fallback_attempt = 0;
+                                    continue;
+                                }
+                                StandbyPollResult::Backoff { delay, .. } => {
+                                    tokio::select! {
+                                        _ = &mut shutdown_rx => break 'outer,
+                                        _ = tokio::time::sleep(delay) => {}
+                                    }
+                                    continue;
+                                }
+                                StandbyPollResult::WakeNow => {}
+                            }
+                        }
+
+                        let assign_res = request_pop_assignment_full_with_auth(
+                            &cfg.control_plane_url,
+                            &cfg.instance_id,
+                            Some(token_provider.as_ref()),
+                            cfg.gateway_token.as_deref(),
+                            cfg.preferred_pop_id.as_deref(),
+                            cfg.preferred_region.as_deref(),
+                            &[],
+                            None,
+                        )
+                        .await;
+                        match assign_res {
+                            Ok((next_pop_id, next_ticket, fresh_manifest, next_pol_env)) => {
+                                try_apply_refreshed_manifest(
+                                    &mut tuf,
+                                    &cfg.state_store,
+                                    &mut active_manifest,
+                                    fresh_manifest,
+                                );
+                                if !policy_override_locked {
+                                    apply_verified_assign_policy(
+                                        &mut tuf,
+                                        &cfg.state_store,
+                                        next_pol_env,
+                                        &mut active_policy,
+                                        &policy_tx,
+                                        &mut health_monitor,
+                                        shared_diag.as_ref(),
+                                    );
+                                }
+                                if let Some(next_ws_url) = tuf.resolve_pop_ws_url(&next_pop_id) {
+                                    let ticket_cap = extract_ticket_max_session_secs(&next_ticket)
+                                        .unwrap_or(active_policy.max_session_sec)
+                                        .clamp(3_600, 604_800);
+                                    match connect_and_wait_authenticated_outcome(
+                                        build_supervisor_sidecar_config(
+                                            &cfg,
+                                            next_ws_url,
+                                            next_ticket,
+                                            &active_manifest,
+                                        ),
+                                        policy_rx.clone(),
+                                        hb_ov,
+                                        bh_ov,
+                                        extra_ca.clone(),
+                                        telemetry.clone(),
+                                        Arc::clone(&cookie_jars),
+                                        Some(Arc::clone(&token_provider)),
+                                    )
+                                    .await
+                                    {
+                                        ConnectOutcome::Connected(new_handle, new_events) => {
+                                            wake_error_attempt = 0;
+                                            health_monitor.on_network_or_session_reset();
+                                            better_pop_streak.clear();
+                                            update_shared_diag(
+                                                shared_diag.as_ref(),
+                                                Some(&next_pop_id),
+                                                "tunnel",
+                                                active_policy.policy_version,
+                                            );
+                                            break (next_pop_id, new_handle, new_events, ticket_cap);
+                                        }
+                                        ConnectOutcome::EnterStandby(next_reason) => {
+                                            cur_reason = next_reason;
+                                            bounce_streak = bounce_streak.saturating_add(1);
+                                            if bounce_streak >= 2 {
+                                                let guard_ms = standby_error_backoff_base_ms.min(1_000).max(50);
+                                                tokio::select! {
+                                                    _ = &mut shutdown_rx => break 'outer,
+                                                    _ = tokio::time::sleep(std::time::Duration::from_millis(guard_ms)) => {}
+                                                }
+                                            }
+                                        }
+                                        ConnectOutcome::Failed => {
+                                            let delay = jittered_standby_backoff(
+                                                standby_error_backoff_base_ms,
+                                                wake_error_attempt,
+                                                60_000,
+                                            );
+                                            wake_error_attempt = wake_error_attempt.saturating_add(1);
+                                            tokio::select! {
+                                                _ = &mut shutdown_rx => break 'outer,
+                                                _ = tokio::time::sleep(delay) => {}
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    if let Some(env) = fetch_manifest_envelope(&cfg.control_plane_url).await {
+                                        try_apply_refreshed_manifest(
+                                            &mut tuf,
+                                            &cfg.state_store,
+                                            &mut active_manifest,
+                                            Some(env),
+                                        );
+                                    }
+                                    let delay = jittered_standby_backoff(
+                                        standby_error_backoff_base_ms,
+                                        wake_error_attempt,
+                                        60_000,
+                                    );
+                                    wake_error_attempt = wake_error_attempt.saturating_add(1);
+                                    tokio::select! {
+                                        _ = &mut shutdown_rx => break 'outer,
+                                        _ = tokio::time::sleep(delay) => {}
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(next_reason) = extract_standby_reason_from_err(err.as_ref()) {
+                                    cur_reason = next_reason;
+                                    bounce_streak = bounce_streak.saturating_add(1);
+                                    if bounce_streak >= 2 {
+                                        let guard_ms = standby_error_backoff_base_ms.min(1_000).max(50);
+                                        tokio::select! {
+                                            _ = &mut shutdown_rx => break 'outer,
+                                            _ = tokio::time::sleep(std::time::Duration::from_millis(guard_ms)) => {}
+                                        }
+                                    }
+                                } else {
+                                    let delay = jittered_standby_backoff(
+                                        standby_error_backoff_base_ms,
+                                        wake_error_attempt,
+                                        60_000,
+                                    );
+                                    wake_error_attempt = wake_error_attempt.saturating_add(1);
+                                    tokio::select! {
+                                        _ = &mut shutdown_rx => break 'outer,
+                                        _ = tokio::time::sleep(delay) => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+            let mut session_started_at = tokio::time::Instant::now();
+            let mut session_hard_cap_at =
+                session_started_at + std::time::Duration::from_secs(active_ticket_cap_secs);
+            let mut max_session_deadline = (session_started_at
+                + std::time::Duration::from_secs(next_jittered_max_session_secs_with_policy(&active_policy)))
+            .min(session_hard_cap_at);
+            let mut periodic_reprobe_at =
+                compute_next_hybrid_reprobe_at(&active_policy, session_started_at);
+            let mut perf_interval_secs = active_policy.telemetry.perf_sample_interval_sec.max(10);
+            let mut next_perf_sample_at =
+                tokio::time::Instant::now() + std::time::Duration::from_secs(perf_interval_secs);
+            let mut perf_scheduled_at = next_perf_sample_at;
+
+            loop {
             let far_future = tokio::time::Instant::now() + std::time::Duration::from_secs(86_400 * 30);
             let hybrid_sleep_at = periodic_reprobe_at.unwrap_or(far_future);
             let hybrid_enabled = periodic_reprobe_at.is_some();
@@ -2844,7 +3133,7 @@ pub async fn start_sidecar_supervisor_with_options(
             tokio::select! {
                 _ = &mut shutdown_rx => {
                     current_handle.shutdown();
-                    break;
+                    break 'outer;
                 }
                 _ = tokio::time::sleep_until(next_perf_sample_at) => {
                     let now_lag = tokio::time::Instant::now();
@@ -3352,7 +3641,10 @@ pub async fn start_sidecar_supervisor_with_options(
                             FailoverAction::None
                         }
                         Some(SidecarEvent::Disconnected { reason }) => {
-                            if is_terminal_close_reason(&reason) {
+                            if let Some(standby_reason) = StandbyReason::from_disconnect_reason(&reason) {
+                                info!(pop = %current_pop_id, %reason, "POP disconnected with standby quota; entering standby without failover");
+                                FailoverAction::EnterStandby(standby_reason)
+                            } else if is_terminal_close_reason(&reason) {
                                 error!(pop = %current_pop_id, %reason, "received terminal POP close code; stopping supervisor without failover");
                                 FailoverAction::StopTerminal(reason)
                             } else {
@@ -3541,6 +3833,11 @@ pub async fn start_sidecar_supervisor_with_options(
                     if let FailoverAction::StopTerminal(reason) = action {
                         let _ = terminal_stop_tx.send(Some(reason));
                         current_handle.shutdown();
+                        break 'outer;
+                    }
+                    if let FailoverAction::EnterStandby(standby_reason) = action {
+                        current_handle.shutdown();
+                        pending_standby = Some(standby_reason);
                         break;
                     }
                     if let FailoverAction::Failover { exclude_current } = action {
@@ -3554,6 +3851,7 @@ pub async fn start_sidecar_supervisor_with_options(
                             Vec::new()
                         };
                         let mut shutdown_requested = false;
+                        let mut enter_standby_from_failover: Option<StandbyReason> = None;
                         loop {
                             let rtts = if attempt == 0 && active_policy.probe_mode != ProbeMode::Disabled {
                                 let cand_eps = filter_probe_endpoints(
@@ -3587,70 +3885,84 @@ pub async fn start_sidecar_supervisor_with_options(
                                 .preferred_pop_id
                                 .as_deref()
                                 .filter(|p| !exclude.iter().any(|ex| ex == p));
-                            if let Ok((next_pop_id, next_ticket, fresh_manifest, next_pol_env)) =
-                                request_pop_assignment_full_with_auth(
-                                    &cfg.control_plane_url,
-                                    &cfg.instance_id,
-                                    Some(token_provider.as_ref()),
-                                    cfg.gateway_token.as_deref(),
-                                    pref_pop,
-                                    cfg.preferred_region.as_deref(),
-                                    &exclude,
-                                    rtts_opt,
-                                )
-                                .await
+                            match request_pop_assignment_full_with_auth(
+                                &cfg.control_plane_url,
+                                &cfg.instance_id,
+                                Some(token_provider.as_ref()),
+                                cfg.gateway_token.as_deref(),
+                                pref_pop,
+                                cfg.preferred_region.as_deref(),
+                                &exclude,
+                                rtts_opt,
+                            )
+                            .await
                             {
-                                try_apply_refreshed_manifest(
-                                    &mut tuf,
-                                    &cfg.state_store,
-                                    &mut active_manifest,
-                                    fresh_manifest,
-                                );
-                                if !policy_override_locked {
-                                    apply_verified_assign_policy(
+                                Ok((next_pop_id, next_ticket, fresh_manifest, next_pol_env)) => {
+                                    try_apply_refreshed_manifest(
                                         &mut tuf,
                                         &cfg.state_store,
-                                        next_pol_env,
-                                        &mut active_policy,
-                                        &policy_tx,
-                                        &mut health_monitor,
-                                        shared_diag.as_ref(),
+                                        &mut active_manifest,
+                                        fresh_manifest,
                                     );
-                                }
-                                if let Some(next_ws_url) = tuf.resolve_pop_ws_url(&next_pop_id) {
-                                    let ticket_cap = extract_ticket_max_session_secs(&next_ticket)
-                                        .unwrap_or(active_policy.max_session_sec)
-                                        .clamp(3_600, 604_800);
-                                    if let Some((new_handle, new_events)) = connect_and_wait_authenticated_with_policy_and_auth(
-                                        build_supervisor_sidecar_config(&cfg, next_ws_url, next_ticket, &active_manifest),
-                                        policy_rx.clone(),
-                                        hb_ov,
-                                        bh_ov,
-                                        extra_ca.clone(),
-                                        telemetry.clone(),
-                                        Arc::clone(&cookie_jars),
-                                        Some(Arc::clone(&token_provider)),
-                                    )
-                                    .await
-                                    {
-                                        if let Some(ref tel) = telemetry {
-                                            let rec_ms = tokio::time::Instant::now()
-                                                .saturating_duration_since(failover_started_at)
-                                                .as_millis() as u64;
-                                            tel.record_perf("sidecar_reconnect_duration_ms", rec_ms);
+                                    if !policy_override_locked {
+                                        apply_verified_assign_policy(
+                                            &mut tuf,
+                                            &cfg.state_store,
+                                            next_pol_env,
+                                            &mut active_policy,
+                                            &policy_tx,
+                                            &mut health_monitor,
+                                            shared_diag.as_ref(),
+                                        );
+                                    }
+                                    if let Some(next_ws_url) = tuf.resolve_pop_ws_url(&next_pop_id) {
+                                        let ticket_cap = extract_ticket_max_session_secs(&next_ticket)
+                                            .unwrap_or(active_policy.max_session_sec)
+                                            .clamp(3_600, 604_800);
+                                        match connect_and_wait_authenticated_outcome(
+                                            build_supervisor_sidecar_config(&cfg, next_ws_url, next_ticket, &active_manifest),
+                                            policy_rx.clone(),
+                                            hb_ov,
+                                            bh_ov,
+                                            extra_ca.clone(),
+                                            telemetry.clone(),
+                                            Arc::clone(&cookie_jars),
+                                            Some(Arc::clone(&token_provider)),
+                                        )
+                                        .await
+                                        {
+                                            ConnectOutcome::Connected(new_handle, new_events) => {
+                                                if let Some(ref tel) = telemetry {
+                                                    let rec_ms = tokio::time::Instant::now()
+                                                        .saturating_duration_since(failover_started_at)
+                                                        .as_millis() as u64;
+                                                    tel.record_perf("sidecar_reconnect_duration_ms", rec_ms);
+                                                }
+                                                current_pop_id = next_pop_id;
+                                                current_handle = new_handle;
+                                                current_events = new_events;
+                                                health_monitor.on_network_or_session_reset();
+                                                better_pop_streak.clear();
+                                                session_started_at = tokio::time::Instant::now();
+                                                session_hard_cap_at = session_started_at + std::time::Duration::from_secs(ticket_cap);
+                                                max_session_deadline = (session_started_at
+                                                    + std::time::Duration::from_secs(next_jittered_max_session_secs_with_policy(&active_policy)))
+                                                .min(session_hard_cap_at);
+                                                periodic_reprobe_at = compute_next_hybrid_reprobe_at(&active_policy, session_started_at);
+                                                update_shared_diag(shared_diag.as_ref(), Some(&current_pop_id), "tunnel", active_policy.policy_version);
+                                                break;
+                                            }
+                                            ConnectOutcome::EnterStandby(sr) => {
+                                                enter_standby_from_failover = Some(sr);
+                                                break;
+                                            }
+                                            ConnectOutcome::Failed => {}
                                         }
-                                        current_pop_id = next_pop_id;
-                                        current_handle = new_handle;
-                                        current_events = new_events;
-                                        health_monitor.on_network_or_session_reset();
-                                        better_pop_streak.clear();
-                                        session_started_at = tokio::time::Instant::now();
-                                        session_hard_cap_at = session_started_at + std::time::Duration::from_secs(ticket_cap);
-                                        max_session_deadline = (session_started_at
-                                            + std::time::Duration::from_secs(next_jittered_max_session_secs_with_policy(&active_policy)))
-                                        .min(session_hard_cap_at);
-                                        periodic_reprobe_at = compute_next_hybrid_reprobe_at(&active_policy, session_started_at);
-                                        update_shared_diag(shared_diag.as_ref(), Some(&current_pop_id), "tunnel", active_policy.policy_version);
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some(sr) = extract_standby_reason_from_err(err.as_ref()) {
+                                        enter_standby_from_failover = Some(sr);
                                         break;
                                     }
                                 }
@@ -3682,11 +3994,16 @@ pub async fn start_sidecar_supervisor_with_options(
                                 _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
                             }
                         }
-                        if shutdown_requested {
+                        if let Some(sr) = enter_standby_from_failover {
+                            pending_standby = Some(sr);
                             break;
+                        }
+                        if shutdown_requested {
+                            break 'outer;
                         }
                     }
                 }
+            }
             }
         }
     });
@@ -3729,6 +4046,74 @@ async fn connect_and_wait_authenticated_with_policy(
     .await
 }
 
+enum ConnectOutcome {
+    Connected(SidecarHandle, mpsc::UnboundedReceiver<SidecarEvent>),
+    EnterStandby(StandbyReason),
+    Failed,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_and_wait_authenticated_outcome(
+    cfg: SidecarConfig,
+    policy_rx: watch::Receiver<SidecarRuntimePolicy>,
+    hb_ms: u64,
+    bh_ms: u64,
+    extra_root_ca_der: Option<Vec<u8>>,
+    telemetry: Option<Arc<SidecarTelemetryCollector>>,
+    cookie_jars: Arc<CookieJarMap>,
+    token_provider: Option<Arc<GatewayTokenProvider>>,
+) -> ConnectOutcome {
+    let Ok(new_handle) = start_sidecar_with_policy_cookies_and_auth(
+        cfg,
+        policy_rx,
+        hb_ms,
+        bh_ms,
+        extra_root_ca_der,
+        telemetry,
+        cookie_jars,
+        token_provider,
+    )
+    .await
+    else {
+        return ConnectOutcome::Failed;
+    };
+    let Some(mut new_events) = new_handle.take_events_rx() else {
+        new_handle.shutdown();
+        return ConnectOutcome::Failed;
+    };
+    let mut authed = false;
+    let mut standby_reason: Option<StandbyReason> = None;
+    let wait_res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(nev) = new_events.recv().await {
+            if matches!(nev, SidecarEvent::Authenticated { .. }) {
+                authed = true;
+                break;
+            }
+            if let SidecarEvent::Disconnected { ref reason } = nev {
+                if let Some(sr) = StandbyReason::from_disconnect_reason(reason) {
+                    standby_reason = Some(sr);
+                }
+                break;
+            }
+        }
+    })
+    .await;
+    if wait_res.is_ok() && authed {
+        ConnectOutcome::Connected(new_handle, new_events)
+    } else if let Some(sr) = standby_reason {
+        new_handle.shutdown();
+        ConnectOutcome::EnterStandby(sr)
+    } else {
+        new_handle.shutdown();
+        ConnectOutcome::Failed
+    }
+}
+
+fn extract_standby_reason_from_err(err: &(dyn std::error::Error + 'static)) -> Option<StandbyReason> {
+    err.downcast_ref::<CpHttpError>()
+        .and_then(|cp| StandbyReason::from_cp_http_body(cp.status, &cp.body))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connect_and_wait_authenticated_with_policy_and_auth(
     cfg: SidecarConfig,
@@ -3740,7 +4125,7 @@ async fn connect_and_wait_authenticated_with_policy_and_auth(
     cookie_jars: Arc<CookieJarMap>,
     token_provider: Option<Arc<GatewayTokenProvider>>,
 ) -> Option<(SidecarHandle, mpsc::UnboundedReceiver<SidecarEvent>)> {
-    let new_handle = start_sidecar_with_policy_cookies_and_auth(
+    match connect_and_wait_authenticated_outcome(
         cfg,
         policy_rx,
         hb_ms,
@@ -3751,23 +4136,9 @@ async fn connect_and_wait_authenticated_with_policy_and_auth(
         token_provider,
     )
     .await
-    .ok()?;
-    let mut new_events = new_handle.take_events_rx()?;
-    let mut authed = false;
-    let wait_res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while let Some(nev) = new_events.recv().await {
-            if matches!(nev, SidecarEvent::Authenticated { .. }) {
-                authed = true;
-                break;
-            }
-        }
-    })
-    .await;
-    if wait_res.is_ok() && authed {
-        Some((new_handle, new_events))
-    } else {
-        new_handle.shutdown();
-        None
+    {
+        ConnectOutcome::Connected(h, rx) => Some((h, rx)),
+        ConnectOutcome::EnterStandby(_) | ConnectOutcome::Failed => None,
     }
 }
 
