@@ -72,11 +72,13 @@ impl SidecarIdentity {
 }
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct SidecarStateStore {
     state_dir: PathBuf,
+    anti_rollback_lock: Mutex<()>,
 }
 
 impl SidecarStateStore {
@@ -88,7 +90,10 @@ impl SidecarStateStore {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
-        Ok(Self { state_dir: dir })
+        Ok(Self {
+            state_dir: dir,
+            anti_rollback_lock: Mutex::new(()),
+        })
     }
 
     fn atomic_write(&self, filename: &str, bytes: &[u8]) -> Result<(), IdentityError> {
@@ -173,6 +178,10 @@ impl SidecarStateStore {
     }
 
     pub fn save_anti_rollback(&self, state: &AntiRollbackState) -> Result<(), IdentityError> {
+        let _guard = self
+            .anti_rollback_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let existing = self.load_anti_rollback().unwrap_or_default();
         let merged = AntiRollbackState {
             manifest_version: existing.manifest_version.max(state.manifest_version),

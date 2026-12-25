@@ -7,8 +7,8 @@ use futures_util::{SinkExt, StreamExt};
 use hermes_flux_relay_sidecar::identity::{SidecarIdentity, SidecarStateStore};
 use hermes_flux_relay_sidecar::tunnel::{
     decode_base64, encode_base64, probe_single_pop_sample_with_extra_root,
-    start_sidecar_supervisor, start_sidecar_with_extra_root, SidecarConfig, SidecarEvent,
-    SidecarSupervisorConfig,
+    start_sidecar_supervisor, start_sidecar_supervisor_with_options, start_sidecar_with_extra_root,
+    SidecarConfig, SidecarEvent, SidecarSupervisorConfig, SupervisorOptions,
 };
 use hermes_flux_relay_sidecar::tuf::TufVerifier;
 use hermes_relay_protocol::envelope::sign_envelope;
@@ -1146,5 +1146,516 @@ async fn sidecar_binary_exits_on_stdin_eof_when_enabled() {
 
     let _ = std::fs::remove_dir_all(&dir);
     pop_jh.abort();
+    gw_jh.abort();
+}
+
+async fn spawn_dynamic_manifest_mock_cp(
+    primary_pop_id: Arc<std::sync::Mutex<String>>,
+    manifest_env: Arc<std::sync::Mutex<SignedEnvelope>>,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>, tokio::sync::oneshot::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let manifest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let manifest_hits_srv = Arc::clone(&manifest_hits);
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut sock, _)) = accepted else { break; };
+                    let pop_id = primary_pop_id.lock().unwrap().clone();
+                    let m_b64 = encode_base64(&manifest_env.lock().unwrap().encode_to_vec());
+                    let m_hits = Arc::clone(&manifest_hits_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req_str.lines().next().unwrap_or("");
+                        let json_body = if first_line.contains("/v1/scheduler/assign") {
+                            serde_json::json!({
+                                "primaryPop": { "popId": pop_id },
+                                "popTicketB64": encode_base64(b"dyn-ticket"),
+                                "popManifestB64": m_b64,
+                            })
+                            .to_string()
+                        } else if first_line.contains("/devices") {
+                            serde_json::json!({ "devices": [] }).to_string()
+                        } else if first_line.contains("/v1/pops/manifest") {
+                            m_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            serde_json::json!({ "popManifestB64": m_b64 }).to_string()
+                        } else {
+                            serde_json::json!({ "ok": true }).to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            json_body.len(),
+                            json_body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        }
+    });
+    (format!("http://{addr}"), manifest_hits, stop_tx)
+}
+
+fn build_signed_manifest_env(
+    root_sk: &SigningKey,
+    cmd_sk: &SigningKey,
+    manifest_version: u64,
+    pops: Vec<PopEndpoint>,
+) -> SignedEnvelope {
+    let now = now_ms();
+    let manifest = PopManifest {
+        manifest_version,
+        issued_at_ms: now - 1000,
+        expires_at_ms: now + 600_000,
+        pops,
+        cmd_signing_keys: vec![DelegatedSigningKey {
+            key_id: "kms-1".into(),
+            ed25519_pub_key: cmd_sk.verifying_key().to_bytes().to_vec(),
+            not_before_ms: now - 1000,
+            expires_at_ms: now + 600_000,
+        }],
+    };
+    sign_envelope(root_sk, "root", DOMAIN_POP_MANIFEST, manifest.encode_to_vec())
+}
+
+#[tokio::test]
+async fn tc_manifest_refresh_on_untrusted_migrate_pop() {
+    let (gw_addr, gw_jh) = spawn_p1_mock_gw().await;
+    let root_sk = SigningKey::from_bytes(&[0x71u8; 32]);
+    let cmd_sk = SigningKey::from_bytes(&[0x72u8; 32]);
+    let sidecar_id = Arc::new(SidecarIdentity::generate());
+    let instance_id = "inst-mf-refresh-1";
+
+    let pop1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pop1_port = pop1_listener.local_addr().unwrap().port();
+    let pop2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pop2_port = pop2_listener.local_addr().unwrap().port();
+
+    let (pop1_ws_tx, mut pop1_ws_rx) = tokio::sync::mpsc::unbounded_channel::<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = pop1_listener.accept().await {
+            let notify = pop1_ws_tx.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                if let Some(Ok(WsMessage::Binary(_))) = ws.next().await {
+                    let ack = TunnelFrame {
+                        version: 1,
+                        client_id: String::new(),
+                        transport_epoch: 0,
+                        body: Some(Body::AuthAck(AuthAck { ok: true, pop_id: "pop-1".into(), error_code: String::new() })),
+                    };
+                    let _ = ws.send(WsMessage::Binary(ack.encode_to_vec())).await;
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                    let _ = notify.send(tx);
+                    loop {
+                        tokio::select! {
+                            out = rx.recv() => match out {
+                                Some(b) => { if ws.send(WsMessage::Binary(b)).await.is_err() { break; } }
+                                None => break,
+                            },
+                            inc = ws.next() => match inc {
+                                Some(Ok(WsMessage::Binary(_))) | Some(Ok(WsMessage::Ping(_))) => {}
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let pop2_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pop2_conns_srv = Arc::clone(&pop2_conns);
+    let (pop2_ws_tx, mut pop2_ws_rx) = tokio::sync::mpsc::unbounded_channel::<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = pop2_listener.accept().await {
+            let cnt = Arc::clone(&pop2_conns_srv);
+            let notify = pop2_ws_tx.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                if let Some(Ok(WsMessage::Binary(_))) = ws.next().await {
+                    cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let ack = TunnelFrame {
+                        version: 1,
+                        client_id: String::new(),
+                        transport_epoch: 0,
+                        body: Some(Body::AuthAck(AuthAck { ok: true, pop_id: "pop-2".into(), error_code: String::new() })),
+                    };
+                    let _ = ws.send(WsMessage::Binary(ack.encode_to_vec())).await;
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                    let _ = notify.send(tx);
+                    loop {
+                        tokio::select! {
+                            out = rx.recv() => match out {
+                                Some(b) => { if ws.send(WsMessage::Binary(b)).await.is_err() { break; } }
+                                None => break,
+                            },
+                            inc = ws.next() => match inc {
+                                Some(Ok(WsMessage::Binary(_))) | Some(Ok(WsMessage::Ping(_))) => {}
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let pop1_ep = PopEndpoint {
+        pop_id: "pop-1".into(),
+        region_id: "cn-east".into(),
+        wss_host: "127.0.0.1".into(),
+        port: pop1_port as u32,
+        spki_pin_sha256: String::new(),
+        allow_plaintext: false,
+    };
+    let pop2_ep = PopEndpoint {
+        pop_id: "pop-2".into(),
+        region_id: "cn-east".into(),
+        wss_host: "127.0.0.1".into(),
+        port: pop2_port as u32,
+        spki_pin_sha256: String::new(),
+        allow_plaintext: true,
+    };
+    let env_v10 = build_signed_manifest_env(&root_sk, &cmd_sk, 10, vec![pop1_ep.clone()]);
+    let env_v11 = build_signed_manifest_env(&root_sk, &cmd_sk, 11, vec![pop1_ep, pop2_ep]);
+
+    let assigned_pop = Arc::new(std::sync::Mutex::new("pop-1".to_string()));
+    let served_manifest = Arc::new(std::sync::Mutex::new(env_v10.clone()));
+    let (cp_url, _manifest_hits, stop_cp) = spawn_dynamic_manifest_mock_cp(Arc::clone(&assigned_pop), Arc::clone(&served_manifest)).await;
+
+    let dir = std::env::temp_dir().join(format!("hermes-mf-refresh-1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_store = Arc::new(SidecarStateStore::new(&dir).unwrap());
+
+    let sup = start_sidecar_supervisor(SidecarSupervisorConfig {
+        instance_id: instance_id.into(),
+        control_plane_url: cp_url,
+        gateway_token: Some("tok".into()),
+        gateway_addr: gw_addr,
+        identity: Arc::clone(&sidecar_id),
+        state_store: Arc::clone(&state_store),
+        root_verifying_key: root_sk.verifying_key(),
+        initial_manifest: env_v10,
+        heartbeat_interval_ms: 0,
+        blackhole_timeout_ms: 0,
+        preferred_pop_id: None,
+        preferred_region: None,
+    })
+    .await
+    .unwrap();
+
+    let push_to_pop1 = tokio::time::timeout(Duration::from_secs(4), pop1_ws_rx.recv()).await.unwrap().unwrap();
+
+    // Update CP manifest to v11 (adds pop-2) and push single CMD_MIGRATE_POP -> pop-2
+    *served_manifest.lock().unwrap() = env_v11;
+    *assigned_pop.lock().unwrap() = "pop-2".into();
+    let now = now_ms();
+    let cmd_frame = |epoch: u64| {
+        let env = sign_envelope(
+            &cmd_sk,
+            "kms-1",
+            DOMAIN_CONTROL_CMD,
+            ControlCommand {
+                instance_id: instance_id.into(),
+                gw_pub_key: sidecar_id.noise_static_pub_bytes().to_vec(),
+                cmd_epoch: epoch,
+                issued_at_ms: now - 500,
+                expires_at_ms: now + 60_000,
+                command: Some(Command::MigratePop(CmdMigratePop {
+                    target_pop_id: "pop-2".into(),
+                    deadline_sec: 0,
+                    jitter_max_ms: 0,
+                    reason: "admin_manual_migrate".into(),
+                })),
+            }
+            .encode_to_vec(),
+        );
+        TunnelFrame {
+            version: 1,
+            client_id: String::new(),
+            transport_epoch: 0,
+            body: Some(Body::CmdEnvelope(env)),
+        }
+        .encode_to_vec()
+    };
+    let _ = push_to_pop1.send(cmd_frame(10));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while pop2_conns.load(std::sync::atomic::Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(pop2_conns.load(std::sync::atomic::Ordering::SeqCst), 1, "expected 1-shot migration to pop-2 after auto manifest refresh");
+    let ar = state_store.load_anti_rollback().unwrap();
+    assert_eq!(ar.manifest_version, 11);
+    assert_eq!(ar.last_applied_cmd_epoch, 10);
+
+    // Replayed cmd_epoch=10 sent on the ACTIVE pop-2 socket must NOT trigger a second migration
+    let push_to_pop2 = tokio::time::timeout(Duration::from_secs(4), pop2_ws_rx.recv()).await.unwrap().unwrap();
+    push_to_pop2.send(cmd_frame(10)).expect("send replay on active pop-2 socket");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(pop2_conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    sup.shutdown();
+    let _ = stop_cp.send(());
+    let _ = std::fs::remove_dir_all(&dir);
+    gw_jh.abort();
+}
+
+#[tokio::test]
+async fn tc_manifest_refresh_rejects_unlisted_or_forged_migrate_pop() {
+    let (gw_addr, gw_jh) = spawn_p1_mock_gw().await;
+    let root_sk = SigningKey::from_bytes(&[0x73u8; 32]);
+    let forged_root_sk = SigningKey::from_bytes(&[0x74u8; 32]);
+    let cmd_sk = SigningKey::from_bytes(&[0x75u8; 32]);
+    let sidecar_id = Arc::new(SidecarIdentity::generate());
+    let instance_id = "inst-mf-reject-1";
+
+    let pop1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pop1_port = pop1_listener.local_addr().unwrap().port();
+    let (pop1_ws_tx, mut pop1_ws_rx) = tokio::sync::mpsc::unbounded_channel::<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = pop1_listener.accept().await {
+            let notify = pop1_ws_tx.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                if let Some(Ok(WsMessage::Binary(_))) = ws.next().await {
+                    let ack = TunnelFrame {
+                        version: 1,
+                        client_id: String::new(),
+                        transport_epoch: 0,
+                        body: Some(Body::AuthAck(AuthAck { ok: true, pop_id: "pop-1".into(), error_code: String::new() })),
+                    };
+                    let _ = ws.send(WsMessage::Binary(ack.encode_to_vec())).await;
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                    let _ = notify.send(tx);
+                    loop {
+                        tokio::select! {
+                            out = rx.recv() => match out {
+                                Some(b) => { if ws.send(WsMessage::Binary(b)).await.is_err() { break; } }
+                                None => break,
+                            },
+                            inc = ws.next() => match inc {
+                                Some(Ok(WsMessage::Binary(_))) | Some(Ok(WsMessage::Ping(_))) => {}
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let pop1_ep = PopEndpoint {
+        pop_id: "pop-1".into(),
+        region_id: "cn-east".into(),
+        wss_host: "127.0.0.1".into(),
+        port: pop1_port as u32,
+        spki_pin_sha256: String::new(),
+        allow_plaintext: false,
+    };
+    let evil_ep = PopEndpoint {
+        pop_id: "pop-evil".into(),
+        region_id: "cn-east".into(),
+        wss_host: "127.0.0.1".into(),
+        port: 19999,
+        spki_pin_sha256: String::new(),
+        allow_plaintext: true,
+    };
+    let env_v10 = build_signed_manifest_env(&root_sk, &cmd_sk, 10, vec![pop1_ep.clone()]);
+    let env_v11_still_missing = build_signed_manifest_env(&root_sk, &cmd_sk, 11, vec![pop1_ep.clone()]);
+    let env_v12_forged = build_signed_manifest_env(&forged_root_sk, &cmd_sk, 12, vec![pop1_ep, evil_ep]);
+
+    let assigned_pop = Arc::new(std::sync::Mutex::new("pop-1".to_string()));
+    let served_manifest = Arc::new(std::sync::Mutex::new(env_v10.clone()));
+    let (cp_url, manifest_hits, stop_cp) = spawn_dynamic_manifest_mock_cp(assigned_pop, Arc::clone(&served_manifest)).await;
+
+    let dir = std::env::temp_dir().join(format!("hermes-mf-reject-1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_store = Arc::new(SidecarStateStore::new(&dir).unwrap());
+
+    let sup = start_sidecar_supervisor_with_options(
+        SidecarSupervisorConfig {
+            instance_id: instance_id.into(),
+            control_plane_url: cp_url,
+            gateway_token: Some("tok".into()),
+            gateway_addr: gw_addr,
+            identity: Arc::clone(&sidecar_id),
+            state_store: Arc::clone(&state_store),
+            root_verifying_key: root_sk.verifying_key(),
+            initial_manifest: env_v10,
+            heartbeat_interval_ms: 0,
+            blackhole_timeout_ms: 0,
+            preferred_pop_id: None,
+            preferred_region: None,
+        },
+        SupervisorOptions {
+            manifest_refresh_interval: Some(Duration::from_secs(60)),
+            unknown_pop_refresh_cooldown: Some(Duration::ZERO),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let push_to_pop1 = tokio::time::timeout(Duration::from_secs(4), pop1_ws_rx.recv()).await.unwrap().unwrap();
+    let send_evil_migrate = |epoch: u64| {
+        let now = now_ms();
+        let env = sign_envelope(
+            &cmd_sk,
+            "kms-1",
+            DOMAIN_CONTROL_CMD,
+            ControlCommand {
+                instance_id: instance_id.into(),
+                gw_pub_key: sidecar_id.noise_static_pub_bytes().to_vec(),
+                cmd_epoch: epoch,
+                issued_at_ms: now - 500,
+                expires_at_ms: now + 60_000,
+                command: Some(Command::MigratePop(CmdMigratePop {
+                    target_pop_id: "pop-evil".into(),
+                    deadline_sec: 0,
+                    jitter_max_ms: 0,
+                    reason: "evil".into(),
+                })),
+            }
+            .encode_to_vec(),
+        );
+        let _ = push_to_pop1.send(
+            TunnelFrame {
+                version: 1,
+                client_id: String::new(),
+                transport_epoch: 0,
+                body: Some(Body::CmdEnvelope(env)),
+            }
+            .encode_to_vec(),
+        );
+    };
+
+    // Case A: valid v11 manifest still lacks pop-evil -> manifest upgrades to 11, command rejected
+    *served_manifest.lock().unwrap() = env_v11_still_missing;
+    send_evil_migrate(11);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while state_store.load_anti_rollback().unwrap().manifest_version < 11 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(state_store.load_anti_rollback().unwrap().manifest_version, 11);
+    assert_eq!(state_store.load_anti_rollback().unwrap().last_applied_cmd_epoch, 0);
+
+    // Case B: forged v12 manifest with wrong root key containing pop-evil -> wait until fetch actually happened, then assert fail-closed
+    let hits_before_forged = manifest_hits.load(std::sync::atomic::Ordering::SeqCst);
+    *served_manifest.lock().unwrap() = env_v12_forged;
+    send_evil_migrate(12);
+    let deadline_forged = tokio::time::Instant::now() + Duration::from_secs(3);
+    while manifest_hits.load(std::sync::atomic::Ordering::SeqCst) <= hits_before_forged
+        && tokio::time::Instant::now() < deadline_forged
+    {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(manifest_hits.load(std::sync::atomic::Ordering::SeqCst) > hits_before_forged);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(state_store.load_anti_rollback().unwrap().manifest_version, 11);
+    assert_eq!(state_store.load_anti_rollback().unwrap().last_applied_cmd_epoch, 0);
+
+    sup.shutdown();
+    let _ = stop_cp.send(());
+    let _ = std::fs::remove_dir_all(&dir);
+    gw_jh.abort();
+}
+
+#[tokio::test]
+async fn tc_periodic_manifest_refresh_updates_catalog_while_connected() {
+    let (gw_addr, gw_jh) = spawn_p1_mock_gw().await;
+    let root_sk = SigningKey::from_bytes(&[0x76u8; 32]);
+    let cmd_sk = SigningKey::from_bytes(&[0x77u8; 32]);
+    let sidecar_id = Arc::new(SidecarIdentity::generate());
+
+    let pop1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pop1_port = pop1_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = pop1_listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                if let Some(Ok(WsMessage::Binary(_))) = ws.next().await {
+                    let ack = TunnelFrame {
+                        version: 1,
+                        client_id: String::new(),
+                        transport_epoch: 0,
+                        body: Some(Body::AuthAck(AuthAck { ok: true, pop_id: "pop-1".into(), error_code: String::new() })),
+                    };
+                    let _ = ws.send(WsMessage::Binary(ack.encode_to_vec())).await;
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            });
+        }
+    });
+
+    let pop1_ep = PopEndpoint {
+        pop_id: "pop-1".into(),
+        region_id: "cn-east".into(),
+        wss_host: "127.0.0.1".into(),
+        port: pop1_port as u32,
+        spki_pin_sha256: String::new(),
+        allow_plaintext: false,
+    };
+    let pop2_ep = PopEndpoint {
+        pop_id: "pop-2".into(),
+        region_id: "cn-east".into(),
+        wss_host: "127.0.0.1".into(),
+        port: 19998,
+        spki_pin_sha256: String::new(),
+        allow_plaintext: true,
+    };
+    let env_v10 = build_signed_manifest_env(&root_sk, &cmd_sk, 10, vec![pop1_ep.clone()]);
+    let env_v12 = build_signed_manifest_env(&root_sk, &cmd_sk, 12, vec![pop1_ep, pop2_ep]);
+
+    let assigned_pop = Arc::new(std::sync::Mutex::new("pop-1".to_string()));
+    let served_manifest = Arc::new(std::sync::Mutex::new(env_v10.clone()));
+    let (cp_url, _manifest_hits, stop_cp) = spawn_dynamic_manifest_mock_cp(assigned_pop, Arc::clone(&served_manifest)).await;
+
+    let dir = std::env::temp_dir().join(format!("hermes-mf-periodic-1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_store = Arc::new(SidecarStateStore::new(&dir).unwrap());
+
+    let sup = start_sidecar_supervisor_with_options(
+        SidecarSupervisorConfig {
+            instance_id: "inst-mf-periodic-1".into(),
+            control_plane_url: cp_url,
+            gateway_token: Some("tok".into()),
+            gateway_addr: gw_addr,
+            identity: Arc::clone(&sidecar_id),
+            state_store: Arc::clone(&state_store),
+            root_verifying_key: root_sk.verifying_key(),
+            initial_manifest: env_v10,
+            heartbeat_interval_ms: 0,
+            blackhole_timeout_ms: 0,
+            preferred_pop_id: None,
+            preferred_region: None,
+        },
+        SupervisorOptions {
+            manifest_refresh_interval: Some(Duration::from_millis(80)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let env_v12_b64 = encode_base64(&env_v12.encode_to_vec());
+    *served_manifest.lock().unwrap() = env_v12;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while state_store.load_anti_rollback().unwrap().manifest_version < 12 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(state_store.load_anti_rollback().unwrap().manifest_version, 12);
+    assert_eq!(state_store.load_cached_manifest().unwrap().as_deref(), Some(env_v12_b64.as_str()));
+
+    sup.shutdown();
+    let _ = stop_cp.send(());
+    let _ = std::fs::remove_dir_all(&dir);
     gw_jh.abort();
 }
