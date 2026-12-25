@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-PLUGIN_VERSION = "0.1.17"
+PLUGIN_VERSION = "0.1.18"
 LEGACY_CONTROL_PLANE_URL = "https://cloud.hermesflux.com"
 DEFAULT_CONTROL_PLANE_URL = "https://broker.hermesflux.com"
 

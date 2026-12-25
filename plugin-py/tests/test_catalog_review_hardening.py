@@ -611,8 +611,8 @@ class WholePackageReleaseGateTests(unittest.TestCase):
             sums_bytes = ("\n".join(sums_lines) + "\n").encode("utf-8")
             (art / "SHA256SUMS").write_bytes(sums_bytes)
             (art / "SHA256SUMS.sig").write_bytes(sk.sign(sums_bytes))
-            (art / "hermes_flux_relay-0.1.17-py3-none-any.whl").write_bytes(b"wheel")
-            (art / "hermes_flux_relay-0.1.17.tar.gz").write_bytes(b"sdist")
+            (art / "hermes_flux_relay-0.1.18-py3-none-any.whl").write_bytes(b"wheel")
+            (art / "hermes_flux_relay-0.1.18.tar.gz").write_bytes(b"sdist")
 
             # Complete valid package passes (including exact tag/version alignment)
             gate_mod.verify_release_artifacts(
@@ -621,7 +621,7 @@ class WholePackageReleaseGateTests(unittest.TestCase):
                 ed25519_pub_hex=pk_hex,
                 require_sig=True,
                 require_python_dist=True,
-                expected_tag="v0.1.17",
+                expected_tag="v0.1.18",
             )
 
             # Missing one of the 5 platforms in pinned_checksums fails
@@ -644,7 +644,7 @@ class WholePackageReleaseGateTests(unittest.TestCase):
                 require_sig=True,
                 require_python_dist=True,
                 verify_pinned_match=False,
-                expected_tag="v0.1.17-pre.1",
+                expected_tag="v0.1.18-pre.1",
             )
             with self.assertRaises(ValueError):
                 gate_mod.verify_release_artifacts(
@@ -669,7 +669,7 @@ class WholePackageReleaseGateTests(unittest.TestCase):
                 )
 
             # Missing Python wheel fails (whole-package invariant)
-            (art / "hermes_flux_relay-0.1.17-py3-none-any.whl").unlink()
+            (art / "hermes_flux_relay-0.1.18-py3-none-any.whl").unlink()
             with self.assertRaises(ValueError):
                 gate_mod.verify_release_artifacts(
                     art,
@@ -678,12 +678,11 @@ class WholePackageReleaseGateTests(unittest.TestCase):
                     require_sig=True,
                     require_python_dist=True,
                 )
-            (art / "hermes_flux_relay-0.1.17-py3-none-any.whl").write_bytes(b"wheel")
+            (art / "hermes_flux_relay-0.1.18-py3-none-any.whl").write_bytes(b"wheel")
 
             # detect-mode works in stdlib-only environments (e.g. CI job without cryptography installed)
-            self.assertEqual(gate_mod.read_promotion_source_tag_stdlib(), "v0.1.17-pre.4")
-            self.assertEqual(gate_mod.classify_release_mode("v0.1.17")["sidecar_mode"], "promote")
-            self.assertEqual(gate_mod.classify_release_mode("v0.1.17-pre.4")["sidecar_mode"], "build")
+            self.assertEqual(gate_mod.read_promotion_source_tag_stdlib(), "")
+            self.assertEqual(gate_mod.classify_release_mode("v0.1.18-pre.1")["sidecar_mode"], "build")
 
             # classify_release_mode covers stable promote, prerelease build, and rejects self-promotion
             self.assertEqual(
