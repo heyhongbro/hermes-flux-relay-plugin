@@ -38,7 +38,7 @@ use crate::mux::{
 use crate::policy::{ProbeMethod, ProbeMode, SidecarRuntimePolicy};
 use crate::proxy::run_substream_handler_with_cancel;
 use crate::telemetry::{DiagnosticContext, SharedRuntimeDiag, SidecarTelemetryCollector};
-use crate::tuf::TufVerifier;
+use crate::tuf::{TufError, TufVerifier};
 
 const CLIENT_CREDIT_WINDOW: u64 = 65_536;
 const CLIENT_CREDIT_WAIT_ABORT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -674,6 +674,7 @@ pub enum SidecarEvent {
     PolicyUpdated { policy: SidecarRuntimePolicy },
     ReprobeNowRequested { reason: String, target_pop_ids: Vec<String>, jitter_max_ms: u32 },
     MigrateRequested { target_pop_id: String, deadline_sec: u32, jitter_max_ms: u32 },
+    PendingMigrateEnvelope { envelope: SignedEnvelope, target_pop_id: String },
     ForceReconnectRequested { jitter_max_ms: u32 },
     Disconnected { reason: String },
 }
@@ -1429,6 +1430,13 @@ async fn start_sidecar_with_policy_cookies_and_auth(
                                         }
                                         _ => {}
                                     }
+                                }
+                                Err(TufError::UntrustedTargetPop(target_pop_id)) => {
+                                    // Defer root-verified manifest refresh + re-verification to the supervisor so ws_rx stays non-blocking.
+                                    let _ = events_tx.send(SidecarEvent::PendingMigrateEnvelope {
+                                        envelope: env,
+                                        target_pop_id,
+                                    });
                                 }
                                 Err(e) => {
                                     warn!(error = %e, "rejected untrusted/replayed CMD_* envelope");
@@ -2516,6 +2524,8 @@ pub struct SupervisorOptions {
     pub skip_cold_start_probe_if_unseeded: bool,
     pub extra_root_ca_der: Option<Vec<u8>>,
     pub cookie_jars: Option<Arc<CookieJarMap>>,
+    pub manifest_refresh_interval: Option<std::time::Duration>,
+    pub unknown_pop_refresh_cooldown: Option<std::time::Duration>,
 }
 
 impl Default for SupervisorOptions {
@@ -2529,6 +2539,8 @@ impl Default for SupervisorOptions {
             skip_cold_start_probe_if_unseeded: true,
             extra_root_ca_der: None,
             cookie_jars: None,
+            manifest_refresh_interval: None,
+            unknown_pop_refresh_cooldown: None,
         }
     }
 }
@@ -2809,6 +2821,15 @@ pub async fn start_sidecar_supervisor_with_options(
             tokio::time::Instant::now() + std::time::Duration::from_secs(perf_interval_secs);
         let mut perf_scheduled_at = next_perf_sample_at;
 
+        let manifest_refresh_every = opts
+            .manifest_refresh_interval
+            .unwrap_or_else(|| std::time::Duration::from_secs(300));
+        let mut next_manifest_refresh_at = tokio::time::Instant::now() + manifest_refresh_every;
+        let mut last_unknown_pop_refresh_at: Option<tokio::time::Instant> = None;
+        let unknown_pop_refresh_cooldown = opts
+            .unknown_pop_refresh_cooldown
+            .unwrap_or_else(|| std::time::Duration::from_secs(2));
+
         enum FailoverAction {
             None,
             Failover { exclude_current: bool },
@@ -2834,6 +2855,24 @@ pub async fn start_sidecar_supervisor_with_options(
                     perf_interval_secs = active_policy.telemetry.perf_sample_interval_sec.max(10);
                     perf_scheduled_at = now_lag + std::time::Duration::from_secs(perf_interval_secs);
                     next_perf_sample_at = perf_scheduled_at;
+                }
+                _ = tokio::time::sleep_until(next_manifest_refresh_at) => {
+                    next_manifest_refresh_at = tokio::time::Instant::now() + manifest_refresh_every;
+                    let fetched = tokio::select! {
+                        _ = &mut shutdown_rx => {
+                            current_handle.shutdown();
+                            break;
+                        }
+                        res = fetch_manifest_envelope(&cfg.control_plane_url) => res,
+                    };
+                    if let Some(env) = fetched {
+                        try_apply_refreshed_manifest(
+                            &mut tuf,
+                            &cfg.state_store,
+                            &mut active_manifest,
+                            Some(env),
+                        );
+                    }
                 }
                 _ = tokio::time::sleep_until(max_session_deadline) => {
                     if current_handle.has_active_streams().await {
@@ -3334,7 +3373,81 @@ pub async fn start_sidecar_supervisor_with_options(
                             }
                             FailoverAction::Failover { exclude_current: false }
                         }
-                        Some(SidecarEvent::MigrateRequested { target_pop_id, deadline_sec, jitter_max_ms }) => {
+                        Some(ev @ (SidecarEvent::MigrateRequested { .. } | SidecarEvent::PendingMigrateEnvelope { .. })) => {
+                            let migrate_params = match ev {
+                                SidecarEvent::MigrateRequested {
+                                    target_pop_id,
+                                    deadline_sec,
+                                    jitter_max_ms,
+                                } => Some((target_pop_id, deadline_sec, jitter_max_ms)),
+                                SidecarEvent::PendingMigrateEnvelope {
+                                    envelope,
+                                    target_pop_id,
+                                } => {
+                                    if let Ok(disk_ar) = cfg.state_store.load_anti_rollback() {
+                                        tuf.sync_anti_rollback_floor(&disk_ar);
+                                    }
+                                    let now_inst = tokio::time::Instant::now();
+                                    let allow_refresh = last_unknown_pop_refresh_at
+                                        .is_none_or(|prev| now_inst.saturating_duration_since(prev) >= unknown_pop_refresh_cooldown);
+                                    if !tuf.has_pop(&target_pop_id) && allow_refresh {
+                                        last_unknown_pop_refresh_at = Some(now_inst);
+                                        let refreshed = tokio::select! {
+                                            _ = &mut shutdown_rx => {
+                                                current_handle.shutdown();
+                                                break;
+                                            }
+                                            res = fetch_manifest_envelope(&cfg.control_plane_url) => res,
+                                        };
+                                        if let Some(fresh_env) = refreshed {
+                                            try_apply_refreshed_manifest(
+                                                &mut tuf,
+                                                &cfg.state_store,
+                                                &mut active_manifest,
+                                                Some(fresh_env),
+                                            );
+                                        }
+                                    }
+                                    match tuf.verify_command(&envelope, now_ms()) {
+                                        Ok(cmd) => {
+                                            if let Ok(disk_ar) = cfg.state_store.load_anti_rollback() {
+                                                tuf.sync_anti_rollback_floor(&disk_ar);
+                                            }
+                                            if let Err(e) = cfg.state_store.save_anti_rollback(tuf.anti_rollback_state()) {
+                                                warn!(error = %e, "failed to persist anti-rollback state after refreshed migrate verify");
+                                            }
+                                            match cmd.command {
+                                                Some(Command::MigratePop(m)) => {
+                                                    Some((m.target_pop_id, m.deadline_sec, m.jitter_max_ms))
+                                                }
+                                                _ => None,
+                                            }
+                                        }
+                                        Err(e) => {
+                                            warn!(error = %e, target_pop = %target_pop_id, "rejected untrusted/replayed CMD_MIGRATE_POP after manifest refresh");
+                                            if let Some(ref tel) = telemetry {
+                                                tel.record_error(
+                                                    "sidecar_tuf_error",
+                                                    "TUF_COMMAND_REJECTED",
+                                                    vec![e.error_code().to_string()],
+                                                    DiagnosticContext {
+                                                        pop_id: Some(current_pop_id.clone()),
+                                                        stage: Some("tunnel".into()),
+                                                        policy_version: Some(active_policy.policy_version),
+                                                        ..Default::default()
+                                                    },
+                                                    active_policy.telemetry.include_backtrace,
+                                                );
+                                            }
+                                            None
+                                        }
+                                    }
+                                }
+                                _ => None,
+                            };
+                            let Some((target_pop_id, deadline_sec, jitter_max_ms)) = migrate_params else {
+                                continue;
+                            };
                             let Some(_target_ws_url) = tuf.resolve_pop_ws_url(&target_pop_id) else {
                                 warn!(pop = %target_pop_id, "ignoring migrate to untrusted POP");
                                 continue;
@@ -4437,26 +4550,48 @@ fn try_apply_refreshed_manifest(
     fresh_manifest: Option<SignedEnvelope>,
 ) {
     if let Some(env) = fresh_manifest {
+        let prev_manifest_version = tuf.anti_rollback_state().manifest_version;
+        let prev_bytes = active_manifest.encode_to_vec();
         if let Ok(disk_ar) = state_store.load_anti_rollback() {
             tuf.sync_anti_rollback_floor(&disk_ar);
         }
         match tuf.load_bootstrap_manifest(&env, now_ms()) {
             Ok(_) => {
+                let next_bytes = env.encode_to_vec();
+                let new_manifest_version = tuf.anti_rollback_state().manifest_version;
+                let changed = next_bytes != prev_bytes || new_manifest_version != prev_manifest_version;
                 *active_manifest = env;
+                if !changed {
+                    return;
+                }
+                // Persist the verified catalog BEFORE advancing anti_rollback.json so readers never observe mv=N+1 with catalog vN.
+                if let Err(e) = state_store.save_cached_manifest(&encode_base64(&next_bytes)) {
+                    warn!(error = %e, "failed to persist last_known_good_catalog; keeping previous anti-rollback floor");
+                    return;
+                }
                 if let Err(e) = state_store.save_anti_rollback(tuf.anti_rollback_state()) {
                     warn!(error = %e, "failed to persist refreshed anti-rollback state");
                 }
-                if let Err(e) =
-                    state_store.save_cached_manifest(&encode_base64(&active_manifest.encode_to_vec()))
-                {
-                    warn!(error = %e, "failed to persist last_known_good_catalog");
-                }
             }
             Err(e) => {
-                warn!(error = %e, "ignoring invalid/stale popManifestB64 from scheduler assign");
+                warn!(error = %e, "ignoring invalid/stale refreshed popManifestB64");
             }
         }
     }
+}
+
+async fn fetch_manifest_envelope(control_plane_url: &str) -> Option<SignedEnvelope> {
+    let url = format!("{}/v1/pops/manifest", control_plane_url.trim_end_matches('/'));
+    let val = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control_plane_http_json(&url, "GET", None, None),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let b64 = val.get("popManifestB64").and_then(|v| v.as_str())?;
+    let raw = decode_base64(b64)?;
+    SignedEnvelope::decode(raw.as_slice()).ok()
 }
 
 async fn fetch_verified_manifest(
