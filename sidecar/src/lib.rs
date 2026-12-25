@@ -4,6 +4,7 @@ pub mod identity;
 pub mod mux;
 pub mod policy;
 pub mod proxy;
+pub mod standby;
 pub mod telemetry;
 pub mod tuf;
 pub mod tunnel;

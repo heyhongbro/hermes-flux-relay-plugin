@@ -246,6 +246,10 @@ def get_enrollment_status(state_dir: Optional[Path] = None) -> Dict[str, Any]:
     }
     if enrolled and cfg.get("instance_id"):
         out["instanceId"] = str(cfg["instance_id"])
+    if enrolled and isinstance(cfg.get("relay_enabled"), bool):
+        out["relayEnabled"] = cfg["relay_enabled"]
+    if enrolled and isinstance(cfg.get("relay_quota"), dict):
+        out["relayQuota"] = cfg["relay_quota"]
     local_install_id = (
         cfg.get("gateway_install_id")
         or (read_local_install_id(hermes_home=target_dir.parent, saved_cfg=None) if state_dir is not None else None)
@@ -407,6 +411,13 @@ def enroll_with_pre_auth_key(
                 ident["session_token"] = resp["sessionToken"]
             if resp.get("gatewayToken"):
                 ident["gateway_token"] = resp["gatewayToken"]
+            relay_enabled = resp.get("relayEnabled") if isinstance(resp.get("relayEnabled"), bool) else True
+            relay_quota = resp.get("relayQuota") if isinstance(resp.get("relayQuota"), dict) else None
+            ident["relay_enabled"] = relay_enabled
+            if relay_quota is not None:
+                ident["relay_quota"] = relay_quota
+            else:
+                ident.pop("relay_quota", None)
             save_config(target_dir, ident)
 
     out: Dict[str, Any] = {
@@ -414,7 +425,10 @@ def enroll_with_pre_auth_key(
         "instanceId": canonical_id,
         "sidecarStarting": True,
         "rebound": rebound,
+        "relayEnabled": relay_enabled,
     }
+    if relay_quota is not None:
+        out["relayQuota"] = relay_quota
     if rebound and prev_instance_id:
         out["previousInstanceId"] = prev_instance_id
     if local_install_id:
@@ -434,7 +448,15 @@ def unbind_local_enrollment(state_dir: Optional[Path] = None) -> Dict[str, Any]:
         if had_enrollment:
             terminate_existing_sidecar(target_dir)
             reset_instance_scoped_sidecar_state(target_dir)
-        for key in ("instance_id", "pop_manifest_b64", "session_token", "gateway_token", "pre_auth_key"):
+        for key in (
+            "instance_id",
+            "pop_manifest_b64",
+            "session_token",
+            "gateway_token",
+            "pre_auth_key",
+            "relay_enabled",
+            "relay_quota",
+        ):
             cfg.pop(key, None)
         if cfg:
             save_config(target_dir, cfg)
