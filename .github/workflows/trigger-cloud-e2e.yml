@@ -3,9 +3,33 @@ name: Dispatch Real Cloud E2E
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.gitignore'
+      - 'LICENSE'
+      - 'plugin-py/tests/**'
+      - 'sidecar/tests/**'
+      - 'protocol/rust/tests/**'
+      - 'scripts/check_pr_test_quality.py'
+      - 'scripts/symbolize_crash.py'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.gitignore'
+      - 'LICENSE'
+      - 'plugin-py/tests/**'
+      - 'sidecar/tests/**'
+      - 'protocol/rust/tests/**'
+      - 'scripts/check_pr_test_quality.py'
+      - 'scripts/symbolize_crash.py'
   workflow_dispatch:
+
+concurrency:
+  group: trigger-cloud-e2e-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   dispatch-cloud-e2e:
