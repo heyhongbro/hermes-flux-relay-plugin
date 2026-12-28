@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import secrets
 import signal
 import socket
@@ -1274,10 +1275,27 @@ def _run_darwin_ps(pid: int, field: str) -> Optional[str]:
     return out or None
 
 
+_DARWIN_CLI_FLAG_RE = re.compile(
+    r"^(?:--[A-Za-z0-9][A-Za-z0-9_-]*(?:=[^ \t]*)?|-[A-Za-z])(?:[ \t]|$)"
+)
+
+
 def _starts_with_path_token(text: str, candidate: str) -> bool:
     if not candidate or not text.startswith(candidate):
         return False
     return len(text) == len(candidate) or text[len(candidate)] in (" ", "\t")
+
+
+def _matches_darwin_target_prefix(text: str, candidate: str) -> bool:
+    """Match expected_bin_path in flattened ps text only at EOL or before a strict CLI option flag."""
+    if not candidate or not text.startswith(candidate):
+        return False
+    if len(text) == len(candidate):
+        return True
+    if text[len(candidate)] not in (" ", "\t"):
+        return False
+    tail = text[len(candidate) :].lstrip(" \t")
+    return bool(_DARWIN_CLI_FLAG_RE.match(tail))
 
 
 def _expected_darwin_paths(expected_bin_path: str) -> tuple[str, ...]:
@@ -1303,7 +1321,7 @@ def _match_darwin_anchored_command(
     expected_clean = expected_bin_path.strip()
     if not exe_path:
         for cand in candidates:
-            if _starts_with_path_token(raw, cand):
+            if _matches_darwin_target_prefix(raw, cand):
                 return [expected_clean]
 
     interp_token = ""
@@ -1319,7 +1337,7 @@ def _match_darwin_anchored_command(
 
     if interp_token and rest:
         for cand in candidates:
-            if _starts_with_path_token(rest, cand):
+            if _matches_darwin_target_prefix(rest, cand):
                 return [interp_token, expected_clean]
 
     return [exe_path] if exe_path else None

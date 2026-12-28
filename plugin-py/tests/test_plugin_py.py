@@ -2318,6 +2318,9 @@ class PluginPyTests(unittest.TestCase):
                 spaced_bin,
                 f"/opt/homebrew/bin/python3.12 -c 'import time; time.sleep(60)' {spaced_bin}\n",
             ),
+            ("space_suffix", custom_bin, f"python3 {custom_bin} Helper.py --json\n"),
+            ("space_hyphen_continuation", custom_bin, f"python3 {custom_bin} - Helper.py --json\n"),
+            ("dot_extension_flag", custom_bin, f"python3 {custom_bin} --helper.py\n"),
         ):
             _run_handover(
                 bin_path=target_bin,
@@ -2326,7 +2329,26 @@ class PluginPyTests(unittest.TestCase):
                 expect_killed=False,
             )
 
-        # Unrelated grep via proc_pidpath, command=-only fallback, and prefix-collision path (no whitespace boundary)
+        # Round 4 P1: native KERN_PROCARGS2 payload exceeding 4,096 args falls back to ps -o command=
+        # and must STILL reject a space-suffixed sibling script ("Local Relay Helper.py").
+        pa2_4097 = _build_procargs2(
+            "/opt/homebrew/bin/python3.12",
+            ["python3", f"{custom_bin} Helper.py"] + ["x"] * 4095,
+        )
+        _run_handover(
+            bin_path=custom_bin,
+            cdll_side_effect=lambda _name: _FakeLibSystem(
+                pidpath_bytes=b"/opt/homebrew/bin/python3.12",
+                procargs2_payload=pa2_4097,
+            ),
+            ps_side_effect=lambda _cmd, **_kw: mock.Mock(
+                returncode=0,
+                stdout=f"python3 {custom_bin} Helper.py " + " ".join(["x"] * 10) + "\n",
+            ),
+            expect_killed=False,
+        )
+
+        # Unrelated grep via proc_pidpath, command=-only fallback, and prefix/word/space-hyphen collisions
         _run_handover(
             bin_path=spaced_bin,
             cdll_side_effect=lambda _name: _FakeLibSystem(pidpath_bytes=b"/usr/bin/grep"),
@@ -2337,6 +2359,9 @@ class PluginPyTests(unittest.TestCase):
             (spaced_bin, f"/usr/bin/grep {spaced_bin} /tmp/a.log\n"),
             (spaced_script, f"{spaced_script}-other --wait-stdin\n"),
             (spaced_script, f"/usr/bin/python3 {spaced_script}-other --wait-stdin\n"),
+            (custom_bin, f"{custom_bin} Helper --json\n"),
+            (custom_bin, f"{custom_bin} - Helper --json\n"),
+            (custom_bin, f"{custom_bin} v2\n"),
         ):
             _run_handover(
                 bin_path=neg_bin,
@@ -2354,6 +2379,8 @@ class PluginPyTests(unittest.TestCase):
         for target_bin, cmd_stdout in (
             (spaced_bin, spaced_bin + "\n"),
             (spaced_bin, f"{spaced_bin} --mode relay\n"),
+            (spaced_bin, f"{spaced_bin} --host=127.0.0.1\n"),
+            (spaced_bin, f"{spaced_bin} -v\n"),
             (staging_script, f"{staging_script} --wait-stdin\n"),
             (spaced_bin.replace("/Hermes/", "/Hermes//"), f"{spaced_bin} --mode relay\n"),
         ):
@@ -2515,6 +2542,7 @@ class PluginPyTests(unittest.TestCase):
         self.assertIsNone(state_mod._match_darwin_anchored_command("   ", exe_path=None, expected_bin_path=spaced_bin))
         self.assertIsNone(state_mod._match_darwin_anchored_command(spaced_bin, exe_path=None, expected_bin_path=""))
         self.assertFalse(state_mod._starts_with_path_token(spaced_bin, ""))
+        self.assertFalse(state_mod._matches_darwin_target_prefix(spaced_bin, ""))
 
 
     def test_devices_and_revoke_pop_refresh_without_mutating_config(self) -> None:
