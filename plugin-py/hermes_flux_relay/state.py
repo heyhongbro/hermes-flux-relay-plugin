@@ -1035,19 +1035,71 @@ def is_pid_alive(pid: int) -> bool:
 
 
 def _split_windows_cmdline(cmdline: str) -> Optional[List[str]]:
-    text = str(cmdline or "").strip()
-    if not text:
+    """Parse a Windows command line per Microsoft C runtime / CommandLineToArgvW rules."""
+    text = str(cmdline or "").strip("\r\n")
+    n = len(text)
+    i = 0
+    while i < n and text[i] in (" ", "\t"):
+        i += 1
+    if i >= n:
         return None
-    lex = shlex.shlex(text, posix=False)
-    lex.quotes = '"'
-    lex.commenters = ""
-    lex.whitespace_split = True
-    try:
-        tokens = list(lex)
-    except ValueError:
+
+    # argv[0]: quotes delimit the executable path without backslash escaping.
+    if text[i] == '"':
+        i += 1
+        start = i
+        while i < n and text[i] != '"':
+            i += 1
+        argv0 = text[start:i]
+        if i < n:
+            i += 1
+    else:
+        start = i
+        while i < n and text[i] not in (" ", "\t"):
+            i += 1
+        argv0 = text[start:i]
+
+    if not argv0:
         return None
-    parsed = [tok.strip('"') for tok in tokens if tok.strip('"')]
-    return parsed or None
+
+    args: List[str] = [argv0]
+    while i < n:
+        while i < n and text[i] in (" ", "\t"):
+            i += 1
+        if i >= n:
+            break
+        cur: List[str] = []
+        in_quotes = False
+        while i < n:
+            ch = text[i]
+            if not in_quotes and ch in (" ", "\t"):
+                break
+            if ch == "\\":
+                bs = 0
+                while i + bs < n and text[i + bs] == "\\":
+                    bs += 1
+                if i + bs < n and text[i + bs] == '"':
+                    cur.append("\\" * (bs // 2))
+                    if bs % 2 == 1:
+                        cur.append('"')
+                        i += bs + 1
+                    else:
+                        i += bs
+                else:
+                    cur.append("\\" * bs)
+                    i += bs
+            elif ch == '"':
+                if in_quotes and i + 1 < n and text[i + 1] == '"':
+                    cur.append('"')
+                    i += 2
+                else:
+                    in_quotes = not in_quotes
+                    i += 1
+            else:
+                cur.append(ch)
+                i += 1
+        args.append("".join(cur))
+    return args
 
 
 def _read_win32_pid_cmdline(pid: int) -> Optional[List[str]]:
@@ -1182,35 +1234,82 @@ def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
     return None
 
 
+_SCRIPT_INTERPRETER_NAMES = frozenset(
+    {
+        "sh",
+        "bash",
+        "dash",
+        "zsh",
+        "python",
+        "python3",
+        "python.exe",
+        "python3.exe",
+        "pythonw.exe",
+        "py.exe",
+    }
+)
+_GENERIC_EXECUTABLES = _SCRIPT_INTERPRETER_NAMES | frozenset(
+    {"cmd", "cmd.exe", "pwsh", "pwsh.exe", "powershell", "powershell.exe"}
+)
+
+
+def _exec_basename(raw_path: str) -> str:
+    return str(raw_path or "").strip().replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+
+
+def _normalize_exec_path(raw_path: str) -> str:
+    norm = str(raw_path or "").strip().replace("\\", "/").rstrip("/")
+    if os.name == "nt" or (len(norm) >= 2 and norm[1] == ":"):
+        return norm.lower()
+    return norm
+
+
+def _is_script_interpreter(name: str) -> bool:
+    if name in _SCRIPT_INTERPRETER_NAMES:
+        return True
+    stem = name[:-4] if name.endswith(".exe") else name
+    return stem.startswith("python3.") and stem[8:].isdigit()
+
+
+def _is_sidecar_executable_name(name: str) -> bool:
+    if name in ("hermes-flux-relay-sidecar", "hermes-flux-relay-sidecar.exe"):
+        return True
+    if name.startswith("hermes-flux-relay-sidecar-"):
+        _, dot, ext = name.partition(".")
+        return (not dot) or ext == "exe"
+    return False
+
+
 def _pid_matches_sidecar(pid: int, recorded_bin: Optional[str] = None) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
         return False
     argv = _read_pid_cmdline(pid)
     if not argv:
         return False
-    if any("hermes-flux-relay-sidecar" in arg.lower() for arg in argv):
-        return True
-    if recorded_bin:
-        rec_raw = str(recorded_bin).strip()
-        if rec_raw in argv:
+
+    exe_raw = argv[0]
+    exe_norm = _normalize_exec_path(exe_raw)
+    exe_name = _exec_basename(exe_raw)
+
+    rec_raw = str(recorded_bin or "").strip()
+    rec_norm = _normalize_exec_path(rec_raw) if rec_raw else ""
+    rec_name = _exec_basename(rec_raw) if rec_raw else ""
+    has_specific_recorded = bool(rec_name and rec_name not in _GENERIC_EXECUTABLES)
+
+    if has_specific_recorded:
+        if exe_norm == rec_norm or exe_name == rec_name or (exe_name and f"{exe_name}.exe" == rec_name):
             return True
-        rec_name = Path(rec_raw).name.lower()
-        generic_names = {
-            "python",
-            "python3",
-            "python.exe",
-            "python3.exe",
-            "sh",
-            "bash",
-            "cmd",
-            "cmd.exe",
-            "pwsh",
-            "powershell",
-        }
-        if rec_name and rec_name not in generic_names:
-            if any(Path(arg).name.lower() == rec_name for arg in argv):
-                return True
-    return False
+        if (
+            _is_script_interpreter(exe_name)
+            and not rec_name.endswith(".exe")
+            and len(argv) >= 2
+            and not argv[1].startswith("-")
+            and _normalize_exec_path(argv[1]) == rec_norm
+        ):
+            return True
+        return False
+
+    return _is_sidecar_executable_name(exe_name)
 
 
 def terminate_existing_sidecar(
