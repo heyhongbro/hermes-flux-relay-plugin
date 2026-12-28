@@ -1167,6 +1167,105 @@ def _read_win32_pid_cmdline(pid: int) -> Optional[List[str]]:
         kernel32.CloseHandle(handle)
 
 
+def _find_darwin_arg_boundary(text: str) -> int:
+    """Return index of first space introducing a flag (' -') or absolute path (' /'), or -1."""
+    best = -1
+    for marker in (" -", " /"):
+        pos = text.find(marker, 1)
+        if pos != -1 and (best == -1 or pos < best):
+            best = pos
+    return best
+
+
+def _split_posix_args(text: str) -> List[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _read_darwin_proc_pidpath(pid: int) -> Optional[str]:
+    """Read intact macOS executable path via libSystem proc_pidpath (preserves spaces)."""
+    import ctypes
+
+    try:
+        libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        proc_pidpath = libsystem.proc_pidpath
+        proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        proc_pidpath.restype = ctypes.c_int
+    except Exception:  # noqa: BLE001
+        return None
+    buf_size = 4096
+    buf = ctypes.create_string_buffer(buf_size)
+    ret = int(proc_pidpath(int(pid), buf, buf_size))
+    if ret <= 0:
+        return None
+    path_str = buf.raw[: min(ret, buf_size)].split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+    return path_str or None
+
+
+def _run_darwin_ps(pid: int, field: str) -> Optional[str]:
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", f"{field}="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    out = (res.stdout or "").strip()
+    return out or None
+
+
+def _parse_darwin_command_line(cmd_line: str, *, exe_path: Optional[str] = None) -> Optional[List[str]]:
+    """Parse Darwin `ps -o command=` without splitting space-containing executable or script paths."""
+    raw = str(cmd_line or "").strip()
+    if not raw:
+        return [exe_path] if exe_path else None
+
+    if exe_path:
+        if raw == exe_path:
+            return [exe_path]
+        if raw.startswith(exe_path + " "):
+            rest = raw[len(exe_path) + 1 :].lstrip()
+        else:
+            cut = _find_darwin_arg_boundary(raw)
+            rest = raw[cut + 1 :].lstrip() if cut != -1 else ""
+        if not rest:
+            return [exe_path]
+        if rest.startswith("-"):
+            return [exe_path, *_split_posix_args(rest)]
+        script_cut = _find_darwin_arg_boundary(rest)
+        if script_cut == -1:
+            return [exe_path, rest]
+        return [exe_path, rest[:script_cut], *_split_posix_args(rest[script_cut + 1 :])]
+
+    cut = _find_darwin_arg_boundary(raw)
+    if cut == -1:
+        return [raw]
+    head = raw[:cut]
+    rest = raw[cut + 1 :].lstrip()
+    if _is_script_interpreter(_exec_basename(head)):
+        return _parse_darwin_command_line(f"{head} {rest}", exe_path=head)
+    return [head, *_split_posix_args(rest)]
+
+
+def _read_darwin_pid_cmdline(pid: int) -> Optional[List[str]]:
+    exe_path = _read_darwin_proc_pidpath(pid) or _run_darwin_ps(pid, "comm")
+    if exe_path:
+        if not _is_script_interpreter(_exec_basename(exe_path)):
+            return [exe_path]
+        cmd_line = _run_darwin_ps(pid, "command")
+        return _parse_darwin_command_line(cmd_line or "", exe_path=exe_path)
+    cmd_line = _run_darwin_ps(pid, "command")
+    if not cmd_line:
+        return None
+    return _parse_darwin_command_line(cmd_line)
+
+
 def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
     if sys.platform.startswith("linux"):
         proc_dir = Path("/proc")
@@ -1180,18 +1279,7 @@ def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
         args = [arg.decode("utf-8", errors="ignore") for arg in raw.split(b"\x00") if arg]
         return args or None
     if sys.platform == "darwin":
-        try:
-            res = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "command="],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-            )
-            if res.returncode != 0 or not res.stdout.strip():
-                return None
-            return shlex.split(res.stdout.strip())
-        except (OSError, subprocess.SubprocessError, ValueError):
-            return None
+        return _read_darwin_pid_cmdline(pid)
     if os.name == "nt":
         native_argv = _read_win32_pid_cmdline(pid)
         if native_argv:

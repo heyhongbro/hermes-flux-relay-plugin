@@ -1926,9 +1926,12 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(exact_closed, [0x3001])
 
         # 3. Native error & bounds failures fall back cleanly and close opened handle exactly once
-        def _bad_ptr_before(_h, _c, buf_ref, _bl, _rl):
+        def _bad_ptr_before(_h, _c, buf_ref, buf_len, _rl):
             buf = buf_ref._obj
-            us = _FakeUnicodeString(2, 2, ctypes.addressof(buf) - 2)
+            # Populate tail bytes at buf[-4:-2] so removing `offset < 0` reads "z" instead of failing
+            tail = "z".encode("utf-16-le")
+            ctypes.memmove(ctypes.addressof(buf) + buf_len - 4, tail, len(tail))
+            us = _FakeUnicodeString(len(tail), len(tail), ctypes.addressof(buf) - 4)
             ctypes.memmove(ctypes.addressof(buf), ctypes.byref(us), ctypes.sizeof(us))
             return 0
 
@@ -1938,7 +1941,16 @@ class PluginPyTests(unittest.TestCase):
             ctypes.memmove(ctypes.addressof(buf), ctypes.byref(us), ctypes.sizeof(us))
             return 0
 
-        def _excessive_ret_len(_h, _c, _b, _bl, ret_len_ref):
+        excessive_sizes: list[int] = []
+
+        def _excessive_ret_len(_h, _c, _b, buf_len, ret_len_ref):
+            excessive_sizes.append(buf_len)
+            self.assertEqual(
+                len(excessive_sizes),
+                1,
+                "excessive return_length (> 262_144) must NOT trigger a second oversized query",
+            )
+            self.assertEqual(buf_len, 512)
             ret_len_ref._obj.value = 300_000
             return 0xC0000004
 
@@ -1968,6 +1980,7 @@ class PluginPyTests(unittest.TestCase):
                 argv_fb = state_mod._read_pid_cmdline(224)
                 self.assertEqual(argv_fb, ["hermes-flux-relay-sidecar.exe"], label)
                 self.assertEqual(close_hits, [open_h] if open_h else [], label)
+        self.assertEqual(excessive_sizes, [512])
 
         # 4. CloseHandle still runs exactly once when NtQueryInformationProcess raises
         exc_closed: list[int] = []
@@ -2114,6 +2127,205 @@ class PluginPyTests(unittest.TestCase):
                 self.assertFalse(
                     state_mod._pid_matches_sidecar(224, "/opt/relay/hermes-flux-relay-sidecar")
                 )
+
+    def test_darwin_space_path_handover_positive_and_negative_data_args(self) -> None:
+        import ctypes
+        from hermes_flux_relay import state as state_mod
+
+        spaced_bin = (
+            "/Users/alex/Library/Application Support/Hermes/relay/bin/v0.2.0/"
+            "hermes-flux-relay-sidecar-aarch64-apple-darwin"
+        )
+        spaced_script = "/Users/alex/Library/Application Support/Hermes/relay/bin/hermes-flux-relay-sidecar"
+
+        class _FakeLibSystem:
+            def __init__(self, path_bytes: bytes | None) -> None:
+                self._path_bytes = path_bytes
+
+                class _ProcPidPath:
+                    argtypes = None
+                    restype = None
+
+                    def __call__(_self, _pid: int, buf, buf_size: int) -> int:
+                        if self._path_bytes is None:
+                            return 0
+                        n = min(len(self._path_bytes), buf_size - 1)
+                        ctypes.memmove(ctypes.addressof(buf), self._path_bytes, n)
+                        buf[n] = b"\x00"
+                        return n
+
+                self.proc_pidpath = _ProcPidPath()
+
+        def _run_handover(
+            *,
+            bin_path: str,
+            cdll_side_effect,
+            ps_side_effect,
+            expect_killed: bool,
+        ) -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                sdir = Path(tmp) / "relay"
+                state_mod.write_sidecar_pid_record(sdir, pid=224, bin_path=bin_path, instance_id="inst_darwin")
+                kill_mock = mock.Mock()
+                alive_state = {"alive": True}
+
+                def _fake_kill(pid: int, sig: int) -> None:
+                    kill_mock(pid, sig)
+                    alive_state["alive"] = False
+
+                with (
+                    mock.patch.object(state_mod.sys, "platform", "darwin"),
+                    mock.patch.object(state_mod.os, "name", "posix"),
+                    mock.patch.object(state_mod.os, "getpid", return_value=111),
+                    mock.patch.object(state_mod, "is_pid_alive", side_effect=lambda _p: alive_state["alive"]),
+                    mock.patch.object(state_mod.os, "kill", side_effect=_fake_kill),
+                    mock.patch.object(ctypes, "CDLL", side_effect=cdll_side_effect),
+                    mock.patch.object(state_mod.subprocess, "run", side_effect=ps_side_effect) as run_mock,
+                ):
+                    res = state_mod.terminate_existing_sidecar(sdir, wait_timeout=0.1)
+
+                if expect_killed:
+                    self.assertEqual(res, 224)
+                    kill_mock.assert_called_once_with(224, state_mod.signal.SIGTERM)
+                else:
+                    self.assertIsNone(res)
+                    kill_mock.assert_not_called()
+                self.assertIsNone(state_mod.read_sidecar_pid_record(sdir))
+                return run_mock
+
+        # 1. Positive: native proc_pidpath returns intact Application Support path (zero ps calls)
+        run_m = _run_handover(
+            bin_path=spaced_bin,
+            cdll_side_effect=lambda _name: _FakeLibSystem(spaced_bin.encode("utf-8")),
+            ps_side_effect=AssertionError("must not invoke ps when proc_pidpath resolves non-interpreter"),
+            expect_killed=True,
+        )
+        self.assertEqual(run_m.call_count, 0)
+
+        # 2. Positive: proc_pidpath fails -> ps -o comm= returns intact Application Support path
+        def _ps_comm_only(cmd, **_kw):
+            if "comm=" in cmd:
+                return mock.Mock(returncode=0, stdout=spaced_bin + "\n")
+            raise AssertionError(f"unexpected ps call: {cmd}")
+
+        _run_handover(
+            bin_path=spaced_bin,
+            cdll_side_effect=OSError("libSystem unavailable"),
+            ps_side_effect=_ps_comm_only,
+            expect_killed=True,
+        )
+
+        # 3. Positive: proc_pidpath returns 0 and ps -o comm= fails -> ps -o command= fallback
+        #    handles both bare executable and executable with CLI flags without splitting spaces.
+        for cmd_stdout in (spaced_bin + "\n", f"{spaced_bin} --mode relay\n"):
+            def _ps_command_only(cmd, _out=cmd_stdout, **_kw):
+                if "comm=" in cmd:
+                    return mock.Mock(returncode=1, stdout="")
+                return mock.Mock(returncode=0, stdout=_out)
+
+            _run_handover(
+                bin_path=spaced_bin,
+                cdll_side_effect=lambda _name: _FakeLibSystem(None),
+                ps_side_effect=_ps_command_only,
+                expect_killed=True,
+            )
+
+        # 4. Positive: interpreter (python3) running exact space-containing non-.exe script path
+        for py_cmd in (
+            f"/usr/bin/python3 {spaced_script}\n",
+            f"/usr/bin/python3 {spaced_script} --wait-stdin\n",
+            f"/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 {spaced_script}\n",
+        ):
+            _run_handover(
+                bin_path=spaced_script,
+                cdll_side_effect=lambda _name: _FakeLibSystem(b"/usr/bin/python3"),
+                ps_side_effect=lambda _cmd, _out=py_cmd, **_kw: mock.Mock(returncode=0, stdout=_out),
+                expect_killed=True,
+            )
+
+        # 5. Positive: interpreter script via command=-only fallback (comm= fails)
+        _run_handover(
+            bin_path=spaced_script,
+            cdll_side_effect=OSError("no libSystem"),
+            ps_side_effect=lambda cmd, **_kw: (
+                mock.Mock(returncode=1, stdout="")
+                if "comm=" in cmd
+                else mock.Mock(returncode=0, stdout=f"/usr/bin/python3 {spaced_script} --wait-stdin\n")
+            ),
+            expect_killed=True,
+        )
+
+        # 6. Negative: unrelated grep or python3 -c carrying the exact Application Support path as data
+        #    must receive 0 signals, return None, and clear the stale PID record.
+        # 6a. Via proc_pidpath (/usr/bin/grep)
+        _run_handover(
+            bin_path=spaced_bin,
+            cdll_side_effect=lambda _name: _FakeLibSystem(b"/usr/bin/grep"),
+            ps_side_effect=AssertionError("grep resolved via proc_pidpath needs no ps"),
+            expect_killed=False,
+        )
+        # 6b. Via command=-only fallback (grep carrying exact Application Support path as data)
+        _run_handover(
+            bin_path=spaced_bin,
+            cdll_side_effect=OSError("no libSystem"),
+            ps_side_effect=lambda cmd, **_kw: (
+                mock.Mock(returncode=1, stdout="")
+                if "comm=" in cmd
+                else mock.Mock(returncode=0, stdout=f"/usr/bin/grep {spaced_bin} /tmp/a.log\n")
+            ),
+            expect_killed=False,
+        )
+        # 6c. Via proc_pidpath (/usr/bin/python3) + ps -o command= with -c and unbalanced quote
+        _run_handover(
+            bin_path=spaced_bin,
+            cdll_side_effect=lambda _name: _FakeLibSystem(b"/usr/bin/python3"),
+            ps_side_effect=lambda _cmd, **_kw: mock.Mock(
+                returncode=0,
+                stdout=f"/usr/bin/python3 -c 'import time; time.sleep(60) {spaced_bin}\n",
+            ),
+            expect_killed=False,
+        )
+        # 6d. Via command=-only fallback (python3 -c carrying exact Application Support script path as data)
+        _run_handover(
+            bin_path=spaced_script,
+            cdll_side_effect=OSError("no libSystem"),
+            ps_side_effect=lambda cmd, **_kw: (
+                mock.Mock(returncode=1, stdout="")
+                if "comm=" in cmd
+                else mock.Mock(
+                    returncode=0,
+                    stdout=f"/usr/bin/python3 -c import time; time.sleep(60) {spaced_script}\n",
+                )
+            ),
+            expect_killed=False,
+        )
+
+        # 7. Edge cases: ps errors/empty outputs and interpreter-only command line return safely
+        with (
+            mock.patch.object(state_mod.sys, "platform", "darwin"),
+            mock.patch.object(ctypes, "CDLL", side_effect=OSError("no libSystem")),
+            mock.patch.object(state_mod.subprocess, "run", side_effect=OSError("ps missing")),
+        ):
+            self.assertIsNone(state_mod._read_pid_cmdline(224))
+
+        with (
+            mock.patch.object(state_mod.sys, "platform", "darwin"),
+            mock.patch.object(ctypes, "CDLL", return_value=_FakeLibSystem(b"/usr/bin/python3")),
+            mock.patch.object(
+                state_mod.subprocess,
+                "run",
+                side_effect=[
+                    mock.Mock(returncode=0, stdout="/usr/bin/python3\n"),
+                    mock.Mock(returncode=0, stdout="/Library/Python/python3\n"),
+                    mock.Mock(returncode=1, stdout=""),
+                ],
+            ),
+        ):
+            self.assertEqual(state_mod._read_pid_cmdline(224), ["/usr/bin/python3"])
+            self.assertEqual(state_mod._read_pid_cmdline(224), ["/usr/bin/python3"])
+            self.assertEqual(state_mod._read_pid_cmdline(224), ["/usr/bin/python3"])
+
+        self.assertIsNone(state_mod._parse_darwin_command_line("   "))
 
 
     def test_devices_and_revoke_pop_refresh_without_mutating_config(self) -> None:
