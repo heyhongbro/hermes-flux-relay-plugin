@@ -2136,25 +2136,61 @@ class PluginPyTests(unittest.TestCase):
             "/Users/alex/Library/Application Support/Hermes/relay/bin/v0.2.0/"
             "hermes-flux-relay-sidecar-aarch64-apple-darwin"
         )
+        custom_bin = "/Users/alex/Library/Application Support/Hermes/relay/bin/v0.2.0/Local Relay"
         spaced_script = "/Users/alex/Library/Application Support/Hermes/relay/bin/hermes-flux-relay-sidecar"
+        staging_script = (
+            "/Users/alex/Library/Application Support/Hermes - staging/relay/bin/hermes-flux-relay-sidecar"
+        )
+
+        def _build_procargs2(exec_path: str, argv: list[str], *, pad_nuls: int = 3) -> bytes:
+            argc_bytes = len(argv).to_bytes(4, byteorder=sys.byteorder, signed=True)
+            body = exec_path.encode("utf-8") + (b"\x00" * pad_nuls)
+            for arg in argv:
+                body += arg.encode("utf-8") + b"\x00"
+            return argc_bytes + body
 
         class _FakeLibSystem:
-            def __init__(self, path_bytes: bytes | None) -> None:
-                self._path_bytes = path_bytes
-
+            def __init__(
+                self,
+                *,
+                pidpath_bytes: bytes | None = None,
+                procargs2_payload: bytes | None = None,
+                sysctl_impl=None,
+            ) -> None:
                 class _ProcPidPath:
                     argtypes = None
                     restype = None
 
                     def __call__(_self, _pid: int, buf, buf_size: int) -> int:
-                        if self._path_bytes is None:
+                        if pidpath_bytes is None:
                             return 0
-                        n = min(len(self._path_bytes), buf_size - 1)
-                        ctypes.memmove(ctypes.addressof(buf), self._path_bytes, n)
+                        n = min(len(pidpath_bytes), buf_size - 1)
+                        ctypes.memmove(ctypes.addressof(buf), pidpath_bytes, n)
                         buf[n] = b"\x00"
                         return n
 
+                class _Sysctl:
+                    argtypes = None
+                    restype = None
+
+                    def __call__(_self, mib, namelen: int, oldp, oldlenp, _newp, _newlen: int) -> int:
+                        if sysctl_impl is not None:
+                            return sysctl_impl(mib, namelen, oldp, oldlenp)
+                        if procargs2_payload is None:
+                            return -1
+                        assert namelen == 3 and mib[0] == 1 and mib[1] == 49
+                        if oldp is None:
+                            oldlenp._obj.value = len(procargs2_payload)
+                            return 0
+                        cap = oldlenp._obj.value
+                        if cap < len(procargs2_payload):
+                            return -1
+                        ctypes.memmove(ctypes.addressof(oldp), procargs2_payload, len(procargs2_payload))
+                        oldlenp._obj.value = len(procargs2_payload)
+                        return 0
+
                 self.proc_pidpath = _ProcPidPath()
+                self.sysctl = _Sysctl()
 
         def _run_handover(
             *,
@@ -2162,7 +2198,7 @@ class PluginPyTests(unittest.TestCase):
             cdll_side_effect,
             ps_side_effect,
             expect_killed: bool,
-        ) -> None:
+        ):
             with tempfile.TemporaryDirectory() as tmp:
                 sdir = Path(tmp) / "relay"
                 state_mod.write_sidecar_pid_record(sdir, pid=224, bin_path=bin_path, instance_id="inst_darwin")
@@ -2193,16 +2229,66 @@ class PluginPyTests(unittest.TestCase):
                 self.assertIsNone(state_mod.read_sidecar_pid_record(sdir))
                 return run_mock
 
-        # 1. Positive: native proc_pidpath returns intact Application Support path (zero ps calls)
+        # 1. Primary Darwin path: native KERN_PROCARGS2 preserves exact boundaries for spaces, hyphens,
+        #    interpreters, and rejects space-containing venv running inspect.py P --json (zero ps calls).
+        for label, target_bin, payload, should_kill in (
+            (
+                "procargs2_app_support_bin",
+                spaced_bin,
+                _build_procargs2(spaced_bin, [spaced_bin, "--mode", "relay"]),
+                True,
+            ),
+            (
+                "procargs2_staging_hyphen_bin",
+                staging_script,
+                _build_procargs2(staging_script, [staging_script, "--wait-stdin"]),
+                True,
+            ),
+            (
+                "procargs2_interpreter_staging_script",
+                staging_script,
+                _build_procargs2(
+                    "/opt/homebrew/bin/python3.12",
+                    ["/Users/alex/My Venv/bin/python3", staging_script, "--wait-stdin"],
+                ),
+                True,
+            ),
+            (
+                "procargs2_space_venv_inspect_data_arg",
+                spaced_bin,
+                _build_procargs2(
+                    "/opt/homebrew/bin/python3.12",
+                    ["/Users/alex/My Venv/bin/python3", "inspect.py", spaced_bin, "--json"],
+                ),
+                False,
+            ),
+            (
+                "procargs2_custom_binary_inspect_data_arg",
+                custom_bin,
+                _build_procargs2(
+                    "/opt/homebrew/bin/python3.12",
+                    ["python3", "inspect.py", custom_bin, "--json"],
+                ),
+                False,
+            ),
+        ):
+            run_m = _run_handover(
+                bin_path=target_bin,
+                cdll_side_effect=lambda _name, _pl=payload: _FakeLibSystem(procargs2_payload=_pl),
+                ps_side_effect=AssertionError(f"{label}: must not invoke ps when KERN_PROCARGS2 succeeds"),
+                expect_killed=should_kill,
+            )
+            self.assertEqual(run_m.call_count, 0, label)
+
+        # 2. Fallback 1 & 2 (KERN_PROCARGS2 fails): proc_pidpath / ps -o comm= resolves intact non-interpreter
         run_m = _run_handover(
             bin_path=spaced_bin,
-            cdll_side_effect=lambda _name: _FakeLibSystem(spaced_bin.encode("utf-8")),
+            cdll_side_effect=lambda _name: _FakeLibSystem(pidpath_bytes=spaced_bin.encode("utf-8")),
             ps_side_effect=AssertionError("must not invoke ps when proc_pidpath resolves non-interpreter"),
             expect_killed=True,
         )
         self.assertEqual(run_m.call_count, 0)
 
-        # 2. Positive: proc_pidpath fails -> ps -o comm= returns intact Application Support path
         def _ps_comm_only(cmd, **_kw):
             if "comm=" in cmd:
                 return mock.Mock(returncode=0, stdout=spaced_bin + "\n")
@@ -2215,92 +2301,195 @@ class PluginPyTests(unittest.TestCase):
             expect_killed=True,
         )
 
-        # 3. Positive: proc_pidpath returns 0 and ps -o comm= fails -> ps -o command= fallback
-        #    handles both bare executable and executable with CLI flags without splitting spaces.
-        for cmd_stdout in (spaced_bin + "\n", f"{spaced_bin} --mode relay\n"):
-            def _ps_command_only(cmd, _out=cmd_stdout, **_kw):
-                if "comm=" in cmd:
-                    return mock.Mock(returncode=1, stdout="")
-                return mock.Mock(returncode=0, stdout=_out)
-
+        # 3. Round 3 P1 negative regressions via anchored ps -o command= fallback (KERN_PROCARGS2 fails):
+        #    relative script or venv python3 passing recorded path as data must NEVER receive SIGTERM.
+        for label, target_bin, cmd_out in (
+            ("r3_p1_std_rel_inspect", spaced_bin, f"python3 inspect.py {spaced_bin} --json\n"),
+            ("r3_p1_std_venv_inspect", spaced_bin, f"/Users/alex/venv/bin/python3 inspect.py {spaced_bin} --json\n"),
+            ("r3_p1_custom_rel_inspect", custom_bin, f"python3 inspect.py {custom_bin} --json\n"),
+            ("r3_p1_custom_venv_inspect", custom_bin, f"/Users/alex/venv/bin/python3 inspect.py {custom_bin} --json\n"),
+            (
+                "r3_p1_space_venv_inspect",
+                spaced_bin,
+                f"/Users/alex/My Venv/bin/python3 inspect.py {spaced_bin} --json\n",
+            ),
+            (
+                "r3_p1_python_c_data",
+                spaced_bin,
+                f"/opt/homebrew/bin/python3.12 -c 'import time; time.sleep(60)' {spaced_bin}\n",
+            ),
+        ):
             _run_handover(
-                bin_path=spaced_bin,
-                cdll_side_effect=lambda _name: _FakeLibSystem(None),
-                ps_side_effect=_ps_command_only,
+                bin_path=target_bin,
+                cdll_side_effect=lambda _name: _FakeLibSystem(pidpath_bytes=b"/opt/homebrew/bin/python3.12"),
+                ps_side_effect=lambda _cmd, _out=cmd_out, **_kw: mock.Mock(returncode=0, stdout=_out),
+                expect_killed=False,
+            )
+
+        # Unrelated grep via proc_pidpath, command=-only fallback, and prefix-collision path (no whitespace boundary)
+        _run_handover(
+            bin_path=spaced_bin,
+            cdll_side_effect=lambda _name: _FakeLibSystem(pidpath_bytes=b"/usr/bin/grep"),
+            ps_side_effect=AssertionError("grep resolved via proc_pidpath needs no ps"),
+            expect_killed=False,
+        )
+        for neg_bin, neg_cmd in (
+            (spaced_bin, f"/usr/bin/grep {spaced_bin} /tmp/a.log\n"),
+            (spaced_script, f"{spaced_script}-other --wait-stdin\n"),
+            (spaced_script, f"/usr/bin/python3 {spaced_script}-other --wait-stdin\n"),
+        ):
+            _run_handover(
+                bin_path=neg_bin,
+                cdll_side_effect=OSError("no libSystem"),
+                ps_side_effect=lambda cmd, _out=neg_cmd, **_kw: (
+                    mock.Mock(returncode=1, stdout="")
+                    if "comm=" in cmd
+                    else mock.Mock(returncode=0, stdout=_out)
+                ),
+                expect_killed=False,
+            )
+
+        # 4. Round 3 P2 positive regressions: space-and-hyphen directory ("Hermes - staging") plus
+        #    Application Support bare/flagged/normpath forms in anchored ps -o command= fallback.
+        for target_bin, cmd_stdout in (
+            (spaced_bin, spaced_bin + "\n"),
+            (spaced_bin, f"{spaced_bin} --mode relay\n"),
+            (staging_script, f"{staging_script} --wait-stdin\n"),
+            (spaced_bin.replace("/Hermes/", "/Hermes//"), f"{spaced_bin} --mode relay\n"),
+        ):
+            _run_handover(
+                bin_path=target_bin,
+                cdll_side_effect=lambda _name: _FakeLibSystem(),
+                ps_side_effect=lambda cmd, _out=cmd_stdout, **_kw: (
+                    mock.Mock(returncode=1, stdout="")
+                    if "comm=" in cmd
+                    else mock.Mock(returncode=0, stdout=_out)
+                ),
                 expect_killed=True,
             )
 
-        # 4. Positive: interpreter (python3) running exact space-containing non-.exe script path
-        for py_cmd in (
-            f"/usr/bin/python3 {spaced_script}\n",
-            f"/usr/bin/python3 {spaced_script} --wait-stdin\n",
-            f"/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 {spaced_script}\n",
+        # Interpreter running recorded script under "Hermes - staging" and "Application Support"
+        for target_script, py_cmd in (
+            (spaced_script, f"/usr/bin/python3 {spaced_script}\n"),
+            (staging_script, f"/usr/bin/python3 {staging_script} --wait-stdin\n"),
+            (staging_script, f"/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 {staging_script} --wait-stdin\n"),
         ):
             _run_handover(
-                bin_path=spaced_script,
-                cdll_side_effect=lambda _name: _FakeLibSystem(b"/usr/bin/python3"),
+                bin_path=target_script,
+                cdll_side_effect=lambda _name: _FakeLibSystem(pidpath_bytes=b"/usr/bin/python3"),
                 ps_side_effect=lambda _cmd, _out=py_cmd, **_kw: mock.Mock(returncode=0, stdout=_out),
                 expect_killed=True,
             )
 
-        # 5. Positive: interpreter script via command=-only fallback (comm= fails)
+        # Interpreter script via command=-only fallback (proc_pidpath & comm= both unavailable)
         _run_handover(
-            bin_path=spaced_script,
+            bin_path=staging_script,
             cdll_side_effect=OSError("no libSystem"),
             ps_side_effect=lambda cmd, **_kw: (
                 mock.Mock(returncode=1, stdout="")
                 if "comm=" in cmd
-                else mock.Mock(returncode=0, stdout=f"/usr/bin/python3 {spaced_script} --wait-stdin\n")
+                else mock.Mock(returncode=0, stdout=f"/usr/bin/python3 {staging_script} --wait-stdin\n")
             ),
             expect_killed=True,
         )
 
-        # 6. Negative: unrelated grep or python3 -c carrying the exact Application Support path as data
-        #    must receive 0 signals, return None, and clear the stale PID record.
-        # 6a. Via proc_pidpath (/usr/bin/grep)
-        _run_handover(
-            bin_path=spaced_bin,
-            cdll_side_effect=lambda _name: _FakeLibSystem(b"/usr/bin/grep"),
-            ps_side_effect=AssertionError("grep resolved via proc_pidpath needs no ps"),
-            expect_killed=False,
+        # 5. Direct unit tests for _parse_darwin_procargs2 and _read_darwin_procargs2 sysctl bounds
+        self.assertEqual(
+            state_mod._parse_darwin_procargs2(_build_procargs2("/bin/app", ["app", "", "end"])),
+            ["/bin/app", "", "end"],
         )
-        # 6b. Via command=-only fallback (grep carrying exact Application Support path as data)
-        _run_handover(
-            bin_path=spaced_bin,
-            cdll_side_effect=OSError("no libSystem"),
-            ps_side_effect=lambda cmd, **_kw: (
-                mock.Mock(returncode=1, stdout="")
-                if "comm=" in cmd
-                else mock.Mock(returncode=0, stdout=f"/usr/bin/grep {spaced_bin} /tmp/a.log\n")
-            ),
-            expect_killed=False,
+        self.assertEqual(
+            state_mod._parse_darwin_procargs2(_build_procargs2("", ["/bin/app", "--flag"])),
+            ["/bin/app", "--flag"],
         )
-        # 6c. Via proc_pidpath (/usr/bin/python3) + ps -o command= with -c and unbalanced quote
-        _run_handover(
-            bin_path=spaced_bin,
-            cdll_side_effect=lambda _name: _FakeLibSystem(b"/usr/bin/python3"),
-            ps_side_effect=lambda _cmd, **_kw: mock.Mock(
-                returncode=0,
-                stdout=f"/usr/bin/python3 -c 'import time; time.sleep(60) {spaced_bin}\n",
-            ),
-            expect_killed=False,
-        )
-        # 6d. Via command=-only fallback (python3 -c carrying exact Application Support script path as data)
-        _run_handover(
-            bin_path=spaced_script,
-            cdll_side_effect=OSError("no libSystem"),
-            ps_side_effect=lambda cmd, **_kw: (
-                mock.Mock(returncode=1, stdout="")
-                if "comm=" in cmd
-                else mock.Mock(
-                    returncode=0,
-                    stdout=f"/usr/bin/python3 -c import time; time.sleep(60) {spaced_script}\n",
-                )
-            ),
-            expect_killed=False,
-        )
+        for bad_raw in (
+            b"",
+            b"\x01\x00",
+            (0).to_bytes(4, sys.byteorder, signed=True) + b"/bin/app\x00app\x00",
+            (4097).to_bytes(4, sys.byteorder, signed=True) + b"/bin/app\x00app\x00",
+            (1).to_bytes(4, sys.byteorder, signed=True) + b"/bin/app_no_nul",
+            (2).to_bytes(4, sys.byteorder, signed=True) + b"/bin/app\x00\x00app\x00",
+            (2).to_bytes(4, sys.byteorder, signed=True) + b"/bin/app\x00\x00app\x00unterminated",
+            (1).to_bytes(4, sys.byteorder, signed=True) + b"\x00\x00\x00",
+        ):
+            self.assertIsNone(state_mod._parse_darwin_procargs2(bad_raw), repr(bad_raw))
 
-        # 7. Edge cases: ps errors/empty outputs and interpreter-only command line return safely
+        # Oversized KERN_PROCARGS2 size (> 262_144) must NOT trigger a second query
+        oversized_calls: list[int] = []
+
+        def _sysctl_oversized(_mib, _nl, oldp, oldlenp):
+            oversized_calls.append(0 if oldp is None else oldlenp._obj.value)
+            self.assertIsNone(oldp, "oversized KERN_PROCARGS2 must NOT allocate or issue second query")
+            oldlenp._obj.value = 300_000
+            return 0
+
+        with mock.patch.object(ctypes, "CDLL", return_value=_FakeLibSystem(sysctl_impl=_sysctl_oversized)):
+            self.assertIsNone(state_mod._read_darwin_procargs2(224))
+        self.assertEqual(oversized_calls, [0])
+
+        # sysctl ENOMEM growth retry -> succeeds on resized fetch
+        grow_payload = _build_procargs2(staging_script, [staging_script, "--wait-stdin"])
+        grow_state = {"calls": 0}
+
+        def _sysctl_grow(_mib, _nl, oldp, oldlenp):
+            grow_state["calls"] += 1
+            if oldp is None:
+                oldlenp._obj.value = 8 if grow_state["calls"] == 1 else len(grow_payload)
+                return 0
+            if oldlenp._obj.value < len(grow_payload):
+                return -1
+            ctypes.memmove(ctypes.addressof(oldp), grow_payload, len(grow_payload))
+            oldlenp._obj.value = len(grow_payload)
+            return 0
+
+        with mock.patch.object(ctypes, "CDLL", return_value=_FakeLibSystem(sysctl_impl=_sysctl_grow)):
+            self.assertEqual(state_mod._read_darwin_procargs2(224), [staging_script, "--wait-stdin"])
+        self.assertEqual(grow_state["calls"], 4)
+
+        # sysctl edge failures: short out_size, oversized out_size, re-probe failure, non-growing retry, and retry exhaustion
+        def _sysctl_short_out(_mib, _nl, oldp, oldlenp):
+            if oldp is None:
+                oldlenp._obj.value = 32
+                return 0
+            oldlenp._obj.value = 2
+            return 0
+
+        def _sysctl_oversized_out(_mib, _nl, oldp, oldlenp):
+            if oldp is None:
+                oldlenp._obj.value = 32
+                return 0
+            oldlenp._obj.value = 999
+            return 0
+
+        reprobe_fail_n = {"n": 0}
+
+        def _sysctl_reprobe_fail(_mib, _nl, oldp, oldlenp):
+            reprobe_fail_n["n"] += 1
+            if reprobe_fail_n["n"] == 1:
+                oldlenp._obj.value = 16
+                return 0
+            return -1
+
+        def _sysctl_non_growing(_mib, _nl, oldp, oldlenp):
+            if oldp is None:
+                oldlenp._obj.value = 16
+                return 0
+            return -1
+
+        exhaust_sz = {"sz": 16}
+
+        def _sysctl_always_grow(_mib, _nl, oldp, oldlenp):
+            if oldp is None:
+                exhaust_sz["sz"] += 16
+                oldlenp._obj.value = exhaust_sz["sz"]
+                return 0
+            return -1
+
+        for impl in (_sysctl_short_out, _sysctl_oversized_out, _sysctl_reprobe_fail, _sysctl_non_growing, _sysctl_always_grow):
+            with mock.patch.object(ctypes, "CDLL", return_value=_FakeLibSystem(sysctl_impl=impl)):
+                self.assertIsNone(state_mod._read_darwin_procargs2(224))
+
+        # 6. Fallback edge cases: ps errors/empty outputs and empty expected_bin_path
         with (
             mock.patch.object(state_mod.sys, "platform", "darwin"),
             mock.patch.object(ctypes, "CDLL", side_effect=OSError("no libSystem")),
@@ -2310,22 +2499,22 @@ class PluginPyTests(unittest.TestCase):
 
         with (
             mock.patch.object(state_mod.sys, "platform", "darwin"),
-            mock.patch.object(ctypes, "CDLL", return_value=_FakeLibSystem(b"/usr/bin/python3")),
+            mock.patch.object(ctypes, "CDLL", return_value=_FakeLibSystem(pidpath_bytes=b"/usr/bin/python3")),
             mock.patch.object(
                 state_mod.subprocess,
                 "run",
                 side_effect=[
                     mock.Mock(returncode=0, stdout="/usr/bin/python3\n"),
-                    mock.Mock(returncode=0, stdout="/Library/Python/python3\n"),
                     mock.Mock(returncode=1, stdout=""),
                 ],
             ),
         ):
-            self.assertEqual(state_mod._read_pid_cmdline(224), ["/usr/bin/python3"])
-            self.assertEqual(state_mod._read_pid_cmdline(224), ["/usr/bin/python3"])
-            self.assertEqual(state_mod._read_pid_cmdline(224), ["/usr/bin/python3"])
+            self.assertEqual(state_mod._read_pid_cmdline(224, expected_bin_path=staging_script), ["/usr/bin/python3"])
+            self.assertEqual(state_mod._read_pid_cmdline(224, expected_bin_path=staging_script), ["/usr/bin/python3"])
 
-        self.assertIsNone(state_mod._parse_darwin_command_line("   "))
+        self.assertIsNone(state_mod._match_darwin_anchored_command("   ", exe_path=None, expected_bin_path=spaced_bin))
+        self.assertIsNone(state_mod._match_darwin_anchored_command(spaced_bin, exe_path=None, expected_bin_path=""))
+        self.assertFalse(state_mod._starts_with_path_token(spaced_bin, ""))
 
 
     def test_devices_and_revoke_pop_refresh_without_mutating_config(self) -> None:

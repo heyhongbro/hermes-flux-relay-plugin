@@ -7,8 +7,8 @@ import ipaddress
 import json
 import logging
 import os
+import posixpath
 import secrets
-import shlex
 import signal
 import socket
 import subprocess
@@ -1167,21 +1167,75 @@ def _read_win32_pid_cmdline(pid: int) -> Optional[List[str]]:
         kernel32.CloseHandle(handle)
 
 
-def _find_darwin_arg_boundary(text: str) -> int:
-    """Return index of first space introducing a flag (' -') or absolute path (' /'), or -1."""
-    best = -1
-    for marker in (" -", " /"):
-        pos = text.find(marker, 1)
-        if pos != -1 and (best == -1 or pos < best):
-            best = pos
-    return best
+def _parse_darwin_procargs2(raw: bytes) -> Optional[List[str]]:
+    """Parse Darwin sysctl KERN_PROCARGS2 payload into [exec_path, *argv[1:]] (or argv)."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 4:
+        return None
+    argc = int.from_bytes(raw[:4], byteorder=sys.byteorder, signed=True)
+    if argc < 1 or argc > 4096:
+        return None
+    exec_end = raw.find(b"\x00", 4)
+    if exec_end == -1:
+        return None
+    exec_path = raw[4:exec_end].decode("utf-8", errors="ignore")
+    pos = exec_end
+    n = len(raw)
+    while pos < n and raw[pos] == 0:
+        pos += 1
+    argv: List[str] = []
+    for _ in range(argc):
+        if pos >= n:
+            return None
+        arg_end = raw.find(b"\x00", pos)
+        if arg_end == -1:
+            return None
+        argv.append(raw[pos:arg_end].decode("utf-8", errors="ignore"))
+        pos = arg_end + 1
+    result = [exec_path, *argv[1:]] if exec_path else argv
+    return result if result[0] else None
 
 
-def _split_posix_args(text: str) -> List[str]:
+def _read_darwin_procargs2(pid: int) -> Optional[List[str]]:
+    """Read exact NUL-delimited Darwin exec_path and argv via sysctl(KERN_PROCARGS2)."""
+    import ctypes
+
     try:
-        return shlex.split(text)
-    except ValueError:
-        return text.split()
+        libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        sysctl_fn = libsystem.sysctl
+        sysctl_fn.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        sysctl_fn.restype = ctypes.c_int
+    except Exception:  # noqa: BLE001
+        return None
+
+    mib = (ctypes.c_int * 3)(1, 49, int(pid))  # CTL_KERN=1, KERN_PROCARGS2=49
+    size = ctypes.c_size_t(0)
+    if int(sysctl_fn(mib, 3, None, ctypes.byref(size), None, 0)) != 0:
+        return None
+    cap = 262_144
+    if size.value < 4 or size.value > cap:
+        return None
+    for _ in range(3):
+        alloc_size = int(size.value)
+        buf = ctypes.create_string_buffer(alloc_size)
+        out_size = ctypes.c_size_t(alloc_size)
+        if int(sysctl_fn(mib, 3, buf, ctypes.byref(out_size), None, 0)) == 0:
+            if 4 <= out_size.value <= alloc_size:
+                return _parse_darwin_procargs2(buf.raw[: out_size.value])
+            return None
+        next_size = ctypes.c_size_t(0)
+        if int(sysctl_fn(mib, 3, None, ctypes.byref(next_size), None, 0)) != 0:
+            return None
+        if not (alloc_size < next_size.value <= cap):
+            return None
+        size = next_size
+    return None
 
 
 def _read_darwin_proc_pidpath(pid: int) -> Optional[str]:
@@ -1220,53 +1274,75 @@ def _run_darwin_ps(pid: int, field: str) -> Optional[str]:
     return out or None
 
 
-def _parse_darwin_command_line(cmd_line: str, *, exe_path: Optional[str] = None) -> Optional[List[str]]:
-    """Parse Darwin `ps -o command=` without splitting space-containing executable or script paths."""
-    raw = str(cmd_line or "").strip()
+def _starts_with_path_token(text: str, candidate: str) -> bool:
+    if not candidate or not text.startswith(candidate):
+        return False
+    return len(text) == len(candidate) or text[len(candidate)] in (" ", "\t")
+
+
+def _expected_darwin_paths(expected_bin_path: str) -> tuple[str, ...]:
+    raw = str(expected_bin_path or "").strip()
     if not raw:
+        return ()
+    norm = posixpath.normpath(raw)
+    return (raw,) if norm == raw else (raw, norm)
+
+
+def _match_darwin_anchored_command(
+    raw_command: str,
+    *,
+    exe_path: Optional[str],
+    expected_bin_path: str,
+) -> Optional[List[str]]:
+    """Strictly anchored Darwin `ps -o command=` fallback (never scans forward for delimiters)."""
+    raw = str(raw_command or "").strip()
+    candidates = _expected_darwin_paths(expected_bin_path)
+    if not raw or not candidates:
         return [exe_path] if exe_path else None
 
-    if exe_path:
-        if raw == exe_path:
-            return [exe_path]
-        if raw.startswith(exe_path + " "):
-            rest = raw[len(exe_path) + 1 :].lstrip()
-        else:
-            cut = _find_darwin_arg_boundary(raw)
-            rest = raw[cut + 1 :].lstrip() if cut != -1 else ""
-        if not rest:
-            return [exe_path]
-        if rest.startswith("-"):
-            return [exe_path, *_split_posix_args(rest)]
-        script_cut = _find_darwin_arg_boundary(rest)
-        if script_cut == -1:
-            return [exe_path, rest]
-        return [exe_path, rest[:script_cut], *_split_posix_args(rest[script_cut + 1 :])]
+    expected_clean = expected_bin_path.strip()
+    if not exe_path:
+        for cand in candidates:
+            if _starts_with_path_token(raw, cand):
+                return [expected_clean]
 
-    cut = _find_darwin_arg_boundary(raw)
-    if cut == -1:
-        return [raw]
-    head = raw[:cut]
-    rest = raw[cut + 1 :].lstrip()
-    if _is_script_interpreter(_exec_basename(head)):
-        return _parse_darwin_command_line(f"{head} {rest}", exe_path=head)
-    return [head, *_split_posix_args(rest)]
+    interp_token = ""
+    rest = ""
+    if exe_path and _starts_with_path_token(raw, exe_path):
+        interp_token = exe_path
+        rest = raw[len(exe_path) :].lstrip(" \t")
+    else:
+        parts = raw.split(None, 1)
+        if _is_script_interpreter(_exec_basename(parts[0])):
+            interp_token = parts[0]
+            rest = parts[1].lstrip(" \t") if len(parts) > 1 else ""
+
+    if interp_token and rest:
+        for cand in candidates:
+            if _starts_with_path_token(rest, cand):
+                return [interp_token, expected_clean]
+
+    return [exe_path] if exe_path else None
 
 
-def _read_darwin_pid_cmdline(pid: int) -> Optional[List[str]]:
+def _read_darwin_pid_cmdline(pid: int, *, expected_bin_path: str = "") -> Optional[List[str]]:
+    procargs = _read_darwin_procargs2(pid)
+    if procargs:
+        return procargs
     exe_path = _read_darwin_proc_pidpath(pid) or _run_darwin_ps(pid, "comm")
-    if exe_path:
-        if not _is_script_interpreter(_exec_basename(exe_path)):
-            return [exe_path]
-        cmd_line = _run_darwin_ps(pid, "command")
-        return _parse_darwin_command_line(cmd_line or "", exe_path=exe_path)
+    if exe_path and not _is_script_interpreter(_exec_basename(exe_path)):
+        return [exe_path]
     cmd_line = _run_darwin_ps(pid, "command")
     if not cmd_line:
-        return None
-    return _parse_darwin_command_line(cmd_line)
+        return [exe_path] if exe_path else None
+    return _match_darwin_anchored_command(
+        cmd_line,
+        exe_path=exe_path,
+        expected_bin_path=expected_bin_path,
+    )
 
 
-def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
+def _read_pid_cmdline(pid: int, *, expected_bin_path: str = "") -> Optional[List[str]]:
     if sys.platform.startswith("linux"):
         proc_dir = Path("/proc")
         cmdline_path = proc_dir / str(pid) / "cmdline"
@@ -1279,7 +1355,7 @@ def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
         args = [arg.decode("utf-8", errors="ignore") for arg in raw.split(b"\x00") if arg]
         return args or None
     if sys.platform == "darwin":
-        return _read_darwin_pid_cmdline(pid)
+        return _read_darwin_pid_cmdline(pid, expected_bin_path=expected_bin_path)
     if os.name == "nt":
         native_argv = _read_win32_pid_cmdline(pid)
         if native_argv:
@@ -1371,7 +1447,8 @@ def _is_sidecar_executable_name(name: str) -> bool:
 def _pid_matches_sidecar(pid: int, recorded_bin: Optional[str] = None) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
         return False
-    argv = _read_pid_cmdline(pid)
+    rec_raw = str(recorded_bin or "").strip()
+    argv = _read_pid_cmdline(pid, expected_bin_path=rec_raw)
     if not argv:
         return False
 
@@ -1379,7 +1456,6 @@ def _pid_matches_sidecar(pid: int, recorded_bin: Optional[str] = None) -> bool:
     exe_norm = _normalize_exec_path(exe_raw)
     exe_name = _exec_basename(exe_raw)
 
-    rec_raw = str(recorded_bin or "").strip()
     rec_norm = _normalize_exec_path(rec_raw) if rec_raw else ""
     rec_name = _exec_basename(rec_raw) if rec_raw else ""
     has_specific_recorded = bool(rec_name and rec_name not in _GENERIC_EXECUTABLES)
