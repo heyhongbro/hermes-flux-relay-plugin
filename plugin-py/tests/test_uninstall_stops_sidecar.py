@@ -262,6 +262,7 @@ class TestUninstallStopsSidecar(unittest.TestCase):
             seq = [False, True, False, False]
             after_seq = False
             checkpoints = [threading.Event() for _ in range(4)]
+            allow_fourth_check = threading.Event()
 
             def _controlled_exists(self_path: Path) -> bool:
                 nonlocal checks_seen
@@ -270,7 +271,10 @@ class TestUninstallStopsSidecar(unittest.TestCase):
                         idx = checks_seen
                         checks_seen += 1
                     val = seq[idx] if idx < len(seq) else after_seq
-                    if idx < len(checkpoints):
+                    if idx == 3:
+                        checkpoints[3].set()
+                        allow_fourth_check.wait(timeout=5.0)
+                    elif idx < len(checkpoints):
                         checkpoints[idx].set()
                     return val
                 return orig_exists(self_path)
@@ -295,14 +299,15 @@ class TestUninstallStopsSidecar(unittest.TestCase):
                     watch_started.set()
                     mgr.start_config_watcher(0.01)
 
-                    # Wait through miss1 -> restore -> miss2: must STILL be running (proves debounce + reset)
-                    self.assertTrue(checkpoints[2].wait(timeout=2.0), "watcher did not reach 3rd check")
-                    time.sleep(0.005)
+                    # Reaching the 4th check proves miss1 -> present (reset) -> miss2 all completed
+                    # without stopping the sidecar; hold the 4th check behind a barrier so OS timer
+                    # jitter cannot deliver miss3 before these assertions run.
+                    self.assertTrue(checkpoints[3].wait(timeout=2.0), "watcher did not advance past 3rd check")
                     self.assertTrue(mgr.is_running(), "single miss after reset must NOT stop sidecar")
                     self.assertFalse(mgr.stopped)
 
-                    # Wait for miss3 (2nd consecutive miss): must stop, clear pid, and halt without respawn
-                    self.assertTrue(checkpoints[3].wait(timeout=2.0), "watcher did not reach 4th check")
+                    # Release miss3 (2nd consecutive miss): must stop, clear pid, and halt without respawn
+                    allow_fourth_check.set()
                     deadline = time.monotonic() + 1.5
                     while time.monotonic() < deadline and (
                         not mgr.stopped or read_sidecar_pid_record(state_dir) is not None
@@ -315,6 +320,7 @@ class TestUninstallStopsSidecar(unittest.TestCase):
                     self.assertIsNone(read_sidecar_pid_record(state_dir))
                     self.assertEqual(len(spawned), 1, "must NOT respawn sidecar after uninstall")
             finally:
+                allow_fourth_check.set()
                 mgr.on_gateway_shutdown()
 
     def test_standby_and_discovery_deferred_startup_latch_manifest_and_never_spawn_after_uninstall(self) -> None:
