@@ -1034,6 +1034,87 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
+def _split_windows_cmdline(cmdline: str) -> Optional[List[str]]:
+    text = str(cmdline or "").strip()
+    if not text:
+        return None
+    lex = shlex.shlex(text, posix=False)
+    lex.quotes = '"'
+    lex.commenters = ""
+    lex.whitespace_split = True
+    try:
+        tokens = list(lex)
+    except ValueError:
+        return None
+    parsed = [tok.strip('"') for tok in tokens if tok.strip('"')]
+    return parsed or None
+
+
+def _read_win32_pid_cmdline(pid: int) -> Optional[List[str]]:
+    """Read full Windows process argv via NtQueryInformationProcess(ProcessCommandLineInformation)."""
+    import ctypes
+
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
+    try:
+        kernel32 = win_dll("kernel32", use_last_error=True)
+        ntdll = win_dll("ntdll", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        ntdll.NtQueryInformationProcess.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        ntdll.NtQueryInformationProcess.restype = ctypes.c_uint32
+    except Exception:  # noqa: BLE001
+        return None
+
+    class _UnicodeString(ctypes.Structure):
+        _fields_ = [
+            ("Length", ctypes.c_uint16),
+            ("MaximumLength", ctypes.c_uint16),
+            ("Buffer", ctypes.c_void_p),
+        ]
+
+    handle = kernel32.OpenProcess(0x1000, 0, int(pid))
+    if not handle:
+        return None
+    try:
+        buf_size = 512
+        for _ in range(4):
+            buf = ctypes.create_string_buffer(buf_size)
+            ret_len = ctypes.c_uint32(0)
+            status = int(
+                ntdll.NtQueryInformationProcess(
+                    handle,
+                    60,
+                    ctypes.byref(buf),
+                    buf_size,
+                    ctypes.byref(ret_len),
+                )
+            ) & 0xFFFFFFFF
+            if status == 0:
+                us = _UnicodeString.from_buffer_copy(buf)
+                offset = int(us.Buffer or 0) - ctypes.addressof(buf)
+                if not us.Buffer or us.Length == 0 or offset < 0 or offset + us.Length > buf_size:
+                    return None
+                raw_cmdline = bytes(buf[offset : offset + us.Length]).decode("utf-16-le", errors="ignore")
+                return _split_windows_cmdline(raw_cmdline)
+            if status in (0xC0000004, 0xC0000023, 0x80000005) and buf_size < ret_len.value <= 262_144:
+                buf_size = int(ret_len.value) + 64
+                continue
+            return None
+        return None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
     if sys.platform.startswith("linux"):
         proc_dir = Path("/proc")
@@ -1060,6 +1141,9 @@ def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
     if os.name == "nt":
+        native_argv = _read_win32_pid_cmdline(pid)
+        if native_argv:
+            return native_argv
         try:
             ps_res = subprocess.run(
                 [
@@ -1073,9 +1157,8 @@ def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
                 text=True,
                 timeout=3.0,
             )
-            cmdline = (ps_res.stdout or "").strip()
-            if ps_res.returncode == 0 and cmdline:
-                parsed = [tok.strip('"') for tok in shlex.split(cmdline, posix=False) if tok.strip('"')]
+            if ps_res.returncode == 0:
+                parsed = _split_windows_cmdline(ps_res.stdout or "")
                 if parsed:
                     return parsed
         except (OSError, subprocess.SubprocessError, ValueError):
