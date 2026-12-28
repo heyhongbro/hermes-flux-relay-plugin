@@ -1734,6 +1734,167 @@ class PluginPyTests(unittest.TestCase):
             self.assertTrue(state_mod._pid_matches_sidecar(222, "C:\\Python312\\python.exe"))
             self.assertEqual(run_mock.call_count, 2)
 
+    def test_windows_handover_and_native_win32_cmdline_without_powershell(self) -> None:
+        import ctypes
+        from hermes_flux_relay import state as state_mod
+
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                sdir = Path(tmp) / "relay"
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(60)", "hermes-flux-relay-sidecar"]
+                )
+                try:
+                    state_mod.write_sidecar_pid_record(
+                        sdir,
+                        pid=proc.pid,
+                        bin_path=str(Path(tmp) / "hermes-flux-relay-sidecar"),
+                        instance_id="inst_win_native",
+                    )
+
+                    def _ps_timeout(cmd, *args, **kwargs):
+                        if cmd and str(cmd[0]).lower() == "powershell":
+                            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 3.0))
+                        return mock.Mock(returncode=0, stdout='"python.exe","123","Console","1","10,000 K"\r\n')
+
+                    with mock.patch.object(state_mod.subprocess, "run", side_effect=_ps_timeout) as run_mock:
+                        killed = state_mod.terminate_existing_sidecar(sdir)
+                    self.assertEqual(killed, proc.pid, "native Win32 handover must terminate sidecar even if PowerShell times out")
+                    self.assertIsNotNone(proc.wait(timeout=4))
+                    self.assertIsNone(state_mod.read_sidecar_pid_record(sdir))
+                    self.assertEqual(run_mock.call_count, 0, "native Win32 lookup must not spawn powershell/tasklist")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2)
+
+        # Cross-platform verification of Win32 NtQueryInformationProcess path, buffer resize,
+        # quote/apostrophe/hash parsing, error handling, and fallback behavior.
+        class _FakeUnicodeString(ctypes.Structure):
+            _fields_ = [
+                ("Length", ctypes.c_uint16),
+                ("MaximumLength", ctypes.c_uint16),
+                ("Buffer", ctypes.c_void_p),
+            ]
+
+        class _FakeFn:
+            def __init__(self, impl):
+                self._impl = impl
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._impl(*args)
+
+        def _make_win_dll(open_handle, query_impl, close_log):
+            def _factory(name, **_kwargs):
+                dll = mock.Mock()
+                if name == "kernel32":
+                    dll.OpenProcess = _FakeFn(lambda _acc, _inh, _pid: open_handle)
+                    dll.CloseHandle = _FakeFn(lambda h: close_log.append(h) or 1)
+                elif name == "ntdll":
+                    dll.NtQueryInformationProcess = _FakeFn(query_impl)
+                return dll
+
+            return _factory
+
+        # 1. Buffer resize (STATUS_INFO_LENGTH_MISMATCH) -> success with apostrophe, spaces, '#', and >512B UTF-16LE
+        long_pad = "x" * 300
+        cmd_str = (
+            '"C:\\Users\\O\'Brien #1\\Python312\\python.exe" '
+            f'-c "import time; # {long_pad}\ntime.sleep(60)" "" hermes-flux-relay-sidecar'
+        )
+        encoded = cmd_str.encode("utf-16-le")
+        query_calls = {"n": 0}
+
+        def _resize_then_ok(_handle, _cls, buf_ref, buf_len, ret_len_ref):
+            query_calls["n"] += 1
+            needed = ctypes.sizeof(_FakeUnicodeString) + len(encoded) + 2
+            ret_len_ref._obj.value = needed
+            if buf_len < needed:
+                return 0xC0000004  # STATUS_INFO_LENGTH_MISMATCH
+            buf = buf_ref._obj
+            offset = ctypes.sizeof(_FakeUnicodeString)
+            us = _FakeUnicodeString(len(encoded), len(encoded) + 2, ctypes.addressof(buf) + offset)
+            ctypes.memmove(ctypes.addressof(buf), ctypes.byref(us), ctypes.sizeof(us))
+            ctypes.memmove(ctypes.addressof(buf) + offset, encoded, len(encoded))
+            return 0
+
+        closed: list[int] = []
+        with (
+            mock.patch.object(state_mod.sys, "platform", "win32"),
+            mock.patch.object(state_mod.os, "name", "nt"),
+            mock.patch.object(state_mod.os, "getpid", return_value=111),
+            mock.patch.object(ctypes, "WinDLL", _make_win_dll(0x1234, _resize_then_ok, closed), create=True),
+            mock.patch.object(state_mod.subprocess, "run", side_effect=AssertionError("must not shell out")) as run_mock,
+        ):
+            argv = state_mod._read_pid_cmdline(224)
+            self.assertIsNotNone(argv)
+            self.assertEqual(argv[0], "C:\\Users\\O'Brien #1\\Python312\\python.exe")
+            self.assertIn("hermes-flux-relay-sidecar", argv)
+            self.assertTrue(state_mod._pid_matches_sidecar(224, "C:\\bin\\hermes-flux-relay-sidecar.exe"))
+            self.assertEqual(run_mock.call_count, 0)
+            self.assertEqual(closed, [0x1234, 0x1234])
+
+        # 2. Failure/edge branches fall back cleanly and always close opened handles
+        for label, open_h, q_impl in [
+            ("open_failed", 0, lambda *a: 0),
+            ("access_denied", 0x2001, lambda *a: 0xC0000022),
+            ("always_resize", 0x2002, lambda _h, _c, _b, bl, rl: (setattr(rl._obj, "value", bl + 128) or 0xC0000004)),
+            ("empty_unicode_string", 0x2003, lambda *a: 0),
+        ]:
+            close_hits: list[int] = []
+            with (
+                mock.patch.object(state_mod.sys, "platform", "win32"),
+                mock.patch.object(state_mod.os, "name", "nt"),
+                mock.patch.object(ctypes, "WinDLL", _make_win_dll(open_h, q_impl, close_hits), create=True),
+                mock.patch.object(
+                    state_mod.subprocess,
+                    "run",
+                    side_effect=[
+                        mock.Mock(returncode=1, stdout=""),
+                        mock.Mock(returncode=0, stdout='"hermes-flux-relay-sidecar.exe","224"\r\n'),
+                    ],
+                ),
+            ):
+                argv_fb = state_mod._read_pid_cmdline(224)
+                self.assertEqual(argv_fb, ["hermes-flux-relay-sidecar.exe"], label)
+                self.assertEqual(close_hits, [open_h] if open_h else [], label)
+
+        # 3. Missing or failing WinDLL + malformed/empty PowerShell stdout fall back without crashing
+        for dll_val in [None, mock.Mock(side_effect=OSError("dll unavailable"))]:
+            with (
+                mock.patch.object(state_mod.sys, "platform", "win32"),
+                mock.patch.object(state_mod.os, "name", "nt"),
+                mock.patch.object(ctypes, "WinDLL", dll_val, create=True),
+                mock.patch.object(
+                    state_mod.subprocess,
+                    "run",
+                    side_effect=[
+                        mock.Mock(returncode=0, stdout='"unterminated quote'),
+                        mock.Mock(returncode=0, stdout="INFO: No tasks are running\r\n"),
+                    ],
+                ),
+            ):
+                self.assertIsNone(state_mod._read_pid_cmdline(224))
+
+        # 4. Empty / blank / quote-only command line returns None
+        for blank_out in ["   \r\n", '   ""   \r\n']:
+            with (
+                mock.patch.object(state_mod.sys, "platform", "win32"),
+                mock.patch.object(state_mod.os, "name", "nt"),
+                mock.patch.object(ctypes, "WinDLL", None, create=True),
+                mock.patch.object(
+                    state_mod.subprocess,
+                    "run",
+                    side_effect=[
+                        mock.Mock(returncode=0, stdout=blank_out),
+                        mock.Mock(returncode=1, stdout=""),
+                    ],
+                ),
+            ):
+                self.assertIsNone(state_mod._read_pid_cmdline(224))
+
 
     def test_devices_and_revoke_pop_refresh_without_mutating_config(self) -> None:
         import urllib.error
