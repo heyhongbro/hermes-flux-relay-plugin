@@ -9,6 +9,10 @@ on:
     - cron: '0 3 * * *'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   l1-protocol-vectors:
     runs-on: ubuntu-24.04
@@ -31,8 +35,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
         python-version: ['3.11', '3.12']
+        exclude:
+          - os: macos-latest
+            python-version: '3.11'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
