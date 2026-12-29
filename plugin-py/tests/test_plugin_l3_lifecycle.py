@@ -1112,7 +1112,13 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                 state_dir = tmp_path / "relay"
                 state_dir.mkdir(parents=True, exist_ok=True)
                 fake_bin = tmp_path / "hermes-flux-relay-sidecar"
-                fake_bin.write_text("#!/bin/sh\nsleep 60\n", encoding="utf-8")
+                fake_bin.write_text(
+                    "import sys, time\n"
+                    "if '--wait-stdin' in sys.argv:\n"
+                    "    sys.stdin.read()\n"
+                    "time.sleep(60)\n",
+                    encoding="utf-8",
+                )
                 (state_dir / "config.json").write_text(
                     json.dumps(
                         {
@@ -1131,9 +1137,7 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-                old_proc = subprocess.Popen(
-                    [sys.executable, "-c", "import time; time.sleep(60)", "hermes-flux-relay-sidecar"]
-                )
+                old_proc = subprocess.Popen([sys.executable, str(fake_bin)])
                 real_procs.append(old_proc)
                 write_sidecar_pid_record(
                     state_dir,
@@ -1144,7 +1148,7 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
 
                 def _spawn_new(_cmd, env=None, stdin=None, stderr=None):
                     p = subprocess.Popen(
-                        [sys.executable, "-c", "import sys, time; sys.stdin.read(); time.sleep(60)", "hermes-flux-relay-sidecar"],
+                        [sys.executable, str(fake_bin), "--wait-stdin"],
                         env=env,
                         stdin=stdin,
                         stderr=stderr,

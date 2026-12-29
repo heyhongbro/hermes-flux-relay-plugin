@@ -7,8 +7,9 @@ import ipaddress
 import json
 import logging
 import os
+import posixpath
+import re
 import secrets
-import shlex
 import signal
 import socket
 import subprocess
@@ -1034,7 +1035,332 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
-def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
+def _split_windows_cmdline(cmdline: str) -> Optional[List[str]]:
+    """Parse a Windows command line per Microsoft C runtime / CommandLineToArgvW rules."""
+    text = str(cmdline or "").strip("\r\n")
+    n = len(text)
+    i = 0
+    while i < n and text[i] in (" ", "\t"):
+        i += 1
+    if i >= n:
+        return None
+
+    # argv[0]: quotes delimit the executable path without backslash escaping.
+    if text[i] == '"':
+        i += 1
+        start = i
+        while i < n and text[i] != '"':
+            i += 1
+        argv0 = text[start:i]
+        if i < n:
+            i += 1
+    else:
+        start = i
+        while i < n and text[i] not in (" ", "\t"):
+            i += 1
+        argv0 = text[start:i]
+
+    if not argv0:
+        return None
+
+    args: List[str] = [argv0]
+    while i < n:
+        while i < n and text[i] in (" ", "\t"):
+            i += 1
+        if i >= n:
+            break
+        cur: List[str] = []
+        in_quotes = False
+        while i < n:
+            ch = text[i]
+            if not in_quotes and ch in (" ", "\t"):
+                break
+            if ch == "\\":
+                bs = 0
+                while i + bs < n and text[i + bs] == "\\":
+                    bs += 1
+                if i + bs < n and text[i + bs] == '"':
+                    cur.append("\\" * (bs // 2))
+                    if bs % 2 == 1:
+                        cur.append('"')
+                        i += bs + 1
+                    else:
+                        i += bs
+                else:
+                    cur.append("\\" * bs)
+                    i += bs
+            elif ch == '"':
+                if in_quotes and i + 1 < n and text[i + 1] == '"':
+                    cur.append('"')
+                    i += 2
+                else:
+                    in_quotes = not in_quotes
+                    i += 1
+            else:
+                cur.append(ch)
+                i += 1
+        args.append("".join(cur))
+    return args
+
+
+def _read_win32_pid_cmdline(pid: int) -> Optional[List[str]]:
+    """Read full Windows process argv via NtQueryInformationProcess(ProcessCommandLineInformation)."""
+    import ctypes
+
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
+    try:
+        kernel32 = win_dll("kernel32", use_last_error=True)
+        ntdll = win_dll("ntdll", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        ntdll.NtQueryInformationProcess.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        ntdll.NtQueryInformationProcess.restype = ctypes.c_uint32
+    except Exception:  # noqa: BLE001
+        return None
+
+    class _UnicodeString(ctypes.Structure):
+        _fields_ = [
+            ("Length", ctypes.c_uint16),
+            ("MaximumLength", ctypes.c_uint16),
+            ("Buffer", ctypes.c_void_p),
+        ]
+
+    handle = kernel32.OpenProcess(0x1000, 0, int(pid))
+    if not handle:
+        return None
+    try:
+        buf_size = 512
+        for _ in range(4):
+            buf = ctypes.create_string_buffer(buf_size)
+            ret_len = ctypes.c_uint32(0)
+            status = int(
+                ntdll.NtQueryInformationProcess(
+                    handle,
+                    60,
+                    ctypes.byref(buf),
+                    buf_size,
+                    ctypes.byref(ret_len),
+                )
+            ) & 0xFFFFFFFF
+            if status == 0:
+                us = _UnicodeString.from_buffer_copy(buf)
+                offset = int(us.Buffer or 0) - ctypes.addressof(buf)
+                if not us.Buffer or us.Length == 0 or offset < 0 or offset + us.Length > buf_size:
+                    return None
+                raw_cmdline = bytes(buf[offset : offset + us.Length]).decode("utf-16-le", errors="ignore")
+                return _split_windows_cmdline(raw_cmdline)
+            if status in (0xC0000004, 0xC0000023, 0x80000005) and buf_size < ret_len.value <= 262_144:
+                buf_size = int(ret_len.value) + 64
+                continue
+            return None
+        return None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _parse_darwin_procargs2(raw: bytes) -> Optional[List[str]]:
+    """Parse Darwin sysctl KERN_PROCARGS2 payload into [exec_path, *argv[1:]] (or argv)."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 4:
+        return None
+    argc = int.from_bytes(raw[:4], byteorder=sys.byteorder, signed=True)
+    if argc < 1 or argc > 4096:
+        return None
+    exec_end = raw.find(b"\x00", 4)
+    if exec_end == -1:
+        return None
+    exec_path = raw[4:exec_end].decode("utf-8", errors="ignore")
+    pos = exec_end
+    n = len(raw)
+    while pos < n and raw[pos] == 0:
+        pos += 1
+    argv: List[str] = []
+    for _ in range(argc):
+        if pos >= n:
+            return None
+        arg_end = raw.find(b"\x00", pos)
+        if arg_end == -1:
+            return None
+        argv.append(raw[pos:arg_end].decode("utf-8", errors="ignore"))
+        pos = arg_end + 1
+    result = [exec_path, *argv[1:]] if exec_path else argv
+    return result if result[0] else None
+
+
+def _read_darwin_procargs2(pid: int) -> Optional[List[str]]:
+    """Read exact NUL-delimited Darwin exec_path and argv via sysctl(KERN_PROCARGS2)."""
+    import ctypes
+
+    try:
+        libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        sysctl_fn = libsystem.sysctl
+        sysctl_fn.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        sysctl_fn.restype = ctypes.c_int
+    except Exception:  # noqa: BLE001
+        return None
+
+    mib = (ctypes.c_int * 3)(1, 49, int(pid))  # CTL_KERN=1, KERN_PROCARGS2=49
+    size = ctypes.c_size_t(0)
+    if int(sysctl_fn(mib, 3, None, ctypes.byref(size), None, 0)) != 0:
+        return None
+    cap = 262_144
+    if size.value < 4 or size.value > cap:
+        return None
+    for _ in range(3):
+        alloc_size = int(size.value)
+        buf = ctypes.create_string_buffer(alloc_size)
+        out_size = ctypes.c_size_t(alloc_size)
+        if int(sysctl_fn(mib, 3, buf, ctypes.byref(out_size), None, 0)) == 0:
+            if 4 <= out_size.value <= alloc_size:
+                return _parse_darwin_procargs2(buf.raw[: out_size.value])
+            return None
+        next_size = ctypes.c_size_t(0)
+        if int(sysctl_fn(mib, 3, None, ctypes.byref(next_size), None, 0)) != 0:
+            return None
+        if not (alloc_size < next_size.value <= cap):
+            return None
+        size = next_size
+    return None
+
+
+def _read_darwin_proc_pidpath(pid: int) -> Optional[str]:
+    """Read intact macOS executable path via libSystem proc_pidpath (preserves spaces)."""
+    import ctypes
+
+    try:
+        libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        proc_pidpath = libsystem.proc_pidpath
+        proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        proc_pidpath.restype = ctypes.c_int
+    except Exception:  # noqa: BLE001
+        return None
+    buf_size = 4096
+    buf = ctypes.create_string_buffer(buf_size)
+    ret = int(proc_pidpath(int(pid), buf, buf_size))
+    if ret <= 0:
+        return None
+    path_str = buf.raw[: min(ret, buf_size)].split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+    return path_str or None
+
+
+def _run_darwin_ps(pid: int, field: str) -> Optional[str]:
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", f"{field}="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    out = (res.stdout or "").strip()
+    return out or None
+
+
+_DARWIN_CLI_FLAG_RE = re.compile(
+    r"^(?:--[A-Za-z0-9][A-Za-z0-9_-]*(?:=[^ \t]*)?|-[A-Za-z])(?:[ \t]|$)"
+)
+
+
+def _starts_with_path_token(text: str, candidate: str) -> bool:
+    if not candidate or not text.startswith(candidate):
+        return False
+    return len(text) == len(candidate) or text[len(candidate)] in (" ", "\t")
+
+
+def _matches_darwin_target_prefix(text: str, candidate: str) -> bool:
+    """Match expected_bin_path in flattened ps text only at EOL or before a strict CLI option flag."""
+    if not candidate or not text.startswith(candidate):
+        return False
+    if len(text) == len(candidate):
+        return True
+    if text[len(candidate)] not in (" ", "\t"):
+        return False
+    tail = text[len(candidate) :].lstrip(" \t")
+    return bool(_DARWIN_CLI_FLAG_RE.match(tail))
+
+
+def _expected_darwin_paths(expected_bin_path: str) -> tuple[str, ...]:
+    raw = str(expected_bin_path or "").strip()
+    if not raw:
+        return ()
+    norm = posixpath.normpath(raw)
+    return (raw,) if norm == raw else (raw, norm)
+
+
+def _match_darwin_anchored_command(
+    raw_command: str,
+    *,
+    exe_path: Optional[str],
+    expected_bin_path: str,
+) -> Optional[List[str]]:
+    """Strictly anchored Darwin `ps -o command=` fallback (never scans forward for delimiters)."""
+    raw = str(raw_command or "").strip()
+    candidates = _expected_darwin_paths(expected_bin_path)
+    if not raw or not candidates:
+        return [exe_path] if exe_path else None
+
+    expected_clean = expected_bin_path.strip()
+    if not exe_path:
+        for cand in candidates:
+            if _matches_darwin_target_prefix(raw, cand):
+                return [expected_clean]
+
+    interp_token = ""
+    rest = ""
+    if exe_path and _starts_with_path_token(raw, exe_path):
+        interp_token = exe_path
+        rest = raw[len(exe_path) :].lstrip(" \t")
+    else:
+        parts = raw.split(None, 1)
+        if _is_script_interpreter(_exec_basename(parts[0])):
+            interp_token = parts[0]
+            rest = parts[1].lstrip(" \t") if len(parts) > 1 else ""
+
+    if interp_token and rest:
+        for cand in candidates:
+            if _matches_darwin_target_prefix(rest, cand):
+                return [interp_token, expected_clean]
+
+    return [exe_path] if exe_path else None
+
+
+def _read_darwin_pid_cmdline(pid: int, *, expected_bin_path: str = "") -> Optional[List[str]]:
+    procargs = _read_darwin_procargs2(pid)
+    if procargs:
+        return procargs
+    exe_path = _read_darwin_proc_pidpath(pid) or _run_darwin_ps(pid, "comm")
+    if exe_path and not _is_script_interpreter(_exec_basename(exe_path)):
+        return [exe_path]
+    cmd_line = _run_darwin_ps(pid, "command")
+    if not cmd_line:
+        return [exe_path] if exe_path else None
+    return _match_darwin_anchored_command(
+        cmd_line,
+        exe_path=exe_path,
+        expected_bin_path=expected_bin_path,
+    )
+
+
+def _read_pid_cmdline(pid: int, *, expected_bin_path: str = "") -> Optional[List[str]]:
     if sys.platform.startswith("linux"):
         proc_dir = Path("/proc")
         cmdline_path = proc_dir / str(pid) / "cmdline"
@@ -1047,19 +1373,11 @@ def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
         args = [arg.decode("utf-8", errors="ignore") for arg in raw.split(b"\x00") if arg]
         return args or None
     if sys.platform == "darwin":
-        try:
-            res = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "command="],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-            )
-            if res.returncode != 0 or not res.stdout.strip():
-                return None
-            return shlex.split(res.stdout.strip())
-        except (OSError, subprocess.SubprocessError, ValueError):
-            return None
+        return _read_darwin_pid_cmdline(pid, expected_bin_path=expected_bin_path)
     if os.name == "nt":
+        native_argv = _read_win32_pid_cmdline(pid)
+        if native_argv:
+            return native_argv
         try:
             ps_res = subprocess.run(
                 [
@@ -1073,9 +1391,8 @@ def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
                 text=True,
                 timeout=3.0,
             )
-            cmdline = (ps_res.stdout or "").strip()
-            if ps_res.returncode == 0 and cmdline:
-                parsed = [tok.strip('"') for tok in shlex.split(cmdline, posix=False) if tok.strip('"')]
+            if ps_res.returncode == 0:
+                parsed = _split_windows_cmdline(ps_res.stdout or "")
                 if parsed:
                     return parsed
         except (OSError, subprocess.SubprocessError, ValueError):
@@ -1099,35 +1416,82 @@ def _read_pid_cmdline(pid: int) -> Optional[List[str]]:
     return None
 
 
+_SCRIPT_INTERPRETER_NAMES = frozenset(
+    {
+        "sh",
+        "bash",
+        "dash",
+        "zsh",
+        "python",
+        "python3",
+        "python.exe",
+        "python3.exe",
+        "pythonw.exe",
+        "py.exe",
+    }
+)
+_GENERIC_EXECUTABLES = _SCRIPT_INTERPRETER_NAMES | frozenset(
+    {"cmd", "cmd.exe", "pwsh", "pwsh.exe", "powershell", "powershell.exe"}
+)
+
+
+def _exec_basename(raw_path: str) -> str:
+    return str(raw_path or "").strip().replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+
+
+def _normalize_exec_path(raw_path: str) -> str:
+    norm = str(raw_path or "").strip().replace("\\", "/").rstrip("/")
+    if os.name == "nt" or (len(norm) >= 2 and norm[1] == ":"):
+        return norm.lower()
+    return norm
+
+
+def _is_script_interpreter(name: str) -> bool:
+    if name in _SCRIPT_INTERPRETER_NAMES:
+        return True
+    stem = name[:-4] if name.endswith(".exe") else name
+    return stem.startswith("python3.") and stem[8:].isdigit()
+
+
+def _is_sidecar_executable_name(name: str) -> bool:
+    if name in ("hermes-flux-relay-sidecar", "hermes-flux-relay-sidecar.exe"):
+        return True
+    if name.startswith("hermes-flux-relay-sidecar-"):
+        _, dot, ext = name.partition(".")
+        return (not dot) or ext == "exe"
+    return False
+
+
 def _pid_matches_sidecar(pid: int, recorded_bin: Optional[str] = None) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
         return False
-    argv = _read_pid_cmdline(pid)
+    rec_raw = str(recorded_bin or "").strip()
+    argv = _read_pid_cmdline(pid, expected_bin_path=rec_raw)
     if not argv:
         return False
-    if any("hermes-flux-relay-sidecar" in arg.lower() for arg in argv):
-        return True
-    if recorded_bin:
-        rec_raw = str(recorded_bin).strip()
-        if rec_raw in argv:
+
+    exe_raw = argv[0]
+    exe_norm = _normalize_exec_path(exe_raw)
+    exe_name = _exec_basename(exe_raw)
+
+    rec_norm = _normalize_exec_path(rec_raw) if rec_raw else ""
+    rec_name = _exec_basename(rec_raw) if rec_raw else ""
+    has_specific_recorded = bool(rec_name and rec_name not in _GENERIC_EXECUTABLES)
+
+    if has_specific_recorded:
+        if exe_norm == rec_norm or exe_name == rec_name or (exe_name and f"{exe_name}.exe" == rec_name):
             return True
-        rec_name = Path(rec_raw).name.lower()
-        generic_names = {
-            "python",
-            "python3",
-            "python.exe",
-            "python3.exe",
-            "sh",
-            "bash",
-            "cmd",
-            "cmd.exe",
-            "pwsh",
-            "powershell",
-        }
-        if rec_name and rec_name not in generic_names:
-            if any(Path(arg).name.lower() == rec_name for arg in argv):
-                return True
-    return False
+        if (
+            _is_script_interpreter(exe_name)
+            and not rec_name.endswith(".exe")
+            and len(argv) >= 2
+            and not argv[1].startswith("-")
+            and _normalize_exec_path(argv[1]) == rec_norm
+        ):
+            return True
+        return False
+
+    return _is_sidecar_executable_name(exe_name)
 
 
 def terminate_existing_sidecar(

@@ -1695,14 +1695,14 @@ class PluginPyTests(unittest.TestCase):
             self.assertEqual(len(found), 2)
 
             state_dir = tmp_path / "relay"
-            proc = subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(30)", "hermes-flux-relay-sidecar"]
-            )
+            fake_bin = tmp_path / "hermes-flux-relay-sidecar"
+            fake_bin.write_text("import time; time.sleep(30)\n", encoding="utf-8")
+            proc = subprocess.Popen([sys.executable, str(fake_bin)])
             try:
                 write_sidecar_pid_record(
                     state_dir,
                     pid=proc.pid,
-                    bin_path="/tmp/hermes-flux-relay-sidecar",
+                    bin_path=str(fake_bin),
                 )
                 buf = io.StringIO()
                 with mock.patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
@@ -1720,7 +1720,7 @@ class PluginPyTests(unittest.TestCase):
     def test_windows_nt_pid_cmdline_resolves_full_argv(self) -> None:
         from hermes_flux_relay import state as state_mod
 
-        fake_stdout = '"C:\\\\Python312\\\\python.exe" -c "import time; time.sleep(60)" hermes-flux-relay-sidecar\r\n'
+        fake_stdout = '"C:\\\\Tools\\\\hermes-flux-relay-sidecar.exe" --mode relay\r\n'
         fake_res = mock.Mock(returncode=0, stdout=fake_stdout)
         with (
             mock.patch.object(state_mod.sys, "platform", "win32"),
@@ -1729,10 +1729,820 @@ class PluginPyTests(unittest.TestCase):
             mock.patch.object(state_mod.subprocess, "run", return_value=fake_res) as run_mock,
         ):
             argv = state_mod._read_pid_cmdline(222)
-            self.assertIsNotNone(argv)
-            self.assertIn("hermes-flux-relay-sidecar", argv)
-            self.assertTrue(state_mod._pid_matches_sidecar(222, "C:\\Python312\\python.exe"))
+            self.assertEqual(argv, ["C:\\\\Tools\\\\hermes-flux-relay-sidecar.exe", "--mode", "relay"])
+            self.assertTrue(
+                state_mod._pid_matches_sidecar(222, "C:\\\\Tools\\\\hermes-flux-relay-sidecar.exe")
+            )
             self.assertEqual(run_mock.call_count, 2)
+
+    def test_windows_handover_and_native_win32_cmdline_without_powershell(self) -> None:
+        import ctypes
+        from hermes_flux_relay import state as state_mod
+
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                sdir = Path(tmp) / "relay"
+                fake_bin = Path(tmp) / "hermes-flux-relay-sidecar"
+                fake_bin.write_text("import time; time.sleep(60)\n", encoding="utf-8")
+                proc = subprocess.Popen([sys.executable, str(fake_bin)])
+                try:
+                    state_mod.write_sidecar_pid_record(
+                        sdir,
+                        pid=proc.pid,
+                        bin_path=str(fake_bin),
+                        instance_id="inst_win_native",
+                    )
+
+                    def _ps_timeout(cmd, *args, **kwargs):
+                        if cmd and str(cmd[0]).lower() == "powershell":
+                            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 3.0))
+                        return mock.Mock(returncode=0, stdout='"python.exe","123","Console","1","10,000 K"\r\n')
+
+                    with mock.patch.object(state_mod.subprocess, "run", side_effect=_ps_timeout) as run_mock:
+                        killed = state_mod.terminate_existing_sidecar(sdir)
+                    self.assertEqual(
+                        killed,
+                        proc.pid,
+                        "native Win32 handover must terminate sidecar even if PowerShell times out",
+                    )
+                    self.assertIsNotNone(proc.wait(timeout=4))
+                    self.assertIsNone(state_mod.read_sidecar_pid_record(sdir))
+                    self.assertEqual(run_mock.call_count, 0, "native Win32 lookup must not spawn powershell/tasklist")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2)
+
+            # Live Windows child exact-argv fidelity against real CreateProcessW / MSVC CRT encoding
+            tricky_args = [
+                "",
+                "C:\\data root\\",
+                'x "y z" end',
+                "'hermes-flux-relay-sidecar",
+                "C:\\Users\\O'Brien #1\\file.txt",
+                'a""b',
+                "x" * 500,
+            ]
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdin.read()", *tricky_args],
+                stdin=subprocess.PIPE,
+            )
+            try:
+                with mock.patch.object(
+                    state_mod.subprocess, "run", side_effect=AssertionError("must not shell out")
+                ) as run_mock:
+                    live_argv = state_mod._read_pid_cmdline(child.pid)
+                self.assertIsNotNone(live_argv)
+                self.assertEqual(live_argv[1:3], ["-c", "import sys; sys.stdin.read()"])
+                self.assertEqual(live_argv[3:], tricky_args)
+                self.assertEqual(run_mock.call_count, 0)
+            finally:
+                if child.stdin is not None:
+                    child.stdin.close()
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=2)
+
+        # Cross-platform MSVC command-line parsing fidelity (exact full argv assertions)
+        self.assertEqual(
+            state_mod._split_windows_cmdline(
+                '  "C:\\Users\\O\'Brien #1\\hermes-flux-relay-sidecar.exe" '
+                '"" "C:\\data root\\\\" "x \\"y z\\" end" "a""b" a\\\\b "c\\\\\\d"   \r\n'
+            ),
+            [
+                "C:\\Users\\O'Brien #1\\hermes-flux-relay-sidecar.exe",
+                "",
+                "C:\\data root\\",
+                'x "y z" end',
+                'a"b',
+                "a\\\\b",
+                "c\\\\\\d",
+            ],
+        )
+        self.assertEqual(
+            state_mod._split_windows_cmdline("C:\\bin\\app.exe 'arg #1'"),
+            ["C:\\bin\\app.exe", "'arg", "#1'"],
+        )
+        self.assertEqual(state_mod._split_windows_cmdline('"C:\\bin\\unclosed.exe'), ["C:\\bin\\unclosed.exe"])
+        self.assertIsNone(state_mod._split_windows_cmdline("   \t\r\n"))
+        self.assertIsNone(state_mod._split_windows_cmdline('"" extra'))
+
+        # Cross-platform verification of Win32 NtQueryInformationProcess path, all resize statuses,
+        # exact-end/out-of-range pointer bounds, excessive return_length, fallback, and CloseHandle count.
+        class _FakeUnicodeString(ctypes.Structure):
+            _fields_ = [
+                ("Length", ctypes.c_uint16),
+                ("MaximumLength", ctypes.c_uint16),
+                ("Buffer", ctypes.c_void_p),
+            ]
+
+        class _FakeFn:
+            def __init__(self, impl):
+                self._impl = impl
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._impl(*args)
+
+        def _make_win_dll(open_handle, query_impl, close_log):
+            def _factory(name, **_kwargs):
+                dll = mock.Mock()
+                if name == "kernel32":
+                    dll.OpenProcess = _FakeFn(lambda _acc, _inh, _pid: open_handle)
+                    dll.CloseHandle = _FakeFn(lambda h: close_log.append(h) or 1)
+                elif name == "ntdll":
+                    dll.NtQueryInformationProcess = _FakeFn(query_impl)
+                return dll
+
+            return _factory
+
+        # 1. All three resize NTSTATUS codes (0xC0000004, 0xC0000023, 0x80000005) retry and parse exact argv
+        long_pad = "x" * 300
+        cmd_str = (
+            '"C:\\Users\\O\'Brien #1\\hermes-flux-relay-sidecar.exe" '
+            f'"" "C:\\data root\\\\" "x \\"y z\\" end" "{long_pad}"'
+        )
+        encoded = cmd_str.encode("utf-16-le")
+        expected_parsed = [
+            "C:\\Users\\O'Brien #1\\hermes-flux-relay-sidecar.exe",
+            "",
+            "C:\\data root\\",
+            'x "y z" end',
+            long_pad,
+        ]
+        for resize_code in (0xC0000004, 0xC0000023, 0x80000005):
+            calls = {"n": 0}
+
+            def _resize_then_ok(_handle, _cls, buf_ref, buf_len, ret_len_ref, _code=resize_code, _calls=calls):
+                _calls["n"] += 1
+                needed = ctypes.sizeof(_FakeUnicodeString) + len(encoded) + 2
+                ret_len_ref._obj.value = needed
+                if buf_len < needed:
+                    return _code
+                buf = buf_ref._obj
+                offset = ctypes.sizeof(_FakeUnicodeString)
+                us = _FakeUnicodeString(len(encoded), len(encoded) + 2, ctypes.addressof(buf) + offset)
+                ctypes.memmove(ctypes.addressof(buf), ctypes.byref(us), ctypes.sizeof(us))
+                ctypes.memmove(ctypes.addressof(buf) + offset, encoded, len(encoded))
+                return 0
+
+            closed: list[int] = []
+            with (
+                mock.patch.object(state_mod.sys, "platform", "win32"),
+                mock.patch.object(state_mod.os, "name", "nt"),
+                mock.patch.object(state_mod.os, "getpid", return_value=111),
+                mock.patch.object(ctypes, "WinDLL", _make_win_dll(0x1_0000_1234, _resize_then_ok, closed), create=True),
+                mock.patch.object(
+                    state_mod.subprocess, "run", side_effect=AssertionError("must not shell out")
+                ) as run_mock,
+            ):
+                argv = state_mod._read_pid_cmdline(224)
+                self.assertEqual(argv, expected_parsed, hex(resize_code))
+                self.assertEqual(calls["n"], 2, hex(resize_code))
+                self.assertEqual(run_mock.call_count, 0, hex(resize_code))
+                self.assertEqual(closed, [0x1_0000_1234], hex(resize_code))
+
+        # 2. Exact-end boundary (offset + Length == buf_size) succeeds with 1 CloseHandle
+        def _exact_end(_handle, _cls, buf_ref, buf_len, _ret_len_ref):
+            buf = buf_ref._obj
+            char_bytes = "a".encode("utf-16-le")
+            offset = buf_len - len(char_bytes)
+            us = _FakeUnicodeString(len(char_bytes), len(char_bytes), ctypes.addressof(buf) + offset)
+            ctypes.memmove(ctypes.addressof(buf), ctypes.byref(us), ctypes.sizeof(us))
+            ctypes.memmove(ctypes.addressof(buf) + offset, char_bytes, len(char_bytes))
+            return 0
+
+        exact_closed: list[int] = []
+        with (
+            mock.patch.object(state_mod.sys, "platform", "win32"),
+            mock.patch.object(state_mod.os, "name", "nt"),
+            mock.patch.object(ctypes, "WinDLL", _make_win_dll(0x3001, _exact_end, exact_closed), create=True),
+            mock.patch.object(state_mod.subprocess, "run", side_effect=AssertionError("must not shell out")),
+        ):
+            self.assertEqual(state_mod._read_pid_cmdline(224), ["a"])
+            self.assertEqual(exact_closed, [0x3001])
+
+        # 3. Native error & bounds failures fall back cleanly and close opened handle exactly once
+        def _bad_ptr_before(_h, _c, buf_ref, buf_len, _rl):
+            buf = buf_ref._obj
+            # Populate tail bytes at buf[-4:-2] so removing `offset < 0` reads "z" instead of failing
+            tail = "z".encode("utf-16-le")
+            ctypes.memmove(ctypes.addressof(buf) + buf_len - 4, tail, len(tail))
+            us = _FakeUnicodeString(len(tail), len(tail), ctypes.addressof(buf) - 4)
+            ctypes.memmove(ctypes.addressof(buf), ctypes.byref(us), ctypes.sizeof(us))
+            return 0
+
+        def _bad_ptr_past_end(_h, _c, buf_ref, buf_len, _rl):
+            buf = buf_ref._obj
+            us = _FakeUnicodeString(4, 4, ctypes.addressof(buf) + buf_len - 2)
+            ctypes.memmove(ctypes.addressof(buf), ctypes.byref(us), ctypes.sizeof(us))
+            return 0
+
+        excessive_sizes: list[int] = []
+
+        def _excessive_ret_len(_h, _c, _b, buf_len, ret_len_ref):
+            excessive_sizes.append(buf_len)
+            self.assertEqual(
+                len(excessive_sizes),
+                1,
+                "excessive return_length (> 262_144) must NOT trigger a second oversized query",
+            )
+            self.assertEqual(buf_len, 512)
+            ret_len_ref._obj.value = 300_000
+            return 0xC0000004
+
+        for label, open_h, q_impl in [
+            ("open_failed", 0, lambda *a: 0),
+            ("access_denied", 0x2001, lambda *a: 0xC0000022),
+            ("always_resize", 0x2002, lambda _h, _c, _b, bl, rl: (setattr(rl._obj, "value", bl + 128) or 0xC0000004)),
+            ("empty_unicode_string", 0x2003, lambda *a: 0),
+            ("non_null_before_buf", 0x2004, _bad_ptr_before),
+            ("non_null_past_end", 0x2005, _bad_ptr_past_end),
+            ("excessive_return_len", 0x2006, _excessive_ret_len),
+        ]:
+            close_hits: list[int] = []
+            with (
+                mock.patch.object(state_mod.sys, "platform", "win32"),
+                mock.patch.object(state_mod.os, "name", "nt"),
+                mock.patch.object(ctypes, "WinDLL", _make_win_dll(open_h, q_impl, close_hits), create=True),
+                mock.patch.object(
+                    state_mod.subprocess,
+                    "run",
+                    side_effect=[
+                        mock.Mock(returncode=1, stdout=""),
+                        mock.Mock(returncode=0, stdout='"hermes-flux-relay-sidecar.exe","224"\r\n'),
+                    ],
+                ),
+            ):
+                argv_fb = state_mod._read_pid_cmdline(224)
+                self.assertEqual(argv_fb, ["hermes-flux-relay-sidecar.exe"], label)
+                self.assertEqual(close_hits, [open_h] if open_h else [], label)
+        self.assertEqual(excessive_sizes, [512])
+
+        # 4. CloseHandle still runs exactly once when NtQueryInformationProcess raises
+        exc_closed: list[int] = []
+        with (
+            mock.patch.object(state_mod.sys, "platform", "win32"),
+            mock.patch.object(state_mod.os, "name", "nt"),
+            mock.patch.object(
+                ctypes,
+                "WinDLL",
+                _make_win_dll(0x1_0000_9999, mock.Mock(side_effect=RuntimeError("boom")), exc_closed),
+                create=True,
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                state_mod._read_pid_cmdline(224)
+            self.assertEqual(exc_closed, [0x1_0000_9999])
+
+        # 5. Missing or failing WinDLL + blank PowerShell stdout fall back without crashing
+        for dll_val in [None, mock.Mock(side_effect=OSError("dll unavailable"))]:
+            with (
+                mock.patch.object(state_mod.sys, "platform", "win32"),
+                mock.patch.object(state_mod.os, "name", "nt"),
+                mock.patch.object(ctypes, "WinDLL", dll_val, create=True),
+                mock.patch.object(
+                    state_mod.subprocess,
+                    "run",
+                    side_effect=[
+                        mock.Mock(returncode=0, stdout="   \r\n"),
+                        mock.Mock(returncode=0, stdout="INFO: No tasks are running\r\n"),
+                    ],
+                ),
+            ):
+                self.assertIsNone(state_mod._read_pid_cmdline(224))
+
+    def test_recycled_pid_rejects_sidecar_substrings_and_log_paths(self) -> None:
+        from hermes_flux_relay import state as state_mod
+
+        if os.name == "nt":
+            # Real Windows child tests for both Codex P1 cases: search term with leading apostrophe
+            # and log path containing the sidecar name must NEVER receive SIGTERM on PID reuse.
+            for label, arg in (
+                ("apostrophe_search_term", "'hermes-flux-relay-sidecar"),
+                ("log_path_argument", r"C:\Logs\hermes-flux-relay-sidecar.log"),
+            ):
+                with tempfile.TemporaryDirectory() as tmp:
+                    sdir = Path(tmp) / "relay"
+                    child = subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-B",
+                            "-c",
+                            "import sys; print(sys.stdin.read().count(sys.argv[1]))",
+                            arg,
+                        ],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                    )
+                    try:
+                        state_mod.write_sidecar_pid_record(
+                            sdir,
+                            pid=child.pid,
+                            bin_path=r"C:\Tools\hermes-flux-relay-sidecar.exe",
+                            instance_id=f"inst_reused_{label}",
+                        )
+                        rec = state_mod.read_sidecar_pid_record(sdir)
+                        self.assertFalse(state_mod.is_recorded_sidecar_running(rec), label)
+                        with mock.patch.object(state_mod.os, "kill") as kill_mock:
+                            killed = state_mod.terminate_existing_sidecar(sdir, wait_timeout=0.1)
+                        self.assertIsNone(killed, label)
+                        kill_mock.assert_not_called()
+                        self.assertIsNone(state_mod.read_sidecar_pid_record(sdir), label)
+                        self.assertIsNone(child.poll(), f"{label}: unrelated child must remain alive")
+                    finally:
+                        if child.stdin is not None:
+                            child.stdin.close()
+                        try:
+                            child.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            child.wait(timeout=2)
+                        if child.stdout is not None:
+                            child.stdout.close()
+
+        # Cross-platform executable-identity contract for _pid_matches_sidecar
+        cases = [
+            # Positive executable matches
+            (["C:\\Tools\\hermes-flux-relay-sidecar.exe"], "C:\\Tools\\hermes-flux-relay-sidecar.exe", True),
+            (["hermes-flux-relay-sidecar.exe"], "C:\\Tools\\hermes-flux-relay-sidecar.exe", True),
+            (["C:\\Tools\\hermes-flux-relay-sidecar"], "C:\\Tools\\hermes-flux-relay-sidecar.exe", True),
+            (["/usr/bin/python3.12", "/opt/relay/hermes-flux-relay-sidecar"], "/opt/relay/hermes-flux-relay-sidecar", True),
+            (["/bin/sh", "/tmp/hermes-flux-relay-sidecar"], "/tmp/hermes-flux-relay-sidecar", True),
+            (["/opt/bin/hermes-flux-relay-sidecar"], None, True),
+            (["C:\\bin\\hermes-flux-relay-sidecar-x86_64-pc-windows-msvc.exe"], None, True),
+            (["/opt/bin/hermes-flux-relay-sidecar-x86_64-unknown-linux-musl"], "C:\\Python312\\python.exe", True),
+            # Negative recycled-PID cases (must NEVER match substrings/arguments/non-executables)
+            (
+                ["C:\\Python312\\python.exe", "-B", "-c", "print(1)", "'hermes-flux-relay-sidecar"],
+                "C:\\Tools\\hermes-flux-relay-sidecar.exe",
+                False,
+            ),
+            (
+                ["C:\\Python312\\python.exe", "-B", "-c", "print(1)", "C:\\Logs\\hermes-flux-relay-sidecar.log"],
+                "C:\\Tools\\hermes-flux-relay-sidecar.exe",
+                False,
+            ),
+            (
+                ["C:\\Windows\\notepad.exe", "C:\\Tools\\hermes-flux-relay-sidecar.exe"],
+                "C:\\Tools\\hermes-flux-relay-sidecar.exe",
+                False,
+            ),
+            (
+                ["C:\\Python312\\python.exe", "C:\\Tools\\hermes-flux-relay-sidecar.exe"],
+                "C:\\Tools\\hermes-flux-relay-sidecar.exe",
+                False,
+            ),
+            (
+                ["C:\\Python312\\python.exe", "C:\\Logs\\hermes-flux-relay-sidecar.log"],
+                "/opt/relay/hermes-flux-relay-sidecar",
+                False,
+            ),
+            (["C:\\Logs\\hermes-flux-relay-sidecar-2026.log"], None, False),
+            (["C:\\Python312\\python.exe", "-c", "print(1)", "hermes-flux-relay-sidecar"], None, False),
+        ]
+        with mock.patch.object(state_mod.os, "getpid", return_value=111):
+            for argv_val, rec_bin, expected in cases:
+                with mock.patch.object(state_mod, "_read_pid_cmdline", return_value=argv_val):
+                    self.assertEqual(
+                        state_mod._pid_matches_sidecar(224, rec_bin),
+                        expected,
+                        f"argv={argv_val!r} rec_bin={rec_bin!r}",
+                    )
+            # Verify POSIX case-sensitive path normalization branch cleanly
+            with (
+                mock.patch.object(state_mod.os, "name", "posix"),
+                mock.patch.object(
+                    state_mod,
+                    "_read_pid_cmdline",
+                    return_value=["/usr/bin/python3", "/Opt/Relay/hermes-flux-relay-sidecar"],
+                ),
+            ):
+                self.assertTrue(
+                    state_mod._pid_matches_sidecar(224, "/Opt/Relay/hermes-flux-relay-sidecar")
+                )
+                self.assertFalse(
+                    state_mod._pid_matches_sidecar(224, "/opt/relay/hermes-flux-relay-sidecar")
+                )
+
+    def test_darwin_space_path_handover_positive_and_negative_data_args(self) -> None:
+        import ctypes
+        from hermes_flux_relay import state as state_mod
+
+        spaced_bin = (
+            "/Users/alex/Library/Application Support/Hermes/relay/bin/v0.2.0/"
+            "hermes-flux-relay-sidecar-aarch64-apple-darwin"
+        )
+        custom_bin = "/Users/alex/Library/Application Support/Hermes/relay/bin/v0.2.0/Local Relay"
+        spaced_script = "/Users/alex/Library/Application Support/Hermes/relay/bin/hermes-flux-relay-sidecar"
+        staging_script = (
+            "/Users/alex/Library/Application Support/Hermes - staging/relay/bin/hermes-flux-relay-sidecar"
+        )
+
+        def _build_procargs2(exec_path: str, argv: list[str], *, pad_nuls: int = 3) -> bytes:
+            argc_bytes = len(argv).to_bytes(4, byteorder=sys.byteorder, signed=True)
+            body = exec_path.encode("utf-8") + (b"\x00" * pad_nuls)
+            for arg in argv:
+                body += arg.encode("utf-8") + b"\x00"
+            return argc_bytes + body
+
+        class _FakeLibSystem:
+            def __init__(
+                self,
+                *,
+                pidpath_bytes: bytes | None = None,
+                procargs2_payload: bytes | None = None,
+                sysctl_impl=None,
+            ) -> None:
+                class _ProcPidPath:
+                    argtypes = None
+                    restype = None
+
+                    def __call__(_self, _pid: int, buf, buf_size: int) -> int:
+                        if pidpath_bytes is None:
+                            return 0
+                        n = min(len(pidpath_bytes), buf_size - 1)
+                        ctypes.memmove(ctypes.addressof(buf), pidpath_bytes, n)
+                        buf[n] = b"\x00"
+                        return n
+
+                class _Sysctl:
+                    argtypes = None
+                    restype = None
+
+                    def __call__(_self, mib, namelen: int, oldp, oldlenp, _newp, _newlen: int) -> int:
+                        if sysctl_impl is not None:
+                            return sysctl_impl(mib, namelen, oldp, oldlenp)
+                        if procargs2_payload is None:
+                            return -1
+                        assert namelen == 3 and mib[0] == 1 and mib[1] == 49
+                        if oldp is None:
+                            oldlenp._obj.value = len(procargs2_payload)
+                            return 0
+                        cap = oldlenp._obj.value
+                        if cap < len(procargs2_payload):
+                            return -1
+                        ctypes.memmove(ctypes.addressof(oldp), procargs2_payload, len(procargs2_payload))
+                        oldlenp._obj.value = len(procargs2_payload)
+                        return 0
+
+                self.proc_pidpath = _ProcPidPath()
+                self.sysctl = _Sysctl()
+
+        def _run_handover(
+            *,
+            bin_path: str,
+            cdll_side_effect,
+            ps_side_effect,
+            expect_killed: bool,
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                sdir = Path(tmp) / "relay"
+                state_mod.write_sidecar_pid_record(sdir, pid=224, bin_path=bin_path, instance_id="inst_darwin")
+                kill_mock = mock.Mock()
+                alive_state = {"alive": True}
+
+                def _fake_kill(pid: int, sig: int) -> None:
+                    kill_mock(pid, sig)
+                    alive_state["alive"] = False
+
+                with (
+                    mock.patch.object(state_mod.sys, "platform", "darwin"),
+                    mock.patch.object(state_mod.os, "name", "posix"),
+                    mock.patch.object(state_mod.os, "getpid", return_value=111),
+                    mock.patch.object(state_mod, "is_pid_alive", side_effect=lambda _p: alive_state["alive"]),
+                    mock.patch.object(state_mod.os, "kill", side_effect=_fake_kill),
+                    mock.patch.object(ctypes, "CDLL", side_effect=cdll_side_effect),
+                    mock.patch.object(state_mod.subprocess, "run", side_effect=ps_side_effect) as run_mock,
+                ):
+                    res = state_mod.terminate_existing_sidecar(sdir, wait_timeout=0.1)
+
+                if expect_killed:
+                    self.assertEqual(res, 224)
+                    kill_mock.assert_called_once_with(224, state_mod.signal.SIGTERM)
+                else:
+                    self.assertIsNone(res)
+                    kill_mock.assert_not_called()
+                self.assertIsNone(state_mod.read_sidecar_pid_record(sdir))
+                return run_mock
+
+        # 1. Primary Darwin path: native KERN_PROCARGS2 preserves exact boundaries for spaces, hyphens,
+        #    interpreters, and rejects space-containing venv running inspect.py P --json (zero ps calls).
+        for label, target_bin, payload, should_kill in (
+            (
+                "procargs2_app_support_bin",
+                spaced_bin,
+                _build_procargs2(spaced_bin, [spaced_bin, "--mode", "relay"]),
+                True,
+            ),
+            (
+                "procargs2_staging_hyphen_bin",
+                staging_script,
+                _build_procargs2(staging_script, [staging_script, "--wait-stdin"]),
+                True,
+            ),
+            (
+                "procargs2_interpreter_staging_script",
+                staging_script,
+                _build_procargs2(
+                    "/opt/homebrew/bin/python3.12",
+                    ["/Users/alex/My Venv/bin/python3", staging_script, "--wait-stdin"],
+                ),
+                True,
+            ),
+            (
+                "procargs2_space_venv_inspect_data_arg",
+                spaced_bin,
+                _build_procargs2(
+                    "/opt/homebrew/bin/python3.12",
+                    ["/Users/alex/My Venv/bin/python3", "inspect.py", spaced_bin, "--json"],
+                ),
+                False,
+            ),
+            (
+                "procargs2_custom_binary_inspect_data_arg",
+                custom_bin,
+                _build_procargs2(
+                    "/opt/homebrew/bin/python3.12",
+                    ["python3", "inspect.py", custom_bin, "--json"],
+                ),
+                False,
+            ),
+        ):
+            run_m = _run_handover(
+                bin_path=target_bin,
+                cdll_side_effect=lambda _name, _pl=payload: _FakeLibSystem(procargs2_payload=_pl),
+                ps_side_effect=AssertionError(f"{label}: must not invoke ps when KERN_PROCARGS2 succeeds"),
+                expect_killed=should_kill,
+            )
+            self.assertEqual(run_m.call_count, 0, label)
+
+        # 2. Fallback 1 & 2 (KERN_PROCARGS2 fails): proc_pidpath / ps -o comm= resolves intact non-interpreter
+        run_m = _run_handover(
+            bin_path=spaced_bin,
+            cdll_side_effect=lambda _name: _FakeLibSystem(pidpath_bytes=spaced_bin.encode("utf-8")),
+            ps_side_effect=AssertionError("must not invoke ps when proc_pidpath resolves non-interpreter"),
+            expect_killed=True,
+        )
+        self.assertEqual(run_m.call_count, 0)
+
+        def _ps_comm_only(cmd, **_kw):
+            if "comm=" in cmd:
+                return mock.Mock(returncode=0, stdout=spaced_bin + "\n")
+            raise AssertionError(f"unexpected ps call: {cmd}")
+
+        _run_handover(
+            bin_path=spaced_bin,
+            cdll_side_effect=OSError("libSystem unavailable"),
+            ps_side_effect=_ps_comm_only,
+            expect_killed=True,
+        )
+
+        # 3. Round 3 P1 negative regressions via anchored ps -o command= fallback (KERN_PROCARGS2 fails):
+        #    relative script or venv python3 passing recorded path as data must NEVER receive SIGTERM.
+        for label, target_bin, cmd_out in (
+            ("r3_p1_std_rel_inspect", spaced_bin, f"python3 inspect.py {spaced_bin} --json\n"),
+            ("r3_p1_std_venv_inspect", spaced_bin, f"/Users/alex/venv/bin/python3 inspect.py {spaced_bin} --json\n"),
+            ("r3_p1_custom_rel_inspect", custom_bin, f"python3 inspect.py {custom_bin} --json\n"),
+            ("r3_p1_custom_venv_inspect", custom_bin, f"/Users/alex/venv/bin/python3 inspect.py {custom_bin} --json\n"),
+            (
+                "r3_p1_space_venv_inspect",
+                spaced_bin,
+                f"/Users/alex/My Venv/bin/python3 inspect.py {spaced_bin} --json\n",
+            ),
+            (
+                "r3_p1_python_c_data",
+                spaced_bin,
+                f"/opt/homebrew/bin/python3.12 -c 'import time; time.sleep(60)' {spaced_bin}\n",
+            ),
+            ("space_suffix", custom_bin, f"python3 {custom_bin} Helper.py --json\n"),
+            ("space_hyphen_continuation", custom_bin, f"python3 {custom_bin} - Helper.py --json\n"),
+            ("dot_extension_flag", custom_bin, f"python3 {custom_bin} --helper.py\n"),
+        ):
+            _run_handover(
+                bin_path=target_bin,
+                cdll_side_effect=lambda _name: _FakeLibSystem(pidpath_bytes=b"/opt/homebrew/bin/python3.12"),
+                ps_side_effect=lambda _cmd, _out=cmd_out, **_kw: mock.Mock(returncode=0, stdout=_out),
+                expect_killed=False,
+            )
+
+        # Round 4 P1: native KERN_PROCARGS2 payload exceeding 4,096 args falls back to ps -o command=
+        # and must STILL reject a space-suffixed sibling script ("Local Relay Helper.py").
+        pa2_4097 = _build_procargs2(
+            "/opt/homebrew/bin/python3.12",
+            ["python3", f"{custom_bin} Helper.py"] + ["x"] * 4095,
+        )
+        _run_handover(
+            bin_path=custom_bin,
+            cdll_side_effect=lambda _name: _FakeLibSystem(
+                pidpath_bytes=b"/opt/homebrew/bin/python3.12",
+                procargs2_payload=pa2_4097,
+            ),
+            ps_side_effect=lambda _cmd, **_kw: mock.Mock(
+                returncode=0,
+                stdout=f"python3 {custom_bin} Helper.py " + " ".join(["x"] * 10) + "\n",
+            ),
+            expect_killed=False,
+        )
+
+        # Unrelated grep via proc_pidpath, command=-only fallback, and prefix/word/space-hyphen collisions
+        _run_handover(
+            bin_path=spaced_bin,
+            cdll_side_effect=lambda _name: _FakeLibSystem(pidpath_bytes=b"/usr/bin/grep"),
+            ps_side_effect=AssertionError("grep resolved via proc_pidpath needs no ps"),
+            expect_killed=False,
+        )
+        for neg_bin, neg_cmd in (
+            (spaced_bin, f"/usr/bin/grep {spaced_bin} /tmp/a.log\n"),
+            (spaced_script, f"{spaced_script}-other --wait-stdin\n"),
+            (spaced_script, f"/usr/bin/python3 {spaced_script}-other --wait-stdin\n"),
+            (custom_bin, f"{custom_bin} Helper --json\n"),
+            (custom_bin, f"{custom_bin} - Helper --json\n"),
+            (custom_bin, f"{custom_bin} v2\n"),
+        ):
+            _run_handover(
+                bin_path=neg_bin,
+                cdll_side_effect=OSError("no libSystem"),
+                ps_side_effect=lambda cmd, _out=neg_cmd, **_kw: (
+                    mock.Mock(returncode=1, stdout="")
+                    if "comm=" in cmd
+                    else mock.Mock(returncode=0, stdout=_out)
+                ),
+                expect_killed=False,
+            )
+
+        # 4. Round 3 P2 positive regressions: space-and-hyphen directory ("Hermes - staging") plus
+        #    Application Support bare/flagged/normpath forms in anchored ps -o command= fallback.
+        for target_bin, cmd_stdout in (
+            (spaced_bin, spaced_bin + "\n"),
+            (spaced_bin, f"{spaced_bin} --mode relay\n"),
+            (spaced_bin, f"{spaced_bin} --host=127.0.0.1\n"),
+            (spaced_bin, f"{spaced_bin} -v\n"),
+            (staging_script, f"{staging_script} --wait-stdin\n"),
+            (spaced_bin.replace("/Hermes/", "/Hermes//"), f"{spaced_bin} --mode relay\n"),
+        ):
+            _run_handover(
+                bin_path=target_bin,
+                cdll_side_effect=lambda _name: _FakeLibSystem(),
+                ps_side_effect=lambda cmd, _out=cmd_stdout, **_kw: (
+                    mock.Mock(returncode=1, stdout="")
+                    if "comm=" in cmd
+                    else mock.Mock(returncode=0, stdout=_out)
+                ),
+                expect_killed=True,
+            )
+
+        # Interpreter running recorded script under "Hermes - staging" and "Application Support"
+        for target_script, py_cmd in (
+            (spaced_script, f"/usr/bin/python3 {spaced_script}\n"),
+            (staging_script, f"/usr/bin/python3 {staging_script} --wait-stdin\n"),
+            (staging_script, f"/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 {staging_script} --wait-stdin\n"),
+        ):
+            _run_handover(
+                bin_path=target_script,
+                cdll_side_effect=lambda _name: _FakeLibSystem(pidpath_bytes=b"/usr/bin/python3"),
+                ps_side_effect=lambda _cmd, _out=py_cmd, **_kw: mock.Mock(returncode=0, stdout=_out),
+                expect_killed=True,
+            )
+
+        # Interpreter script via command=-only fallback (proc_pidpath & comm= both unavailable)
+        _run_handover(
+            bin_path=staging_script,
+            cdll_side_effect=OSError("no libSystem"),
+            ps_side_effect=lambda cmd, **_kw: (
+                mock.Mock(returncode=1, stdout="")
+                if "comm=" in cmd
+                else mock.Mock(returncode=0, stdout=f"/usr/bin/python3 {staging_script} --wait-stdin\n")
+            ),
+            expect_killed=True,
+        )
+
+        # 5. Direct unit tests for _parse_darwin_procargs2 and _read_darwin_procargs2 sysctl bounds
+        self.assertEqual(
+            state_mod._parse_darwin_procargs2(_build_procargs2("/bin/app", ["app", "", "end"])),
+            ["/bin/app", "", "end"],
+        )
+        self.assertEqual(
+            state_mod._parse_darwin_procargs2(_build_procargs2("", ["/bin/app", "--flag"])),
+            ["/bin/app", "--flag"],
+        )
+        for bad_raw in (
+            b"",
+            b"\x01\x00",
+            (0).to_bytes(4, sys.byteorder, signed=True) + b"/bin/app\x00app\x00",
+            (4097).to_bytes(4, sys.byteorder, signed=True) + b"/bin/app\x00app\x00",
+            (1).to_bytes(4, sys.byteorder, signed=True) + b"/bin/app_no_nul",
+            (2).to_bytes(4, sys.byteorder, signed=True) + b"/bin/app\x00\x00app\x00",
+            (2).to_bytes(4, sys.byteorder, signed=True) + b"/bin/app\x00\x00app\x00unterminated",
+            (1).to_bytes(4, sys.byteorder, signed=True) + b"\x00\x00\x00",
+        ):
+            self.assertIsNone(state_mod._parse_darwin_procargs2(bad_raw), repr(bad_raw))
+
+        # Oversized KERN_PROCARGS2 size (> 262_144) must NOT trigger a second query
+        oversized_calls: list[int] = []
+
+        def _sysctl_oversized(_mib, _nl, oldp, oldlenp):
+            oversized_calls.append(0 if oldp is None else oldlenp._obj.value)
+            self.assertIsNone(oldp, "oversized KERN_PROCARGS2 must NOT allocate or issue second query")
+            oldlenp._obj.value = 300_000
+            return 0
+
+        with mock.patch.object(ctypes, "CDLL", return_value=_FakeLibSystem(sysctl_impl=_sysctl_oversized)):
+            self.assertIsNone(state_mod._read_darwin_procargs2(224))
+        self.assertEqual(oversized_calls, [0])
+
+        # sysctl ENOMEM growth retry -> succeeds on resized fetch
+        grow_payload = _build_procargs2(staging_script, [staging_script, "--wait-stdin"])
+        grow_state = {"calls": 0}
+
+        def _sysctl_grow(_mib, _nl, oldp, oldlenp):
+            grow_state["calls"] += 1
+            if oldp is None:
+                oldlenp._obj.value = 8 if grow_state["calls"] == 1 else len(grow_payload)
+                return 0
+            if oldlenp._obj.value < len(grow_payload):
+                return -1
+            ctypes.memmove(ctypes.addressof(oldp), grow_payload, len(grow_payload))
+            oldlenp._obj.value = len(grow_payload)
+            return 0
+
+        with mock.patch.object(ctypes, "CDLL", return_value=_FakeLibSystem(sysctl_impl=_sysctl_grow)):
+            self.assertEqual(state_mod._read_darwin_procargs2(224), [staging_script, "--wait-stdin"])
+        self.assertEqual(grow_state["calls"], 4)
+
+        # sysctl edge failures: short out_size, oversized out_size, re-probe failure, non-growing retry, and retry exhaustion
+        def _sysctl_short_out(_mib, _nl, oldp, oldlenp):
+            if oldp is None:
+                oldlenp._obj.value = 32
+                return 0
+            oldlenp._obj.value = 2
+            return 0
+
+        def _sysctl_oversized_out(_mib, _nl, oldp, oldlenp):
+            if oldp is None:
+                oldlenp._obj.value = 32
+                return 0
+            oldlenp._obj.value = 999
+            return 0
+
+        reprobe_fail_n = {"n": 0}
+
+        def _sysctl_reprobe_fail(_mib, _nl, oldp, oldlenp):
+            reprobe_fail_n["n"] += 1
+            if reprobe_fail_n["n"] == 1:
+                oldlenp._obj.value = 16
+                return 0
+            return -1
+
+        def _sysctl_non_growing(_mib, _nl, oldp, oldlenp):
+            if oldp is None:
+                oldlenp._obj.value = 16
+                return 0
+            return -1
+
+        exhaust_sz = {"sz": 16}
+
+        def _sysctl_always_grow(_mib, _nl, oldp, oldlenp):
+            if oldp is None:
+                exhaust_sz["sz"] += 16
+                oldlenp._obj.value = exhaust_sz["sz"]
+                return 0
+            return -1
+
+        for impl in (_sysctl_short_out, _sysctl_oversized_out, _sysctl_reprobe_fail, _sysctl_non_growing, _sysctl_always_grow):
+            with mock.patch.object(ctypes, "CDLL", return_value=_FakeLibSystem(sysctl_impl=impl)):
+                self.assertIsNone(state_mod._read_darwin_procargs2(224))
+
+        # 6. Fallback edge cases: ps errors/empty outputs and empty expected_bin_path
+        with (
+            mock.patch.object(state_mod.sys, "platform", "darwin"),
+            mock.patch.object(ctypes, "CDLL", side_effect=OSError("no libSystem")),
+            mock.patch.object(state_mod.subprocess, "run", side_effect=OSError("ps missing")),
+        ):
+            self.assertIsNone(state_mod._read_pid_cmdline(224))
+
+        with (
+            mock.patch.object(state_mod.sys, "platform", "darwin"),
+            mock.patch.object(ctypes, "CDLL", return_value=_FakeLibSystem(pidpath_bytes=b"/usr/bin/python3")),
+            mock.patch.object(
+                state_mod.subprocess,
+                "run",
+                side_effect=[
+                    mock.Mock(returncode=0, stdout="/usr/bin/python3\n"),
+                    mock.Mock(returncode=1, stdout=""),
+                ],
+            ),
+        ):
+            self.assertEqual(state_mod._read_pid_cmdline(224, expected_bin_path=staging_script), ["/usr/bin/python3"])
+            self.assertEqual(state_mod._read_pid_cmdline(224, expected_bin_path=staging_script), ["/usr/bin/python3"])
+
+        self.assertIsNone(state_mod._match_darwin_anchored_command("   ", exe_path=None, expected_bin_path=spaced_bin))
+        self.assertIsNone(state_mod._match_darwin_anchored_command(spaced_bin, exe_path=None, expected_bin_path=""))
+        self.assertFalse(state_mod._starts_with_path_token(spaced_bin, ""))
+        self.assertFalse(state_mod._matches_darwin_target_prefix(spaced_bin, ""))
 
 
     def test_devices_and_revoke_pop_refresh_without_mutating_config(self) -> None:
