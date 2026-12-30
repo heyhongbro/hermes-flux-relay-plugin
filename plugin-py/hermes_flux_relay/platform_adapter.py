@@ -63,10 +63,10 @@ def is_connected_check(config: Any, mgr: Optional[Any] = None) -> bool:
     should remain configured and running. Returning False during standby (awaiting
     gateway Webapp bind, zero-restart hot enrollment, or transient sidecar restart)
     causes Hermes to stop the adapter and permanently kill its background watcher.
-    Live sidecar connectivity is tracked separately on adapter.connected and
+    Live sidecar connectivity is tracked separately on adapter.is_connected and
     mgr.is_running().
     """
-    _ = mgr  # Signature kept for backward compatibility; live state lives on adapter.connected / mgr.is_running().
+    _ = mgr  # Signature kept for backward compatibility; live state lives on adapter.is_connected / mgr.is_running().
     if config is None or getattr(config, "enabled", True) is False:
         return False
     return validate_config(config)
