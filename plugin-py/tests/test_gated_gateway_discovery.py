@@ -6378,6 +6378,226 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
                 Path(".") / "hermes",
             )
 
+    # R7-01 (P1): Unknown mapped home must NEVER fabricate relative Path('hermes')/Path('.hermes') reading CWD files
+    def test_py_1c_r7_01_unknown_mapped_home_never_reads_cwd_hermes_files(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        read_id = _require_state_attr(self, "read_local_install_id")
+        ro_id = _require_state_attr(self, "resolve_readonly_local_install_id")
+        is_non_def = _require_state_attr(self, "_is_non_default_scoped_home")
+
+        def _forbid_home(*_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("caller Path.home() / _safe_user_home() must not be consulted")
+
+        with tempfile.TemporaryDirectory() as td:
+            cwd_root = Path(td).resolve()
+            # Create BOTH Windows ('hermes') and POSIX ('.hermes') sentinel folders in CWD
+            for sub in ("hermes", ".hermes"):
+                hdir = cwd_root / sub
+                hdir.mkdir()
+                (hdir / "config.yaml").write_text(
+                    "webapp:\n  enabled: true\n  host: 127.0.0.1\n  port: 18321\n",
+                    encoding="utf-8",
+                )
+                (hdir / "install_id").write_text("cwd_sentinel_id_998877\n", encoding="utf-8")
+                if os.name != "nt":
+                    os.chmod(hdir, 0o700)
+                    os.chmod(hdir / "config.yaml", 0o600)
+                    os.chmod(hdir / "install_id", 0o600)
+
+            selected_cwd_home = cwd_root / ("hermes" if os.name == "nt" else ".hermes")
+            prev_cwd = os.getcwd()
+            os.chdir(cwd_root)
+            try:
+                with (
+                    mock.patch.object(state_mod, "_safe_user_home", side_effect=_forbid_home),
+                    mock.patch("pathlib.Path.home", side_effect=_forbid_home),
+                ):
+                    self.assertTrue(is_non_def(None, {}, sys.platform))
+                    self.assertEqual(
+                        state_mod.resolve_hermes_home_dir(None, env={}),
+                        Path(".") / ("hermes" if sys.platform == "win32" else ".hermes"),
+                    )
+
+                    # Incomplete explicit maps MUST NOT read CWD hermes/config.yaml (18321) or hermes/install_id!
+                    for bad_env in ({}, {"LOCALAPPDATA": "relative\\AppData"}, {"HOME": "relative/home"}):
+                        self.assertIsNone(read_id(env=bad_env))
+                        self.assertIsNone(ro_id(env=bad_env))
+                        self.assertEqual(
+                            collect_gateway_candidates(env=bad_env, proc_root=cwd_root / "noproc"),
+                            [],
+                        )
+                        probed_bad: List[str] = []
+                        with self.assertRaises(GatewayDiscoveryError):
+                            disc_ev(
+                                env=bad_env,
+                                os_inspector=_MockOSInspector(listeners_seq=[[], []]),
+                                proc_root=cwd_root / "noproc",
+                                probe_status_fn=lambda a, p=probed_bad: (p.append(a), {"gateway_running": True})[1],
+                            )
+                        self.assertEqual(probed_bad, [])
+
+                    # Independent explicit/saved hints still work without reading CWD install_id (incl. reread skipped!)
+                    self.assertEqual(
+                        read_id(saved_cfg={"gateway_install_id": "saved_only_id_1234"}, env={}),
+                        "saved_only_id_1234",
+                    )
+                    probed_indep: List[str] = []
+                    res_indep = disc_ev(
+                        env={},
+                        extra_hints=["127.0.0.1:18444"],
+                        os_inspector=_MockOSInspector(listeners_seq=[[], []]),
+                        proc_root=cwd_root / "noproc",
+                        probe_status_fn=lambda a: (
+                            probed_indep.append(a),
+                            {"gateway_running": True} if a == "127.0.0.1:18444" else None,
+                        )[1],
+                    )
+                    self.assertEqual(probed_indep, ["127.0.0.1:18444"])
+                    self.assertEqual(res_indep.addr, "127.0.0.1:18444")
+                    self.assertIsNone(res_indep.resolved_home)
+                    self.assertIsNone(res_indep.install_id)
+
+                    # Positive control: explicitly selecting that same CWD directory restores BOTH port & ID sentinels!
+                    self.assertEqual(read_id(hermes_home=selected_cwd_home, env={}), "cwd_sentinel_id_998877")
+                    self.assertEqual(
+                        collect_gateway_candidates(
+                            hermes_home=selected_cwd_home,
+                            env={},
+                            proc_root=cwd_root / "noproc",
+                        ),
+                        ["127.0.0.1:18321"],
+                    )
+                    res_sel = disc_ev(
+                        hermes_home=selected_cwd_home,
+                        env={},
+                        os_inspector=_MockOSInspector(listeners_seq=[[], []]),
+                        proc_root=cwd_root / "noproc",
+                        probe_status_fn=lambda a: {
+                            "install_id": "cwd_sentinel_id_998877",
+                            "gateway_running": True,
+                        }
+                        if a == "127.0.0.1:18321"
+                        else None,
+                    )
+                    self.assertEqual(res_sel.addr, "127.0.0.1:18321")
+                    self.assertEqual(res_sel.install_id, "cwd_sentinel_id_998877")
+                    self.assertEqual(res_sel.method, "install_id_match")
+            finally:
+                os.chdir(prev_cwd)
+
+    # R7-02 (P1): Drive-less Windows roots (\AppData\Local, /user) & drive-relative (C:rel) rejected; valid USERPROFILE & UNC preserved
+    def test_py_1c_r7_02_windows_driveless_and_drive_relative_paths_rejected(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        try_def = _require_state_attr(self, "_try_platform_default_hermes_home")
+        is_abs = _require_state_attr(self, "_is_abs_for_platform")
+
+        def _forbid_home(*_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("caller Path.home() / _safe_user_home() must not be consulted")
+
+        for bad_path in (r"\AppData\Local", "/AppData/Local", "/user", r"\user", r"C:rel", "C:rel/sub", r"relative\dir"):
+            self.assertFalse(is_abs(bad_path, "win32"), bad_path)
+        for good_path in (r"C:\Users\alice\AppData\Local", "C:/Users/alice/AppData/Local", r"\\server\share\Local", r"\\server\share"):
+            self.assertTrue(is_abs(good_path, "win32"), good_path)
+
+        win_alice_str = r"C:\Users\alice\AppData\Local\hermes"
+        win_alice = Path(win_alice_str)
+        win_unc_str = r"\\server\share\Local\hermes"
+        win_unc = Path(win_unc_str)
+        win_ops_alice, _ = _make_fake_win_ops({win_alice_str: {"is_dir": True, "identity": (1, 0, 1)}})
+        win_ops_unc, _ = _make_fake_win_ops({win_unc_str: {"is_dir": True, "identity": (1, 0, 1)}})
+
+        with (
+            mock.patch.object(state_mod, "_safe_user_home", side_effect=_forbid_home),
+            mock.patch("pathlib.Path.home", side_effect=_forbid_home),
+        ):
+            # 1. Drive-less (\... and /...) and drive-relative (C:rel) env maps suppress 9119 across BOTH entry points!
+            for bad_env in (
+                {"LOCALAPPDATA": r"\AppData\Local"},
+                {"LOCALAPPDATA": "/AppData/Local"},
+                {"USERPROFILE": "/user"},
+                {"USERPROFILE": r"\user"},
+                {"LOCALAPPDATA": r"C:rel"},
+                {"USERPROFILE": r"C:rel"},
+            ):
+                self.assertIsNone(try_def(bad_env, platform_name="win32"), repr(bad_env))
+                self.assertEqual(
+                    collect_gateway_candidates(
+                        env=bad_env,
+                        platform_name="win32",
+                        win_ops=win_ops_alice,
+                        proc_root=Path("/nonexistent-r7-02"),
+                    ),
+                    [],
+                    repr(bad_env),
+                )
+                probed_dl: List[str] = []
+                with self.assertRaises(GatewayDiscoveryError, msg=repr(bad_env)):
+                    disc_ev(
+                        env=bad_env,
+                        platform_name="win32",
+                        win_ops=win_ops_alice,
+                        os_inspector=_MockOSInspector(listeners_seq=[[], []]),
+                        proc_root=Path("/nonexistent-r7-02"),
+                        probe_status_fn=lambda a, p=probed_dl: (p.append(a), {"gateway_running": True})[1],
+                    )
+                self.assertEqual(probed_dl, [], repr(bad_env))
+
+            # 2. Drive-less or drive-relative LOCALAPPDATA continues cleanly to valid fully qualified USERPROFILE!
+            for bad_la in (r"\AppData\Local", "/AppData/Local", r"C:rel"):
+                env_fb = {"LOCALAPPDATA": bad_la, "USERPROFILE": r"C:\Users\alice"}
+                self.assertEqual(try_def(env_fb, platform_name="win32"), Path(r"C:\Users\alice") / "AppData" / "Local" / "hermes")
+                self.assertEqual(
+                    collect_gateway_candidates(
+                        hermes_home=win_alice,
+                        env=env_fb,
+                        platform_name="win32",
+                        win_ops=win_ops_alice,
+                        proc_root=Path("/nonexistent-r7-02"),
+                    ),
+                    ["127.0.0.1:9119"],
+                )
+                res_fb = disc_ev(
+                    hermes_home=win_alice,
+                    env=env_fb,
+                    platform_name="win32",
+                    win_ops=win_ops_alice,
+                    os_inspector=_MockOSInspector(listeners_seq=[[], []]),
+                    proc_root=Path("/nonexistent-r7-02"),
+                    probe_status_fn=lambda a: {"gateway_running": True} if a == "127.0.0.1:9119" else None,
+                )
+                self.assertEqual(res_fb.addr, "127.0.0.1:9119")
+
+            # 3. Fully qualified UNC LOCALAPPDATA & independently configured 9119 preserved!
+            #    (Mock lexical path resolution / lstat to avoid real Windows SMB network probes on \\server\share)
+            env_unc = {"LOCALAPPDATA": r"\\server\share\Local"}
+            self.assertEqual(try_def(env_unc, platform_name="win32"), Path(r"\\server\share\Local") / "hermes")
+            with (
+                mock.patch.object(Path, "resolve", lambda self_p, strict=False: self_p),
+                mock.patch.object(Path, "is_symlink", return_value=False),
+                mock.patch.object(Path, "is_dir", return_value=False),
+            ):
+                self.assertEqual(
+                    collect_gateway_candidates(
+                        hermes_home=win_unc,
+                        env=env_unc,
+                        platform_name="win32",
+                        win_ops=win_ops_unc,
+                        proc_root=Path("/nonexistent-r7-02"),
+                        lstat_fn=lambda _p: types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o700),
+                    ),
+                    ["127.0.0.1:9119"],
+                )
+            res_cfg = disc_ev(
+                saved_cfg={"gateway_addr": "127.0.0.1:9119"},
+                env={"LOCALAPPDATA": r"\AppData\Local"},
+                platform_name="win32",
+                win_ops=win_ops_alice,
+                os_inspector=_MockOSInspector(listeners_seq=[[], []]),
+                proc_root=Path("/nonexistent-r7-02"),
+                probe_status_fn=lambda a: {"gateway_running": True} if a == "127.0.0.1:9119" else None,
+            )
+            self.assertEqual(res_cfg.addr, "127.0.0.1:9119")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -346,7 +346,7 @@ _WIN_OWNER_RIGHTS_SID = "S-1-3-4"
 
 def _is_abs_for_platform(path_text: str, platform_name: str) -> bool:
     if platform_name == "win32":
-        return ntpath.isabs(path_text) or (len(path_text) >= 3 and path_text[1] == ":" and path_text[2] in ("/", "\\"))
+        return PureWindowsPath(path_text).is_absolute()
     return posixpath.isabs(path_text)
 
 
@@ -586,12 +586,13 @@ def _has_active_hermes_profile_scope(resolved_home: Path) -> bool:
     return _norm_path_key(resolved_home) != _norm_path_key(baseline)
 
 
-def resolve_hermes_home_dir(
+def _try_resolve_hermes_home_dir(
     explicit: Optional[str | Path] = None,
     *,
     env: Optional[Mapping[str, str]] = None,
     platform_name: Optional[str] = None,
-) -> Path:
+) -> Optional[Path]:
+    """Resolve Hermes home directory, returning None when an explicit env map cannot establish a home (R7-01)."""
     plat = sys.platform if platform_name is None else platform_name
     bound = resolve_bound_hermes_home(
         explicit_home=explicit if explicit is not None else _UNSPECIFIED,
@@ -606,6 +607,19 @@ def resolve_hermes_home_dir(
         if live_home is not None:
             return live_home
         return _platform_default_hermes_home(None, Path.home, platform_name=plat)
+    return _try_platform_default_hermes_home(env, None, platform_name=plat)
+
+
+def resolve_hermes_home_dir(
+    explicit: Optional[str | Path] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    platform_name: Optional[str] = None,
+) -> Path:
+    plat = sys.platform if platform_name is None else platform_name
+    resolved = _try_resolve_hermes_home_dir(explicit, env=env, platform_name=plat)
+    if resolved is not None:
+        return resolved
     return _platform_default_hermes_home(env, None, platform_name=plat)
 
 
@@ -2133,15 +2147,16 @@ def read_local_install_id(
     posix_ops: Optional[Mapping[str, Any]] = None,
     win_ops: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
-    home = resolve_hermes_home_dir(hermes_home, env=env, platform_name=platform_name)
-    found = _read_install_id_from_home(
-        home,
-        platform_name=platform_name,
-        posix_ops=posix_ops,
-        win_ops=win_ops,
-    )
-    if found:
-        return found
+    home = _try_resolve_hermes_home_dir(hermes_home, env=env, platform_name=platform_name)
+    if home is not None:
+        found = _read_install_id_from_home(
+            home,
+            platform_name=platform_name,
+            posix_ops=posix_ops,
+            win_ops=win_ops,
+        )
+        if found:
+            return found
     if saved_cfg:
         return _normalize_valid_install_id(saved_cfg.get("gateway_install_id"))
     return None
@@ -3114,11 +3129,13 @@ def probe_gateway_install_id(gateway_addr: str) -> Optional[str]:
 
 
 def _is_non_default_scoped_home(
-    home: Path,
+    home: Optional[Path],
     env: Optional[Mapping[str, str]],
     plat: str,
 ) -> bool:
-    """True when ``home`` does not match the provable platform default Hermes root (R5-03, R6-03)."""
+    """True when ``home`` is unknown or does not match the provable platform default Hermes root (R5-03, R6-03, R7-01)."""
+    if home is None:
+        return True
     default_home = _try_platform_default_hermes_home(env, platform_name=plat)
     if default_home is None:
         return True
@@ -3134,7 +3151,7 @@ def _is_non_default_scoped_home(
 
 def _build_discovery_candidates(
     *,
-    home: Path,
+    home: Optional[Path],
     inspector: Any,
     env: Optional[Mapping[str, str]],
     plat: str,
@@ -3149,18 +3166,21 @@ def _build_discovery_candidates(
     include_default_hint: bool = True,
     collect_listeners_when_empty: bool = True,
 ) -> Tuple[List[str], List[str], List[_TrustedRuntimeRecord], Optional[List[ListenerSocket]], Set[int]]:
-    """Single shared candidate pipeline used by BOTH collect_gateway_candidates and discover_gateway_with_evidence (D05, R5-01..R6-03)."""
+    """Single shared candidate pipeline used by BOTH collect_gateway_candidates and discover_gateway_with_evidence (D05, R5-01..R7-02)."""
     env_map = os.environ if env is None else env
     pid_hint_addrs: Dict[int, Set[str]] = {}
-    records, scoped_hints, pidless_isolated_addrs, _unsafe_reasons = _collect_scoped_runtime_records(
-        home,
-        now=now,
-        platform_name=plat,
-        posix_ops=posix_ops,
-        win_ops=win_ops,
-        lstat_fn=lstat_fn,
-        hint_pids_out=pid_hint_addrs,
-    )
+    if home is not None:
+        records, scoped_hints, pidless_isolated_addrs, _unsafe_reasons = _collect_scoped_runtime_records(
+            home,
+            now=now,
+            platform_name=plat,
+            posix_ops=posix_ops,
+            win_ops=win_ops,
+            lstat_fn=lstat_fn,
+            hint_pids_out=pid_hint_addrs,
+        )
+    else:
+        records, scoped_hints, pidless_isolated_addrs = [], [], set()
     conflicting_pids = _detect_same_pid_birth_conflicts(records)
     valid_records = [r for r in records if r.pid not in conflicting_pids]
 
@@ -3222,11 +3242,14 @@ def _build_discovery_candidates(
 
     home_is_non_default = _is_non_default_scoped_home(home, env, plat)
 
-    proc_cands, proc_isolated = _scan_proc_gateway_candidates_with_flags(
-        proc_root=proc_root,
-        target_home=home,
-        platform_name=plat,
-    )
+    if home is not None:
+        proc_cands, proc_isolated = _scan_proc_gateway_candidates_with_flags(
+            proc_root=proc_root,
+            target_home=home,
+            platform_name=plat,
+        )
+    else:
+        proc_cands, proc_isolated = [], set()
 
     # Assemble strict negative isolated_addrs (R5-01, R5-02, R6-01):
     # - verified_live / unavailable / conflicting isolated records ALWAYS exclude hint_addr,
@@ -3322,7 +3345,7 @@ def collect_gateway_candidates(
 ) -> List[str]:
     """Build combined deduplicated candidate endpoint list via shared production pipeline (D05)."""
     plat = sys.platform if platform_name is None else platform_name
-    home = resolve_hermes_home_dir(hermes_home, env=env, platform_name=plat)
+    home = _try_resolve_hermes_home_dir(hermes_home, env=env, platform_name=plat)
     inspector = os_inspector or _DefaultOSInspector(proc_root=proc_root, platform_name=plat)
     eligible, _, _, _, _ = _build_discovery_candidates(
         home=home,
@@ -3375,7 +3398,7 @@ def discover_gateway_with_evidence(
             method="env",
         )
 
-    home = resolve_hermes_home_dir(hermes_home, env=env, platform_name=plat)
+    home = _try_resolve_hermes_home_dir(hermes_home, env=env, platform_name=plat)
     inspector = os_inspector or _DefaultOSInspector(proc_root=proc_root, platform_name=plat)
 
     eligible, excluded_in_combined, valid_records, listeners_s1, isolated_blocked_pids = _build_discovery_candidates(
@@ -3418,23 +3441,26 @@ def discover_gateway_with_evidence(
         for addr in eligible
     }
 
-    expected_id = (
-        read_local_install_id(
-            hermes_home=home,
-            saved_cfg=saved_cfg,
-            env=env,
-            platform_name=plat,
-            posix_ops=posix_ops,
-            win_ops=win_ops,
+    if home is not None:
+        expected_id = (
+            read_local_install_id(
+                hermes_home=home,
+                saved_cfg=saved_cfg,
+                env=env,
+                platform_name=plat,
+                posix_ops=posix_ops,
+                win_ops=win_ops,
+            )
+            or _read_legacy_gateway_state_install_id(
+                home,
+                platform_name=plat,
+                posix_ops=posix_ops,
+                win_ops=win_ops,
+                lstat_fn=lstat_fn,
+            )
         )
-        or _read_legacy_gateway_state_install_id(
-            home,
-            platform_name=plat,
-            posix_ops=posix_ops,
-            win_ops=win_ops,
-            lstat_fn=lstat_fn,
-        )
-    )
+    else:
+        expected_id = _normalize_valid_install_id(saved_cfg.get("gateway_install_id")) if saved_cfg else None
     did_reread_install_id = False
 
     probed_ok: List[Tuple[str, StatusProbeResult]] = []
@@ -3442,7 +3468,7 @@ def discover_gateway_with_evidence(
         res = probe_gateway_status_typed(cand, probe_status_fn=probe_status_fn)
         if res.status != "ok":
             continue
-        if expected_id is None and not did_reread_install_id:
+        if expected_id is None and not did_reread_install_id and home is not None:
             did_reread_install_id = True
             expected_id = _read_install_id_from_home(
                 home,
