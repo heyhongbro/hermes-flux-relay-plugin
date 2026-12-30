@@ -29,7 +29,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import (
     Any,
     Callable,
@@ -195,11 +195,11 @@ class TrustedReadResult:
 
 @dataclass(frozen=True)
 class DecomposedHermesHome:
-    anchor_root: Path
+    anchor_root: PurePath
     profile_rel_parts: Tuple[str, ...]
     profile_name: str
-    canonical_home: Path
-    logical_target_dir: Path
+    canonical_home: PurePath
+    logical_target_dir: PurePath
 
 
 @dataclass(frozen=True)
@@ -275,6 +275,7 @@ class GatewayDiscoveryResult:
     owner_snapshot: Optional[ListenerOwnerSnapshot] = None
     verified_pid: Optional[int] = None
     verified_birth: Optional[ProcessBirthFingerprint] = None
+    status_probe: Optional[StatusProbeResult] = None
 
 
 _ENV_PCT_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
@@ -306,7 +307,10 @@ _WIN_FILE_UNSAFE_MASK = (
     | 0x10000000  # GENERIC_ALL
     | 0x40000000  # GENERIC_WRITE
 )
-_WIN_TRUSTED_SYSTEM_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544", "S-1-3-4", "S-1-3-0"})
+# Exact 3 permitted principal categories: current user + SYSTEM (S-1-5-18) + Administrators (S-1-5-32-544) (D08)
+_WIN_TRUSTED_SYSTEM_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544"})
+_WIN_INHERIT_ONLY_ACE = 0x08
+_WIN_OWNER_RIGHTS_SID = "S-1-3-4"
 
 
 def _is_abs_for_platform(path_text: str, platform_name: str) -> bool:
@@ -429,8 +433,8 @@ def resolve_bound_hermes_home(
     if explicit_home is None:
         return None
     if explicit_home is not _UNSPECIFIED:
-        if isinstance(explicit_home, Path) and explicit_home.is_absolute():
-            return explicit_home
+        if isinstance(explicit_home, PurePath) and explicit_home.is_absolute():
+            return explicit_home  # type: ignore[return-value]
         raw = str(explicit_home).strip()
         if not raw:
             return None
@@ -616,12 +620,12 @@ def default_state_dir() -> Path:
 
 
 def decompose_hermes_home_layout(
-    target_home: Path | str,
+    target_home: Path | PurePath | str,
     *,
     platform_name: Optional[str] = None,
-    lstat_fn: Optional[Callable[[Path], Any]] = None,
+    lstat_fn: Optional[Callable[[Any], Any]] = None,
 ) -> Tuple[Optional[DecomposedHermesHome], Optional[str]]:
-    """Inspect raw path components BEFORE lexical collapse and preserve relative profile segments."""
+    """Inspect raw path components BEFORE lexical collapse using target-flavor PurePath (D02, R5-05)."""
     plat = sys.platform if platform_name is None else platform_name
     raw_str = str(target_home)
     if not raw_str.strip():
@@ -629,22 +633,25 @@ def decompose_hermes_home_layout(
     if "\x00" in raw_str:
         return None, "null_byte_in_path"
 
+    native_match = (plat == "win32") == (sys.platform == "win32")
+
     if plat == "win32":
         norm_str = ntpath.normpath(raw_str)
-        norm_path = Path(norm_str)
+        pure_norm: PurePath = Path(norm_str) if native_match else PureWindowsPath(norm_str)
+        pure_cls: Any = Path if native_match else PureWindowsPath
     else:
         # POSIX: walk raw components left-to-right BEFORE collapsing any '..' (R5-05)
         stat_l = os.lstat if lstat_fn is None else lstat_fn
-        raw_path = Path(raw_str)
-        raw_parts = raw_path.parts
+        raw_pure: PurePath = Path(raw_str) if native_match else PurePosixPath(raw_str)
+        pure_cls = Path if native_match else PurePosixPath
         stack: List[str] = []
-        for part in raw_parts:
+        for part in raw_pure.parts:
             if part == ".":
                 continue
             if part == "..":
                 if not stack or (len(stack) == 1 and stack[0] in ("/", "\\")):
                     return None, "ambiguous_pardir_traversal"
-                prefix_path = Path(*stack)
+                prefix_path = pure_cls(*stack)
                 try:
                     st = stat_l(prefix_path)
                 except OSError:
@@ -656,12 +663,12 @@ def decompose_hermes_home_layout(
             stack.append(part)
         if not stack:
             return None, "empty_path"
-        norm_path = Path(*stack)
+        pure_norm = pure_cls(*stack)
 
-    parts = norm_path.parts
+    parts = pure_norm.parts
     profile_rel_parts: Tuple[str, ...] = ()
     profile_name = "default"
-    anchor_root = norm_path
+    anchor_root: PurePath = pure_norm
 
     if "profiles" in parts:
         idx = len(parts) - 1 - list(reversed(parts)).index("profiles")
@@ -670,14 +677,16 @@ def decompose_hermes_home_layout(
             return None, "unsupported_profile_layout"
         if idx == 0:
             return None, "unsupported_profile_layout"
-        anchor_root = Path(*parts[:idx])
+        anchor_root = pure_cls(*parts[:idx])
         profile_name = remaining[0]
         profile_rel_parts = ("profiles", profile_name)
 
-    try:
-        canonical = norm_path.resolve(strict=False)
-    except OSError:
-        canonical = norm_path
+    canonical: PurePath = pure_norm
+    if native_match and isinstance(pure_norm, Path):
+        try:
+            canonical = pure_norm.resolve(strict=False)
+        except OSError:
+            canonical = pure_norm
 
     return (
         DecomposedHermesHome(
@@ -685,7 +694,7 @@ def decompose_hermes_home_layout(
             profile_rel_parts=profile_rel_parts,
             profile_name=profile_name,
             canonical_home=canonical,
-            logical_target_dir=norm_path,
+            logical_target_dir=pure_norm,
         ),
         None,
     )
@@ -908,7 +917,7 @@ def _make_default_win32_trust_ops() -> Dict[str, Any]:
             "size": (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow),
         }
 
-    def _get_security_info(h: int) -> Tuple[int, Optional[str], Optional[List[Tuple[int, str, int]]], int]:
+    def _get_security_info(h: int) -> Tuple[int, Optional[str], Optional[List[Tuple[int, str, int, int]]], int]:
         owner_ptr = ctypes.c_void_p(0)
         dacl_ptr = ctypes.c_void_p(0)
         sd_ptr = ctypes.c_void_p(0)
@@ -924,25 +933,31 @@ def _make_default_win32_trust_ops() -> Dict[str, Any]:
                 ctypes.byref(sd_ptr),
             )
         )
-        sd_val = int(sd_ptr.value or 0)
         if rc != 0:
-            return (rc, None, None, sd_val)
-        owner_sid = _sid_to_str(int(owner_ptr.value or 0))
-        if not dacl_ptr.value:
-            return (0, owner_sid, None, sd_val)
-        acl_size_info = (ctypes.c_uint32 * 3)()
-        if not adv.GetAclInformation(dacl_ptr.value, ctypes.byref(acl_size_info), 12, 2):
-            return (1, owner_sid, None, sd_val)
-        entries: List[Tuple[int, str, int]] = []
-        for idx in range(int(acl_size_info[0])):
-            ace_ptr = ctypes.c_void_p(0)
-            if not adv.GetAce(dacl_ptr.value, idx, ctypes.byref(ace_ptr)) or not ace_ptr.value:
+            # Acquisition failed: caller must NOT LocalFree (D08)
+            return (rc, None, None, 0)
+        sd_val = int(sd_ptr.value or 0)
+        try:
+            owner_sid = _sid_to_str(int(owner_ptr.value or 0))
+            if not dacl_ptr.value:
+                return (0, owner_sid, None, sd_val)
+            acl_size_info = (ctypes.c_uint32 * 3)()
+            if not adv.GetAclInformation(dacl_ptr.value, ctypes.byref(acl_size_info), 12, 2):
                 return (1, owner_sid, None, sd_val)
-            ace_type = ctypes.c_uint8.from_address(ace_ptr.value).value
-            mask = ctypes.c_uint32.from_address(ace_ptr.value + 4).value
-            ace_sid = _sid_to_str(ace_ptr.value + 8) or ""
-            entries.append((int(ace_type), ace_sid, int(mask)))
-        return (0, owner_sid, entries, sd_val)
+            entries: List[Tuple[int, str, int, int]] = []
+            for idx in range(int(acl_size_info[0])):
+                ace_ptr = ctypes.c_void_p(0)
+                if not adv.GetAce(dacl_ptr.value, idx, ctypes.byref(ace_ptr)) or not ace_ptr.value:
+                    return (1, owner_sid, None, sd_val)
+                ace_type = ctypes.c_uint8.from_address(ace_ptr.value).value
+                ace_flags = ctypes.c_uint8.from_address(ace_ptr.value + 1).value
+                mask = ctypes.c_uint32.from_address(ace_ptr.value + 4).value
+                ace_sid = _sid_to_str(ace_ptr.value + 8) or ""
+                entries.append((int(ace_type), ace_sid, int(mask), int(ace_flags)))
+            return (0, owner_sid, entries, sd_val)
+        except Exception:  # noqa: BLE001
+            # Secondary parse/conversion exception: preserve sd_val so caller still frees descriptor (D08)
+            return (1, None, None, sd_val)
 
     def _read_handle(h: int, max_read: int) -> bytes:
         buf = ctypes.create_string_buffer(max_read)
@@ -968,10 +983,10 @@ def _verify_win_handle_security(
     *,
     is_dir: bool,
     permitted_sids: Set[str],
-    get_security_info_fn: Callable[[int], Tuple[int, Optional[str], Optional[Sequence[Tuple[int, str, int]]], int]],
+    get_security_info_fn: Callable[[int], Tuple[int, Optional[str], Optional[Sequence[Tuple[Any, ...]]], int]],
     local_free_fn: Callable[[int], Any],
 ) -> Optional[str]:
-    """Verify Windows handle owner & DACL (incl. FILE_DELETE_CHILD) with exact LocalFree tracking."""
+    """Verify Windows handle owner & DACL (exact 3 principal categories + unconditional LocalFree, D08)."""
     rc, owner_sid, dacl_entries, sd_ptr = get_security_info_fn(handle)
     try:
         if rc != 0:
@@ -981,15 +996,26 @@ def _verify_win_handle_security(
         if dacl_entries is None:
             return "null_dacl"
         unsafe_mask = _WIN_DIR_UNSAFE_MASK if is_dir else _WIN_FILE_UNSAFE_MASK
-        for ace_type, ace_sid, mask in dacl_entries:
+        for ace in dacl_entries:
+            ace_type = int(ace[0])
+            ace_sid = str(ace[1])
+            mask = int(ace[2])
+            ace_flags = int(ace[3]) if len(ace) >= 4 else 0
+            # Inherit-only ACEs (INHERIT_ONLY_ACE=0x08) do not grant effective access on this object itself
+            if (ace_flags & _WIN_INHERIT_ONLY_ACE) != 0:
+                continue
+            # OWNER RIGHTS (S-1-3-4) applies strictly to the already-verified effective owner_sid
+            if ace_sid == _WIN_OWNER_RIGHTS_SID:
+                continue
             # ACCESS_ALLOWED_ACE_TYPE == 0
-            if ace_type == 0 and ace_sid not in permitted_sids and (int(mask) & unsafe_mask) != 0:
-                if is_dir and (int(mask) & _WIN_FILE_DELETE_CHILD) != 0:
+            if ace_type == 0 and ace_sid not in permitted_sids and (mask & unsafe_mask) != 0:
+                if is_dir and (mask & _WIN_FILE_DELETE_CHILD) != 0:
                     return "untrusted_file_delete_child_ace"
                 return "untrusted_write_ace"
         return None
     finally:
-        if rc == 0 and sd_ptr != 0:
+        # Unconditionally free any non-null descriptor acquired by GetSecurityInfo (even on secondary error)
+        if sd_ptr != 0:
             local_free_fn(sd_ptr)
 
 
@@ -1030,8 +1056,8 @@ def _read_trusted_local_bytes_windows(
 
     try:
         # Step 1: Verify ROOT handle itself (identity, owner SID, DACL incl. FILE_DELETE_CHILD) FIRST!
-        resolved_root = Path(resolve_root_fn(anchor_root))
-        h_root, err = create_file_fn(str(resolved_root), True, False)
+        resolved_root_str = str(resolve_root_fn(anchor_root))
+        h_root, err = create_file_fn(resolved_root_str, True, False)
         if not _is_valid_h(h_root):
             if err in (2, 3):  # ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
                 return TrustedReadResult("missing", reason="root_missing")
@@ -1052,13 +1078,13 @@ def _read_trusted_local_bytes_windows(
             return TrustedReadResult("unsafe", reason=f"root_{root_sec_err}")
 
         pinned_parent_id = tuple(root_info["identity"])
-        cur_path = resolved_root
+        cur_path_str = resolved_root_str
 
         # Step 2: Walk intermediate directories with FILE_FLAG_OPEN_REPARSE_POINT & parent-identity check
         for seg in rel_parts[:-1]:
-            parent_path_str = str(cur_path)
-            cur_path = cur_path / seg
-            h_dir, err = create_file_fn(str(cur_path), True, True)
+            parent_path_str = cur_path_str
+            cur_path_str = ntpath.join(cur_path_str, seg)
+            h_dir, err = create_file_fn(cur_path_str, True, True)
             if not _is_valid_h(h_dir):
                 if err in (2, 3):
                     return TrustedReadResult("missing", reason=f"dir_missing:{seg}")
@@ -1098,9 +1124,9 @@ def _read_trusted_local_bytes_windows(
 
         # Step 3: Open regular leaf with FILE_FLAG_OPEN_REPARSE_POINT & verify parent identity + ACL
         leaf = rel_parts[-1]
-        parent_path_str = str(cur_path)
-        leaf_path = cur_path / leaf
-        h_leaf, err = create_file_fn(str(leaf_path), False, True)
+        parent_path_str = cur_path_str
+        leaf_path_str = ntpath.join(cur_path_str, leaf)
+        h_leaf, err = create_file_fn(leaf_path_str, False, True)
         if not _is_valid_h(h_leaf):
             if err in (2, 3):
                 return TrustedReadResult("missing", reason=f"leaf_missing:{leaf}")
@@ -1910,6 +1936,7 @@ def _read_install_id_from_home(
     win_ops: Optional[Mapping[str, Any]] = None,
     lstat_fn: Optional[Callable[[Path], Any]] = None,
 ) -> Optional[str]:
+    """Read strictly <install_root>/install_id (never falls back to legacy gateway_state.json, D04)."""
     res = read_trusted_local_file(
         home,
         ("install_id",),
@@ -1919,11 +1946,20 @@ def _read_install_id_from_home(
         win_ops=win_ops,
         lstat_fn=lstat_fn,
     )
-    if res.status == "ok" and res.data is not None:
-        found = _normalize_valid_install_id(res.data.decode("utf-8", errors="ignore"))
-        if found:
-            return found
-    # Backward-compatible fallback: legacy gateway_state.json carrying install_id
+    if res.status != "ok" or res.data is None:
+        return None
+    return _normalize_valid_install_id(res.data.decode("utf-8", errors="ignore"))
+
+
+def _read_legacy_gateway_state_install_id(
+    home: Path,
+    *,
+    platform_name: Optional[str] = None,
+    posix_ops: Optional[Mapping[str, Any]] = None,
+    win_ops: Optional[Mapping[str, Any]] = None,
+    lstat_fn: Optional[Callable[[Path], Any]] = None,
+) -> Optional[str]:
+    """Discovery-only fallback for legacy gateway_state.json carrying install_id."""
     gst_res = read_trusted_local_file(
         home,
         ("gateway_state.json",),
@@ -2206,11 +2242,18 @@ def _parse_ledger_birth(row: Mapping[str, Any]) -> Tuple[Optional[ProcessBirthFi
     )
 
 
-def _home_matches_canonical(raw_home: Any, canonical_home: Path) -> bool:
+def _home_matches_canonical(raw_home: Any, canonical_home: PurePath, *, platform_name: Optional[str] = None) -> bool:
     if not isinstance(raw_home, str) or not raw_home.strip():
         return False
+    plat = sys.platform if platform_name is None else platform_name
+    native_match = (plat == "win32") == (sys.platform == "win32")
+    raw_s = raw_home.strip()
+    if not native_match:
+        if plat == "win32":
+            return ntpath.normcase(ntpath.normpath(raw_s)) == ntpath.normcase(ntpath.normpath(str(canonical_home)))
+        return posixpath.normpath(raw_s) == posixpath.normpath(str(canonical_home))
     try:
-        cand = Path(raw_home.strip()).expanduser().resolve(strict=False)
+        cand = Path(raw_s).expanduser().resolve(strict=False)
         return cand == canonical_home
     except OSError:
         return False
@@ -2277,7 +2320,7 @@ def _collect_scoped_runtime_records(
             for r in ledger_raw
             if isinstance(r, dict)
             and r.get("purpose") in ("serve", "dashboard", "gateway")
-            and _home_matches_canonical(r.get("hermes_home"), decomp.canonical_home)
+            and _home_matches_canonical(r.get("hermes_home"), decomp.canonical_home, platform_name=plat)
         ]
         scoped_rows.sort(key=lambda r: float(r.get("registered_at") or 0.0) if _is_finite_positive_number(r.get("registered_at")) else 0.0, reverse=True)
         for row in scoped_rows:
@@ -2303,42 +2346,44 @@ def _collect_scoped_runtime_records(
                 )
 
     # Helper to ingest gateway.pid and gateway_state.json for a given home (target or multiplexer launch home)
-    def _ingest_gateway_files(home_p: Path, *, expected_canonical: Path, require_served_profile: Optional[str] = None) -> None:
-        # Source 2: gateway.pid
-        gpid_raw, gpid_st, _ = _read_json(home_p, ("gateway.pid",))
-        if gpid_st == "ok" and isinstance(gpid_raw, dict):
-            kind_val = str(gpid_raw.get("kind") or "").strip()
-            pid_val = _is_valid_pid_value(gpid_raw.get("pid"))
-            st_val = gpid_raw.get("start_time")
-            raw_home = gpid_raw.get("hermes_home")
-            home_ok = (raw_home is None) or _home_matches_canonical(raw_home, expected_canonical)
-            raw_pidns = gpid_raw.get("pidns")
-            pidns_val = str(raw_pidns).strip() if isinstance(raw_pidns, str) and raw_pidns.strip() else None
-            if (
-                home_ok
-                and (not kind_val or kind_val == "hermes-gateway")
-                and pid_val is not None
-                and isinstance(st_val, int)
-                and not isinstance(st_val, bool)
-                and st_val > 0
-            ):
-                records.append(
-                    _TrustedRuntimeRecord(
-                        source="gateway.pid",
-                        pid=pid_val,
-                        birth=ProcessBirthFingerprint(kind=start_kind, value=int(st_val)),
-                        purpose="gateway",
-                        pidns=pidns_val,
-                    )
-                )
-
-        # Source 3: gateway_state.json (120s unified relay TTL for proof; URL hint still collected safely)
+    def _ingest_gateway_files(
+        home_p: PurePath,
+        *,
+        expected_canonical: PurePath,
+        require_served_profile: Optional[str] = None,
+    ) -> None:
+        # Source 3 (evaluated FIRST for cross-profile multiplexer attribution, D03):
         gst_raw, gst_st, _ = _read_json(home_p, ("gateway_state.json",))
+        roster_pid: Optional[int] = None
+        roster_st: Optional[int] = None
+        roster_pidns: Optional[str] = None
+        roster_verified = False
+
         if gst_st == "ok" and isinstance(gst_raw, dict):
+            pid_val = _is_valid_pid_value(gst_raw.get("pid"))
+            st_val = gst_raw.get("start_time")
+            raw_pidns = gst_raw.get("pidns")
+            pidns_val = str(raw_pidns).strip() if isinstance(raw_pidns, str) and raw_pidns.strip() else None
+            fresh = is_gateway_state_fresh(gst_raw.get("updated_at"), now=now)
+
             if require_served_profile is not None:
                 served = gst_raw.get("served_profiles")
-                if not isinstance(served, list) or require_served_profile not in served:
+                if (
+                    not fresh
+                    or not isinstance(served, list)
+                    or require_served_profile not in served
+                    or pid_val is None
+                    or not isinstance(st_val, int)
+                    or isinstance(st_val, bool)
+                    or st_val <= 0
+                ):
+                    # Missing/stale/nonmember/uncorrelated roster -> admit ZERO cross-home proof or hints (D03)
                     return
+                roster_verified = True
+                roster_pid = pid_val
+                roster_st = int(st_val)
+                roster_pidns = pidns_val
+
             url_hint = _parse_url_loopback_candidate(gst_raw.get("listener_base"))
             if url_hint:
                 hints.append((url_hint, "gateway_state"))
@@ -2349,11 +2394,6 @@ def _collect_scoped_runtime_records(
                         p_url = _parse_url_loopback_candidate(pinfo.get("listener_base"))
                         if p_url:
                             hints.append((p_url, "gateway_state"))
-            pid_val = _is_valid_pid_value(gst_raw.get("pid"))
-            st_val = gst_raw.get("start_time")
-            raw_pidns = gst_raw.get("pidns")
-            pidns_val = str(raw_pidns).strip() if isinstance(raw_pidns, str) and raw_pidns.strip() else None
-            fresh = is_gateway_state_fresh(gst_raw.get("updated_at"), now=now)
             if (
                 fresh
                 and pid_val is not None
@@ -2369,6 +2409,51 @@ def _collect_scoped_runtime_records(
                         purpose="gateway",
                         pidns=pidns_val,
                         hint_addr=url_hint,
+                    )
+                )
+        elif require_served_profile is not None:
+            # No trusted gateway_state.json roster in other home -> refuse cross-home gateway.pid proof (D03)
+            return
+
+        # Source 2: gateway.pid
+        # Own-home PID proof is independent; cross-home PID proof requires exact incarnation correlation
+        # with the validated fresh roster above (D03).
+        gpid_raw, gpid_st, _ = _read_json(home_p, ("gateway.pid",))
+        if gpid_st == "ok" and isinstance(gpid_raw, dict):
+            kind_val = str(gpid_raw.get("kind") or "").strip()
+            pid_val = _is_valid_pid_value(gpid_raw.get("pid"))
+            st_val = gpid_raw.get("start_time")
+            raw_home = gpid_raw.get("hermes_home")
+            home_ok = (raw_home is None) or _home_matches_canonical(
+                raw_home,
+                expected_canonical,
+                platform_name=plat,
+            )
+            raw_pidns = gpid_raw.get("pidns")
+            pidns_val = str(raw_pidns).strip() if isinstance(raw_pidns, str) and raw_pidns.strip() else None
+            if (
+                home_ok
+                and (not kind_val or kind_val == "hermes-gateway")
+                and pid_val is not None
+                and isinstance(st_val, int)
+                and not isinstance(st_val, bool)
+                and st_val > 0
+            ):
+                if require_served_profile is not None:
+                    if (
+                        not roster_verified
+                        or pid_val != roster_pid
+                        or int(st_val) != roster_st
+                        or (roster_pidns is not None and pidns_val is not None and pidns_val != roster_pidns)
+                    ):
+                        return
+                records.append(
+                    _TrustedRuntimeRecord(
+                        source="gateway.pid",
+                        pid=pid_val,
+                        birth=ProcessBirthFingerprint(kind=start_kind, value=int(st_val)),
+                        purpose="gateway",
+                        pidns=pidns_val,
                     )
                 )
 
@@ -2389,28 +2474,46 @@ def _collect_scoped_runtime_records(
                 )
             )
 
-    # Multiplexer launch home roster lookup (same anchor_root, bounded)
-    # Covers: named profile served by default launch home, OR default served by a named launch profile
-    if decomp.profile_rel_parts:
-        _ingest_gateway_files(
-            decomp.anchor_root,
-            expected_canonical=decomp.anchor_root.resolve(strict=False),
-            require_served_profile=decomp.profile_name,
-        )
-    else:
+    # Multiplexer launch home roster lookup (same anchor_root, lazily bounded to 16 profiles, D03)
+    def _scan_bounded_profile_launchers(target_profile: str, *, skip_name: Optional[str] = None) -> None:
+        if not isinstance(decomp.anchor_root, Path):
+            return
         profiles_dir = decomp.anchor_root / "profiles"
-        if profiles_dir.is_dir():
-            try:
-                prof_entries = sorted(profiles_dir.iterdir(), key=lambda p: p.name)[:16]
-            except OSError:
-                prof_entries = []
-            for p_entry in prof_entries:
-                if p_entry.is_dir() and not p_entry.is_symlink():
+        if not profiles_dir.is_dir() or profiles_dir.is_symlink():
+            return
+        examined = 0
+        try:
+            with os.scandir(profiles_dir) as it:
+                for entry in it:
+                    if examined >= 16:
+                        break
+                    examined += 1
+                    if skip_name and entry.name == skip_name:
+                        continue
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    p_entry = Path(entry.path)
                     _ingest_gateway_files(
                         p_entry,
                         expected_canonical=p_entry.resolve(strict=False),
-                        require_served_profile="default",
+                        require_served_profile=target_profile,
                     )
+        except OSError:
+            pass
+
+    if decomp.profile_rel_parts:
+        anchor_canon = decomp.anchor_root.resolve(strict=False) if isinstance(decomp.anchor_root, Path) else decomp.anchor_root
+        _ingest_gateway_files(
+            decomp.anchor_root,
+            expected_canonical=anchor_canon,
+            require_served_profile=decomp.profile_name,
+        )
+        _scan_bounded_profile_launchers(decomp.profile_name, skip_name=decomp.profile_name)
+    else:
+        _scan_bounded_profile_launchers("default")
 
     # Trusted enabled webapp config hint (hint ONLY, never proof)
     webapp_hint = _extract_webapp_config_hint(
@@ -2587,11 +2690,13 @@ def probe_gateway_status_typed(
     try:
         with urlopen_no_redirect(req, timeout=timeout, bypass_proxies=True) as resp:  # noqa: S310
             if getattr(resp, "status", 200) != 200:
-                return StatusProbeResult(status="malformed", install_id_state="malformed")
+                return StatusProbeResult(status="unreachable", install_id_state="omitted")
             raw_bytes = read_bounded(resp, MAX_GATEWAY_STATUS_JSON_BYTES)
-    except (urllib.error.HTTPError, ValueError):
+    except ValueError:
+        # HTTP 200 body exceeded bounded JSON size limit -> malformed 200 response
         return StatusProbeResult(status="malformed", install_id_state="malformed")
     except Exception:  # noqa: BLE001
+        # HTTP 5xx/4xx/3xx (HTTPError) or transport error -> unreachable, NEVER malformed (D04)
         return StatusProbeResult(status="unreachable", install_id_state="omitted")
 
     try:
@@ -2604,6 +2709,89 @@ def probe_gateway_status_typed(
 def probe_gateway_install_id(gateway_addr: str) -> Optional[str]:
     res = probe_gateway_status_typed(gateway_addr)
     return res.install_id if res.status == "ok" and res.install_id_state == "valid" else None
+
+
+def _build_discovery_candidates(
+    *,
+    home: Path,
+    inspector: Any,
+    env_map: Mapping[str, str],
+    plat: str,
+    saved_cfg: Optional[Mapping[str, Any]] = None,
+    proc_root: Optional[Path] = None,
+    allow_isolated: bool = False,
+    now: Optional[float] = None,
+    posix_ops: Optional[Mapping[str, Any]] = None,
+    win_ops: Optional[Mapping[str, Any]] = None,
+    lstat_fn: Optional[Callable[[Path], Any]] = None,
+    extra_hints: Optional[Sequence[str]] = None,
+    include_default_hint: bool = True,
+    collect_listeners_when_empty: bool = True,
+) -> Tuple[List[str], List[str], List[_TrustedRuntimeRecord], Optional[List[ListenerSocket]]]:
+    """Single shared candidate pipeline used by BOTH collect_gateway_candidates and discover_gateway_with_evidence (D05)."""
+    records, scoped_hints, isolated_addrs, _unsafe_reasons = _collect_scoped_runtime_records(
+        home,
+        now=now,
+        platform_name=plat,
+        posix_ops=posix_ops,
+        win_ops=win_ops,
+        lstat_fn=lstat_fn,
+    )
+    conflicting_pids = _detect_same_pid_birth_conflicts(records)
+    valid_records = [r for r in records if r.pid not in conflicting_pids]
+
+    proc_cands, proc_isolated = _scan_proc_gateway_candidates_with_flags(proc_root=proc_root)
+    isolated_addrs = set(isolated_addrs) | set(proc_isolated)
+
+    listeners_s1: Optional[List[ListenerSocket]] = None
+    if collect_listeners_when_empty or valid_records:
+        listeners_s1 = inspector.collect_listeners()
+
+    os_joined_addrs: List[str] = []
+    if listeners_s1 is not None and valid_records:
+        rec_pids: Dict[int, List[_TrustedRuntimeRecord]] = {}
+        for r in valid_records:
+            rec_pids.setdefault(r.pid, []).append(r)
+        for sock in listeners_s1:
+            if sock.pid in rec_pids:
+                if any(r.isolated for r in rec_pids[sock.pid]):
+                    isolated_addrs.add(sock.canonical_addr)
+                if sock.canonical_addr not in os_joined_addrs:
+                    os_joined_addrs.append(sock.canonical_addr)
+
+    combined: List[str] = []
+
+    def _add_cand(addr: Optional[str]) -> None:
+        if addr and addr not in combined:
+            combined.append(addr)
+
+    for addr in os_joined_addrs:
+        _add_cand(addr)
+    for addr, _src in scoped_hints:
+        _add_cand(addr)
+    if saved_cfg and saved_cfg.get("gateway_addr"):
+        try:
+            _add_cand(validate_loopback_gateway_addr(str(saved_cfg["gateway_addr"])))
+        except ValueError:
+            pass
+    for env_key in ("HERMES_DASHBOARD_PORT", "HERMES_SERVE_PORT"):
+        raw_port = str(env_map.get(env_key) or "").strip()
+        if raw_port:
+            _add_cand(_normalize_loopback_candidate("127.0.0.1", raw_port))
+    for proc_cand in proc_cands:
+        _add_cand(proc_cand)
+    if extra_hints:
+        for h in extra_hints:
+            try:
+                _add_cand(validate_loopback_gateway_addr(h))
+            except ValueError:
+                pass
+    if include_default_hint:
+        _add_cand(DEFAULT_GATEWAY_ADDR)
+
+    excluded_in_combined = [c for c in combined if (not allow_isolated and c in isolated_addrs)]
+    eligible = [c for c in combined if (allow_isolated or c not in isolated_addrs)]
+    return eligible, excluded_in_combined, valid_records, listeners_s1
 
 
 def collect_gateway_candidates(
@@ -2619,60 +2807,25 @@ def collect_gateway_candidates(
     win_ops: Optional[Mapping[str, Any]] = None,
     lstat_fn: Optional[Callable[[Path], Any]] = None,
 ) -> List[str]:
-    """Build combined deduplicated candidate endpoint list (Phase A OS PID-join + Phase B hints)."""
+    """Build combined deduplicated candidate endpoint list via shared production pipeline (D05)."""
     env_map = os.environ if env is None else env
     plat = sys.platform if platform_name is None else platform_name
     home = resolve_hermes_home_dir(hermes_home, env=env, platform_name=plat)
     inspector = os_inspector or _DefaultOSInspector(proc_root=proc_root, platform_name=plat)
-
-    records, scoped_hints, isolated_addrs, _unsafe = _collect_scoped_runtime_records(
-        home,
-        platform_name=plat,
+    eligible, _, _, _ = _build_discovery_candidates(
+        home=home,
+        inspector=inspector,
+        env_map=env_map,
+        plat=plat,
+        saved_cfg=saved_cfg,
+        proc_root=proc_root,
+        allow_isolated=allow_isolated,
         posix_ops=posix_ops,
         win_ops=win_ops,
         lstat_fn=lstat_fn,
+        collect_listeners_when_empty=False,
     )
-    proc_cands, proc_isolated = _scan_proc_gateway_candidates_with_flags(proc_root=proc_root)
-    isolated_addrs = set(isolated_addrs) | set(proc_isolated)
-
-    candidates: List[str] = []
-
-    def _add(cand: Optional[str]) -> None:
-        if cand and cand not in candidates:
-            candidates.append(cand)
-
-    # Phase A: OS PID-join for validated scoped runtime records BEFORE dedup/cap (R4-01)
-    if records:
-        listeners = inspector.collect_listeners()
-        if listeners is not None:
-            rec_by_pid: Dict[int, List[_TrustedRuntimeRecord]] = {}
-            for rec in records:
-                rec_by_pid.setdefault(rec.pid, []).append(rec)
-            for sock in listeners:
-                if sock.pid in rec_by_pid:
-                    if any(r.isolated for r in rec_by_pid[sock.pid]):
-                        isolated_addrs.add(sock.canonical_addr)
-                    _add(sock.canonical_addr)
-
-    # Phase B: merge ALL ordinary hints
-    for addr, _src in scoped_hints:
-        _add(addr)
-    if saved_cfg and saved_cfg.get("gateway_addr"):
-        try:
-            _add(validate_loopback_gateway_addr(str(saved_cfg["gateway_addr"])))
-        except ValueError:
-            pass
-    for env_key in ("HERMES_DASHBOARD_PORT", "HERMES_SERVE_PORT"):
-        raw_port = str(env_map.get(env_key) or "").strip()
-        if raw_port:
-            _add(_normalize_loopback_candidate("127.0.0.1", raw_port))
-    for proc_cand in proc_cands:
-        _add(proc_cand)
-    _add(DEFAULT_GATEWAY_ADDR)
-
-    if not allow_isolated and isolated_addrs:
-        candidates = [c for c in candidates if c not in isolated_addrs]
-    return candidates
+    return eligible
 
 
 def discover_gateway_with_evidence(
@@ -2713,70 +2866,22 @@ def discover_gateway_with_evidence(
     home = resolve_hermes_home_dir(hermes_home, env=env, platform_name=plat)
     inspector = os_inspector or _DefaultOSInspector(proc_root=proc_root, platform_name=plat)
 
-    # Phase A: Validate scoped runtime records & join live PIDs to OS listening endpoints
-    records, scoped_hints, isolated_addrs, _unsafe_reasons = _collect_scoped_runtime_records(
-        home,
+    eligible, excluded_in_combined, valid_records, listeners_s1 = _build_discovery_candidates(
+        home=home,
+        inspector=inspector,
+        env_map=env_map,
+        plat=plat,
+        saved_cfg=saved_cfg,
+        proc_root=proc_root,
+        allow_isolated=allow_isolated,
         now=now,
-        platform_name=plat,
         posix_ops=posix_ops,
         win_ops=win_ops,
         lstat_fn=lstat_fn,
+        extra_hints=extra_hints,
+        include_default_hint=include_default_hint,
+        collect_listeners_when_empty=True,
     )
-    conflicting_pids = _detect_same_pid_birth_conflicts(records)
-    valid_records = [r for r in records if r.pid not in conflicting_pids]
-
-    proc_cands, proc_isolated = _scan_proc_gateway_candidates_with_flags(proc_root=proc_root)
-    isolated_addrs = set(isolated_addrs) | set(proc_isolated)
-
-    listeners_s1 = inspector.collect_listeners()
-
-    # Pre-dedup OS PID-join endpoints + track verified records per canonical_addr
-    os_joined_addrs: List[str] = []
-    if listeners_s1 is not None and valid_records:
-        rec_pids: Dict[int, List[_TrustedRuntimeRecord]] = {}
-        for r in valid_records:
-            rec_pids.setdefault(r.pid, []).append(r)
-        for sock in listeners_s1:
-            if sock.pid in rec_pids:
-                if any(r.isolated for r in rec_pids[sock.pid]):
-                    isolated_addrs.add(sock.canonical_addr)
-                if sock.canonical_addr not in os_joined_addrs:
-                    os_joined_addrs.append(sock.canonical_addr)
-
-    # Phase B: Build ONE deduplicated candidate registry across ALL sources
-    combined: List[str] = []
-
-    def _add_cand(addr: Optional[str]) -> None:
-        if addr and addr not in combined:
-            combined.append(addr)
-
-    for addr in os_joined_addrs:
-        _add_cand(addr)
-    for addr, _src in scoped_hints:
-        _add_cand(addr)
-    if saved_cfg and saved_cfg.get("gateway_addr"):
-        try:
-            _add_cand(validate_loopback_gateway_addr(str(saved_cfg["gateway_addr"])))
-        except ValueError:
-            pass
-    for env_key in ("HERMES_DASHBOARD_PORT", "HERMES_SERVE_PORT"):
-        raw_port = str(env_map.get(env_key) or "").strip()
-        if raw_port:
-            _add_cand(_normalize_loopback_candidate("127.0.0.1", raw_port))
-    for proc_cand in proc_cands:
-        _add_cand(proc_cand)
-    if extra_hints:
-        for h in extra_hints:
-            try:
-                _add_cand(validate_loopback_gateway_addr(h))
-            except ValueError:
-                pass
-    if include_default_hint:
-        _add_cand(DEFAULT_GATEWAY_ADDR)
-
-    # Propagate isolated exclusions across the COMBINED set BEFORE counting (R3-01, R6-05)
-    excluded_in_combined = [c for c in combined if (not allow_isolated and c in isolated_addrs)]
-    eligible = [c for c in combined if (allow_isolated or c not in isolated_addrs)]
 
     if not eligible and excluded_in_combined:
         raise GatewayDiscoveryError(
@@ -2800,13 +2905,22 @@ def discover_gateway_with_evidence(
         for addr in eligible
     }
 
-    expected_id = read_local_install_id(
-        hermes_home=home,
-        saved_cfg=saved_cfg,
-        env=env,
-        platform_name=plat,
-        posix_ops=posix_ops,
-        win_ops=win_ops,
+    expected_id = (
+        read_local_install_id(
+            hermes_home=home,
+            saved_cfg=saved_cfg,
+            env=env,
+            platform_name=plat,
+            posix_ops=posix_ops,
+            win_ops=win_ops,
+        )
+        or _read_legacy_gateway_state_install_id(
+            home,
+            platform_name=plat,
+            posix_ops=posix_ops,
+            win_ops=win_ops,
+            lstat_fn=lstat_fn,
+        )
     )
     did_reread_install_id = False
 
@@ -2888,6 +3002,7 @@ def discover_gateway_with_evidence(
                             owner_snapshot=snap,
                             verified_pid=rec.pid,
                             verified_birth=rec.birth,
+                            status_probe=res,
                         )
                     )
                 else:
@@ -2901,6 +3016,7 @@ def discover_gateway_with_evidence(
                         install_id=cand_id,
                         auth_required=res.auth_required,
                         gateway_running=res.gateway_running,
+                        status_probe=res,
                     )
                 )
             continue
@@ -2952,6 +3068,7 @@ def discover_gateway_with_evidence(
                     owner_snapshot=snap,
                     verified_pid=rec.pid,
                     verified_birth=rec.birth,
+                    status_probe=res,
                 )
             )
 
@@ -2981,6 +3098,7 @@ def discover_gateway_with_evidence(
             install_id=res.install_id,
             auth_required=res.auth_required,
             gateway_running=res.gateway_running,
+            status_probe=res,
         )
     if len(bucket3_legacy) >= 2:
         addrs = ", ".join(c for c, _ in bucket3_legacy)
@@ -3222,34 +3340,51 @@ def ensure_gateway_identity(
     probe_status_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     allow_loopback_http_probe: bool = True,
     discovery_method: Optional[str] = None,
+    discovery_result: Optional[GatewayDiscoveryResult] = None,
     hermes_home: Any = _UNSPECIFIED,
     env: Optional[Mapping[str, str]] = None,
     active_host_bound: bool = False,
     platform_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Ordered DT-ID (Order 0a/0b top prechecks BEFORE any key gen or config write, R5-04)."""
+    """Ordered DT-ID (Order 0a/0b top prechecks BEFORE key gen/write, then strict Orders 1..7, D04)."""
     cfg = load_config(state_dir)
+    eff_method = discovery_method if discovery_method is not None else (
+        discovery_result.method if discovery_result is not None else None
+    )
+    eff_addr = gateway_addr if gateway_addr is not None else (
+        discovery_result.addr if discovery_result is not None else None
+    )
     bound_home = resolve_bound_hermes_home(
         explicit_home=hermes_home,
         env=env,
         active_host_bound=active_host_bound,
         platform_name=platform_name,
     )
-    trusted_local_id = (
-        _read_install_id_from_home(bound_home, platform_name=platform_name)
+    # Verified gated discovery proves local home ownership even when caller relied on default home
+    verified_home = (
+        bound_home
         if bound_home is not None
+        else (
+            discovery_result.resolved_home
+            if discovery_result is not None and eff_method == "gated_local_verified"
+            else None
+        )
+    )
+    trusted_local_id = (
+        _read_install_id_from_home(verified_home, platform_name=platform_name)
+        if verified_home is not None
         else None
     )
     prior_saved_id = _normalize_valid_install_id(cfg.get("gateway_install_id"))
 
-    # Perform live probe when enabled and a gateway_addr is provided
+    # Perform live probe when enabled and a gateway_addr is provided (reuse verified discovery probe if present)
     probe_res: StatusProbeResult
-    if not allow_loopback_http_probe or not gateway_addr:
+    if not allow_loopback_http_probe or not eff_addr:
         probe_res = StatusProbeResult(status="disabled", install_id_state="omitted")
     elif probe_status_fn is not None:
-        probe_res = probe_gateway_status_typed(gateway_addr, probe_status_fn=probe_status_fn)
+        probe_res = probe_gateway_status_typed(eff_addr, probe_status_fn=probe_status_fn)
     elif probe_fn is not None:
-        raw_id = probe_fn(gateway_addr)
+        raw_id = probe_fn(eff_addr)
         if raw_id is None:
             probe_res = StatusProbeResult(status="unreachable", install_id_state="omitted")
         else:
@@ -3258,8 +3393,10 @@ def ensure_gateway_identity(
                 probe_res = StatusProbeResult(status="malformed", install_id_state="malformed")
             else:
                 probe_res = StatusProbeResult(status="ok", install_id_state="valid", install_id=norm_id)
+    elif discovery_result is not None and discovery_result.status_probe is not None:
+        probe_res = discovery_result.status_probe
     else:
-        probe_res = probe_gateway_status_typed(gateway_addr)
+        probe_res = probe_gateway_status_typed(eff_addr)
 
     # Order 0a (Pre-check): Live valid install_id mismatch overrides ALL success rows (0 writes!)
     if probe_res.status == "ok" and probe_res.install_id_state == "valid" and probe_res.install_id:
@@ -3276,9 +3413,9 @@ def ensure_gateway_identity(
                 status_code=409,
             )
 
-    # Order 0b (Pre-check): Malformed explicit live response overrides ALL success rows (0 writes!)
-    is_explicit_target = discovery_method in ("explicit", "env") or (
-        discovery_method is None and bool(gateway_addr)
+    # Order 0b (Pre-check): Malformed explicit live HTTP 200 response overrides ALL success rows (0 writes!)
+    is_explicit_target = eff_method in ("explicit", "env") or (
+        eff_method is None and bool(eff_addr)
     )
     if (
         allow_loopback_http_probe
@@ -3308,31 +3445,35 @@ def ensure_gateway_identity(
         cfg["gw_pub_key_hex"] = pubs["gw_pub_key_hex"]
         changed = True
 
-    # Determine effective install_id per Orders 1-7
-    resolved_install_id: Optional[str] = prior_saved_id
-    if probe_res.status == "ok" and probe_res.install_id_state == "valid" and probe_res.install_id:
+    # Determine effective install_id per strict Orders 1..7 (D04)
+    resolved_install_id: Optional[str] = None
+    if prior_saved_id:
+        # Order 1: Preserve existing saved gateway_install_id binding (already checked against live in Order 0a)
+        resolved_install_id = prior_saved_id
+    elif probe_res.status == "ok" and probe_res.install_id_state == "valid" and probe_res.install_id:
         # Order 2: Verified /api/status match
         resolved_install_id = probe_res.install_id
-    elif discovery_method == "gated_local_verified" and probe_res.install_id_state == "omitted":
-        # Order 3: Verified gated omission (<=1 bounded reread of install_root/install_id)
-        if trusted_local_id is None and bound_home is not None:
-            trusted_local_id = _read_install_id_from_home(bound_home, platform_name=platform_name)
-        resolved_install_id = trusted_local_id or prior_saved_id
+    elif (
+        eff_method == "gated_local_verified"
+        and probe_res.status == "ok"
+        and probe_res.install_id_state == "omitted"
+    ):
+        # Order 3: Verified gated HTTP 200 omission (<=1 bounded reread of install_root/install_id)
+        if trusted_local_id is None and verified_home is not None:
+            trusted_local_id = _read_install_id_from_home(verified_home, platform_name=platform_name)
+        resolved_install_id = trusted_local_id
     elif is_explicit_target and bound_home is not None and (
         probe_res.status in ("disabled", "unreachable")
         or (probe_res.status == "ok" and probe_res.install_id_state == "omitted")
     ):
-        # Order 4: Explicit target + expressly bound home (offline / disabled / gated)
-        resolved_install_id = trusted_local_id or prior_saved_id
+        # Order 4: Explicit target + expressly bound home (offline / disabled / HTTP fail / gated)
+        resolved_install_id = trusted_local_id
     elif not allow_loopback_http_probe and bound_home is not None:
         # Order 5: Bound offline enrollment (even with no address, 0 probes)
-        resolved_install_id = trusted_local_id or prior_saved_id
-    elif bound_home is None:
-        # Order 6: Unbound state (never borrow state_dir.parent or default ~/.hermes)
-        resolved_install_id = prior_saved_id
-    elif probe_res.status in ("unreachable", "malformed"):
-        # Order 7: Non-explicit probe failure
-        resolved_install_id = prior_saved_id
+        resolved_install_id = trusted_local_id
+    else:
+        # Order 6 (unbound state) & Order 7 (non-explicit probe failure) -> omit install_id
+        resolved_install_id = None
 
     if resolved_install_id and cfg.get("gateway_install_id") != resolved_install_id:
         cfg["gateway_install_id"] = resolved_install_id

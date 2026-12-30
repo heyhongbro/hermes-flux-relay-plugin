@@ -189,7 +189,7 @@ jobs:
                 HERMES_PY="${SHEBANG%% *}"
               fi
               echo "hermes_py=$HERMES_PY"
-              CMD="\"$HERMES_PY\" /plugin/scripts/verify_hermes_host.py --plugin-dir /plugin --sidecar-bin /sidecar/hermes-flux-relay-sidecar --require-hermes-host && HERMES_REQUIRE_HOST_TESTS=1 PYTHONPATH=/plugin/plugin-py \"$HERMES_PY\" -c \"import sys, unittest; loader = unittest.TestLoader(); suite = unittest.TestSuite([loader.loadTestsFromName('tests.test_dashboard_api.Stage1CDashboardSecurityTests.test_py_1c_41_mandatory_host_fastapi_asgi_both_bridges'), loader.loadTestsFromName('tests.test_plugin_isolation_compat.Stage1CPluginIsolationTests.test_py_1c_27a_real_pyyaml_pre_collapse_safe_loader')]); res = unittest.TextTestRunner(verbosity=2).run(suite); assert res.wasSuccessful() and res.testsRun == 2 and not res.skipped, (res.testsRun, res.skipped, res.failures, res.errors)\""
+              CMD="\"$HERMES_PY\" /plugin/scripts/verify_hermes_host.py --plugin-dir /plugin --sidecar-bin /sidecar/hermes-flux-relay-sidecar --require-hermes-host && HERMES_REQUIRE_HOST_TESTS=1 HERMES_REQUIRE_UPSTREAM_HOSTED_ADMISSION=1 \"$HERMES_PY\" /plugin/scripts/run_stage1c_host_tests.py"
               if [ "$(id -u)" = "0" ] && id -u hermes >/dev/null 2>&1; then
                 exec su -s /bin/bash hermes -c "$CMD"
               else
@@ -238,6 +238,6 @@ jobs:
             --require-hermes-host
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:HERMES_REQUIRE_HOST_TESTS = "1"
-          $env:PYTHONPATH = (Join-Path $PWD "plugin-py")
-          & (Join-Path $venv "Scripts\python.exe") -c "import unittest; loader = unittest.TestLoader(); suite = unittest.TestSuite([loader.loadTestsFromName('tests.test_dashboard_api.Stage1CDashboardSecurityTests.test_py_1c_41_mandatory_host_fastapi_asgi_both_bridges'), loader.loadTestsFromName('tests.test_plugin_isolation_compat.Stage1CPluginIsolationTests.test_py_1c_27a_real_pyyaml_pre_collapse_safe_loader')]); res = unittest.TextTestRunner(verbosity=2).run(suite); assert res.wasSuccessful() and res.testsRun == 2 and not res.skipped, (res.testsRun, res.skipped, res.failures, res.errors)"
+          $env:HERMES_REQUIRE_UPSTREAM_HOSTED_ADMISSION = "1"
+          & (Join-Path $venv "Scripts\python.exe") scripts/run_stage1c_host_tests.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

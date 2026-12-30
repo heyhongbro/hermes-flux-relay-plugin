@@ -204,9 +204,12 @@ def _parse_plugins_isolation_stdlib(text: str) -> Tuple[str, Optional[str], Opti
     lines = text.splitlines()
     doc_markers = 0
     saw_content = False
+    root_indent: Optional[int] = None
     plugins_count = 0
     in_plugins = False
     plugins_child_indent: Optional[int] = None
+    awaiting_isolation_scalar = False
+    isolation_scalar_indent: Optional[int] = None
     isolation_count = 0
     isolation_raw: Optional[str] = None
 
@@ -229,7 +232,31 @@ def _parse_plugins_isolation_stdlib(text: str) -> Tuple[str, Optional[str], Opti
         if stripped.startswith(("{", "[", "?", "&", "*", "!")):
             return ISOLATION_INDETERMINATE, "unsupported_yaml_syntax", None
 
-        if indent == 0:
+        if root_indent is None:
+            root_indent = indent
+        elif indent < root_indent:
+            return ISOLATION_INDETERMINATE, "inconsistent_root_indentation", None
+
+        if awaiting_isolation_scalar:
+            if plugins_child_indent is not None and indent > plugins_child_indent:
+                if isolation_scalar_indent is not None:
+                    # Multi-line scalar continuation is ambiguous -> fail safe
+                    return ISOLATION_INDETERMINATE, "multiline_isolation_scalar", None
+                if ":" in stripped or stripped.startswith("-"):
+                    return ISOLATION_INDETERMINATE, "non_scalar_isolation_continuation", None
+                val_clean, err = _strip_yaml_comment_and_unquote(stripped)
+                if err is not None:
+                    return ISOLATION_INDETERMINATE, err, None
+                isolation_scalar_indent = indent
+                if val_clean is not None and val_clean.lower() in ("null", "~"):
+                    isolation_raw = None
+                else:
+                    isolation_raw = val_clean
+                continue
+            awaiting_isolation_scalar = False
+            isolation_scalar_indent = None
+
+        if indent == root_indent:
             in_plugins = False
             plugins_child_indent = None
             m = _INLINE_KEY_VALUE_RE.match(stripped)
@@ -277,7 +304,11 @@ def _parse_plugins_isolation_stdlib(text: str) -> Tuple[str, Optional[str], Opti
                 val_clean, err = _strip_yaml_comment_and_unquote(sub_rest)
                 if err is not None:
                     return ISOLATION_INDETERMINATE, err, None
-                if val_clean is not None and val_clean.lower() in ("null", "~"):
+                if val_clean == "" and not sub_rest.strip().startswith(('"', "'")):
+                    awaiting_isolation_scalar = True
+                    isolation_scalar_indent = None
+                    isolation_raw = None
+                elif val_clean is not None and val_clean.lower() in ("null", "~"):
                     isolation_raw = None
                 else:
                     isolation_raw = val_clean

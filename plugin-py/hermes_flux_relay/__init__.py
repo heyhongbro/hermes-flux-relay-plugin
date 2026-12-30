@@ -296,18 +296,18 @@ class SidecarLifecycleManager:
         gateway_addr = discovery_res.addr
         if self._is_enrolled(saved_cfg):
             if saved_cfg.get("gateway_addr") != gateway_addr:
-                if not revalidate_discovered_gateway(
-                    discovery_res,
-                    os_inspector=getattr(self, "_os_inspector", None),
-                    probe_status_fn=self._probe_status_fn,
-                ):
-                    raise GatewayDiscoveryError(
-                        f"Discovered gateway {gateway_addr} ownership changed before config commit.",
-                        code="DISCOVERY_REVALIDATION_FAILED",
-                    )
                 with config_file_lock(state_dir):
                     latest = load_config(state_dir)
                     if self._is_enrolled(latest) and latest.get("instance_id") == saved_cfg.get("instance_id"):
+                        if not revalidate_discovered_gateway(
+                            discovery_res,
+                            os_inspector=getattr(self, "_os_inspector", None),
+                            probe_status_fn=self._probe_status_fn,
+                        ):
+                            raise GatewayDiscoveryError(
+                                f"Discovered gateway {gateway_addr} ownership changed before config commit.",
+                                code="DISCOVERY_REVALIDATION_FAILED",
+                            )
                         latest["gateway_addr"] = gateway_addr
                         try:
                             save_config(state_dir, latest)

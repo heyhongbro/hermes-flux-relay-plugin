@@ -592,10 +592,20 @@ def _dispatch_args(
 
         # 3. gateway_discovery (blocking)
         explicit_gw = getattr(args, "gateway_addr", None)
-        gw_check: Dict[str, Any]
+        env_gw = os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
+        diag_target: Optional[str] = None
+        diag_source: Optional[str] = None
         if explicit_gw is not None:
+            diag_target = str(explicit_gw)
+            diag_source = "explicit"
+        elif env_gw:
+            diag_target = env_gw
+            diag_source = "env"
+
+        gw_check: Dict[str, Any]
+        if diag_target is not None:
             try:
-                validated_gw = validate_loopback_gateway_addr(str(explicit_gw))
+                validated_gw = validate_loopback_gateway_addr(diag_target)
             except ValueError as exc:
                 detail_msg = redact_secrets(str(exc))
                 errors.append(detail_msg)
@@ -603,7 +613,7 @@ def _dispatch_args(
                     "ok": False,
                     "blocking": True,
                     "gatewayAddr": None,
-                    "discoveryMethod": "explicit",
+                    "discoveryMethod": diag_source,
                     "authRequired": None,
                     "installIdPresent": False,
                     "reachable": False,
@@ -617,7 +627,7 @@ def _dispatch_args(
                         "ok": True,
                         "blocking": True,
                         "gatewayAddr": validated_gw,
-                        "discoveryMethod": "explicit",
+                        "discoveryMethod": diag_source,
                         "authRequired": probe_res.auth_required,
                         "installIdPresent": probe_res.install_id_state == "valid",
                         "reachable": True,
@@ -626,7 +636,7 @@ def _dispatch_args(
                     }
                 else:
                     detail_msg = (
-                        f"Explicit gateway {validated_gw} is unreachable or returned invalid /api/status "
+                        f"Configured {diag_source} gateway {validated_gw} is unreachable or returned invalid /api/status "
                         "(check Hermes Gateway or HERMES_GATEWAY_ADDR)."
                     )
                     errors.append(detail_msg)
@@ -634,7 +644,7 @@ def _dispatch_args(
                         "ok": False,
                         "blocking": True,
                         "gatewayAddr": validated_gw,
-                        "discoveryMethod": "explicit",
+                        "discoveryMethod": diag_source,
                         "authRequired": None,
                         "installIdPresent": False,
                         "reachable": False,
@@ -759,6 +769,7 @@ def _dispatch_args(
             hostname=args.hostname,
             gateway_addr=gateway_addr,
             discovery_method=disc.method,
+            discovery_result=disc,
             hermes_home=bound_home,
         )
         instance_id = args.instance_id or ident["instance_id"]
@@ -840,11 +851,7 @@ def _dispatch_args(
                 bytes.fromhex(gw_pub_hex),
                 challenge,
             )
-            local_install_id = (
-                ident.get("gateway_install_id")
-                or read_local_install_id(saved_cfg=ident)
-                or probe_gateway_install_id(gateway_addr)
-            )
+            local_install_id = ident.get("gateway_install_id")
             tok_body: Dict[str, Any] = {
                 "code": cb_res["code"],
                 "code_verifier": verifier,
@@ -931,6 +938,7 @@ def _dispatch_args(
             hostname=args.hostname,
             gateway_addr=gateway_addr,
             discovery_method=disc.method,
+            discovery_result=disc,
             hermes_home=bound_home,
         )
         instance_id = args.instance_id or ident["instance_id"]

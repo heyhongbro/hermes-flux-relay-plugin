@@ -273,6 +273,9 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
             self.assertEqual(_check("   \n# comment only\n")["configuredMode"], "in_process")
             self.assertEqual(_check("? [1, 2]\n: bad\n")["configuredMode"], "indeterminate")
             self.assertEqual(_check("plugins:\n  isolation: ''\n")["configuredMode"], "in_process")
+            # D07 parity fixtures: indented root & deeper scalar continuation
+            self.assertEqual(_check("  plugins:\n    isolation: host\n")["configuredMode"], "host")
+            self.assertEqual(_check("plugins:\n  isolation:\n    host\n")["configuredMode"], "host")
 
     # PY-1C-27b: Forced stdlib YAML subset + independent runtimeHosted
     def test_py_1c_27b_forced_stdlib_yaml_and_runtime_hosted(self) -> None:
@@ -301,6 +304,34 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
             self.assertEqual(_check("plugins:\n  isolation: host # inline\n")["configuredMode"], "host")
             self.assertEqual(_check("plugins:\n  isolation: 'in_process'\n")["configuredMode"], "in_process")
             self.assertEqual(_check('plugins:\n  isolation: "host"\n')["configuredMode"], "host")
+            # D07: indented root & deeper scalar continuation match PyYAML (NEVER silently in_process!)
+            self.assertEqual(_check("  plugins:\n    isolation: host\n")["configuredMode"], "host")
+            self.assertEqual(_check("plugins:\n  isolation:\n    host\n")["configuredMode"], "host")
+            # Also verify doctor & status under forced stdlib match PyYAML on both D07 forms
+            for d07_yaml in ("  plugins:\n    isolation: host\n", "plugins:\n  isolation:\n    host\n"):
+                (home / "config.yaml").write_text(d07_yaml, encoding="utf-8")
+                if os.name != "nt":
+                    os.chmod(home / "config.yaml", 0o600)
+                with mock.patch.dict(sys.modules, {"yaml": None}), mock.patch.dict(os.environ, {"HERMES_HOME": str(home)}, clear=False):  # type: ignore[dict-item]
+                    os.environ.pop("HERMES_GATEWAY_ADDR", None)
+                    buf_d = io.StringIO()
+                    rc_d = run_cli(["--state-dir", str(home / "st"), "doctor", "--hermes-home", str(home)], stdout=buf_d)
+                    self.assertEqual(rc_d, 1)
+                    dj = json.loads(buf_d.getvalue())
+                    self.assertFalse(dj["ok"])
+                    self.assertEqual(dj["pluginsIsolation"], "host")
+                    self.assertFalse(dj["pluginsIsolationSupported"])
+                    buf_s = io.StringIO()
+                    rc_s = run_cli(["--state-dir", str(home / "st"), "status"], stdout=buf_s)
+                    self.assertEqual(rc_s, 0)
+                    sj = json.loads(buf_s.getvalue())
+                    self.assertEqual(sj["pluginsIsolation"], "host")
+                    self.assertFalse(sj["pluginsIsolationSupported"])
+            # Ambiguous multi-line scalar continuation / inconsistent root indent -> indeterminate
+            self.assertEqual(_check("plugins:\n  isolation:\n    host\n    extra\n")["configuredMode"], "indeterminate")
+            self.assertEqual(_check("plugins:\n  isolation:\n    nested: true\n")["configuredMode"], "indeterminate")
+            self.assertEqual(_check("  plugins:\n    isolation: host\nother: 1\n")["configuredMode"], "indeterminate")
+            self.assertEqual(_check("plugins:\n  isolation:\n    null\n")["configuredMode"], "in_process")
             self.assertEqual(_check("---\nplugins:\n  nested:\n    key: 1\n  isolation: host\n...\n")["configuredMode"], "host")
             self.assertEqual(_check("plugins:\n  isolation: # empty comment\n")["configuredMode"], "in_process")
             self.assertEqual(_check('plugins:\n  isolation: "in\\_process"\n')["configuredMode"], "in_process")
@@ -493,82 +524,135 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
                 os.chmod(home / "config.yaml", 0o600)
             install_plugin_dir(hermes_home=home, enable=False, force=True)
 
-            fake_disc = state_mod.GatewayDiscoveryResult(
-                addr="127.0.0.1:24707",
-                method="gated_local_verified",
-                proof_source="gateway.pid",
-                resolved_home=home,
-                install_id=None,
-                auth_required=True,
-                gateway_running=True,
+            # 1. Real live Hermes-shaped subprocess + real live verified sidecar PID control (ancillary PY-1C-29)
+            helper_code = (
+                "import http.server, json, os, sys\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        body = json.dumps({'auth_required': True, 'gateway_running': True, 'version': '1.1.2'}).encode()\n"
+                "        self.send_response(200); self.send_header('Content-Type','application/json')\n"
+                "        self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)\n"
+                "    def log_message(self, *a): pass\n"
+                "srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n"
+                "sys.stdout.write(json.dumps({'pid': os.getpid(), 'port': srv.server_address[1]}) + '\\n')\n"
+                "sys.stdout.flush()\n"
+                "srv.serve_forever()\n"
             )
-
-            with (
-                mock.patch.dict(os.environ, {"HERMES_HOME": str(home)}, clear=False),
-                mock.patch.object(cli_mod, "discover_gateway_with_evidence", return_value=fake_disc),
-            ):
-                os.environ.pop("HERMES_GATEWAY_ADDR", None)
-                # 1. Standalone parser (dest="command")
-                buf1 = io.StringIO()
-                rc1 = run_cli(["--state-dir", str(state_dir), "doctor", "--hermes-home", str(home)], stdout=buf1)
-                self.assertEqual(rc1, 0)
-                d1 = json.loads(buf1.getvalue())
-                self.assertTrue(d1["ok"])
-                self.assertEqual(set(d1["checks"].keys()), {"plugins_isolation", "gateway_discovery", "plugin_install", "local_state"})
-                for chk in d1["checks"].values():
-                    self.assertTrue(chk["ok"])
-                gw_chk = d1["checks"]["gateway_discovery"]
-                self.assertEqual(gw_chk["gatewayAddr"], "127.0.0.1:24707")
-                self.assertEqual(gw_chk["discoveryMethod"], "gated_local_verified")
-                self.assertTrue(gw_chk["authRequired"])
-                self.assertFalse(gw_chk["installIdPresent"])
-                # Unenrolled state emits non-blocking warning while ok stays True
-                self.assertTrue(any("not enrolled" in w.lower() for w in d1["warnings"]))
-
-                # 2. Nested `hermes relay` parser (dest="relay_command")
-                import argparse
-
-                top = argparse.ArgumentParser(prog="hermes")
-                sub = top.add_subparsers(dest="top_cmd")
-                relay_sp = sub.add_parser("relay")
-                setup_hermes_cli_parser(relay_sp)
-                ns = top.parse_args(["relay", "--state-dir", str(state_dir), "doctor", "--hermes-home", str(home)])
-                buf2 = io.StringIO()
-                rc2 = handle_hermes_cli_args(ns, stdout=buf2)
-                self.assertEqual(rc2, 0)
-                self.assertTrue(json.loads(buf2.getvalue())["ok"])
-
-                # 3. Missing plugin install produces non-blocking warning while keeping ok == True, exit 0
-                home_no_plugin = root / "home-no-plugin"
-                home_no_plugin.mkdir()
+            script = root / "hermes_cli" / "web_server.py"
+            script.parent.mkdir(parents=True)
+            script.write_text(helper_code, encoding="utf-8")
+            gw_proc = subprocess.Popen(
+                [sys.executable, str(script), "serve", "--port", "0"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            fake_sidecar_script = root / "hermes-flux-relay-sidecar.py"
+            fake_sidecar_script.write_text("import time; time.sleep(30)\n", encoding="utf-8")
+            sidecar_proc = subprocess.Popen(
+                [sys.executable, str(fake_sidecar_script)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                assert gw_proc.stdout is not None
+                ready_line = gw_proc.stdout.readline()
+                self.assertTrue(ready_line.strip())
+                ready = json.loads(ready_line)
+                child_pid = int(ready["pid"])
+                child_port = int(ready["port"])
+                inspector = state_mod._DefaultOSInspector()
+                live_child = inspector.inspect_process(child_pid)
+                self.assertTrue(live_child.alive)
+                start_val = int(live_child.start_ticks or 0) if sys.platform.startswith("linux") else round(float(live_child.create_time or 0.0) * 100.0)
+                gpid: Dict[str, Any] = {"pid": child_pid, "kind": "hermes-gateway", "hermes_home": str(home), "start_time": start_val}
+                if live_child.pidns:
+                    gpid["pidns"] = live_child.pidns
+                (home / "gateway.pid").write_text(json.dumps(gpid), encoding="utf-8")
                 if os.name != "nt":
-                    os.chmod(home_no_plugin, 0o700)
-                (home_no_plugin / "config.yaml").write_text("plugins:\n  isolation: in_process\n", encoding="utf-8")
-                if os.name != "nt":
-                    os.chmod(home_no_plugin / "config.yaml", 0o600)
-                buf3 = io.StringIO()
-                rc3 = run_cli(
-                    ["--state-dir", str(state_dir), "doctor", "--hermes-home", str(home_no_plugin)],
-                    stdout=buf3,
+                    os.chmod(home / "gateway.pid", 0o600)
+                # Write live verified sidecar.pid pointing to our running child
+                (state_dir / "sidecar.pid").write_text(
+                    json.dumps({"pid": sidecar_proc.pid, "bin_path": str(fake_sidecar_script)}),
+                    encoding="utf-8",
                 )
-                self.assertEqual(rc3, 0)
-                d3 = json.loads(buf3.getvalue())
-                self.assertTrue(d3["ok"])
-                self.assertFalse(d3["checks"]["plugin_install"]["blocking"])
-                self.assertFalse(d3["checks"]["plugin_install"]["installed"])
-                self.assertTrue(any("not installed" in w.lower() for w in d3["warnings"]))
 
-                # 4. Unknown literal plugins.isolation produces non-blocking warning while ok == True
-                (home_no_plugin / "config.yaml").write_text("plugins:\n  isolation: sandbox_future\n", encoding="utf-8")
-                buf4 = io.StringIO()
-                rc4 = run_cli(
-                    ["--state-dir", str(state_dir), "doctor", "--hermes-home", str(home_no_plugin)],
-                    stdout=buf4,
-                )
-                self.assertEqual(rc4, 0)
-                d4 = json.loads(buf4.getvalue())
-                self.assertTrue(d4["ok"])
-                self.assertTrue(any("sandbox_future" in w for w in d4["warnings"]))
+                with mock.patch.dict(os.environ, {"HERMES_HOME": str(home)}, clear=False):
+                    os.environ.pop("HERMES_GATEWAY_ADDR", None)
+                    # Standalone parser (dest="command") against REAL discovered child
+                    buf1 = io.StringIO()
+                    rc1 = run_cli(["--state-dir", str(state_dir), "doctor", "--hermes-home", str(home)], stdout=buf1)
+                    self.assertEqual(rc1, 0, buf1.getvalue())
+                    d1 = json.loads(buf1.getvalue())
+                    self.assertTrue(d1["ok"])
+                    self.assertEqual(set(d1["checks"].keys()), {"plugins_isolation", "gateway_discovery", "plugin_install", "local_state"})
+                    for chk in d1["checks"].values():
+                        self.assertTrue(chk["ok"])
+                    gw_chk = d1["checks"]["gateway_discovery"]
+                    self.assertEqual(gw_chk["gatewayAddr"], f"127.0.0.1:{child_port}")
+                    self.assertEqual(gw_chk["discoveryMethod"], "gated_local_verified")
+                    self.assertTrue(gw_chk["authRequired"])
+                    self.assertFalse(gw_chk["installIdPresent"])
+                    self.assertTrue(d1["checks"]["local_state"]["sidecarRunning"])
+                    self.assertFalse(d1["checks"]["local_state"]["sidecarStalePid"])
+                    self.assertTrue(any("not enrolled" in w.lower() for w in d1["warnings"]))
+
+                    # Nested `hermes relay` parser (dest="relay_command")
+                    import argparse
+
+                    top = argparse.ArgumentParser(prog="hermes")
+                    sub = top.add_subparsers(dest="top_cmd")
+                    relay_sp = sub.add_parser("relay")
+                    setup_hermes_cli_parser(relay_sp)
+                    ns = top.parse_args(["relay", "--state-dir", str(state_dir), "doctor", "--hermes-home", str(home)])
+                    buf2 = io.StringIO()
+                    rc2 = handle_hermes_cli_args(ns, stdout=buf2)
+                    self.assertEqual(rc2, 0)
+                    self.assertTrue(json.loads(buf2.getvalue())["ok"])
+
+                    # Missing plugin install produces non-blocking warning while keeping ok == True, exit 0
+                    home_no_plugin = root / "home-no-plugin"
+                    home_no_plugin.mkdir()
+                    if os.name != "nt":
+                        os.chmod(home_no_plugin, 0o700)
+                    (home_no_plugin / "config.yaml").write_text("plugins:\n  isolation: in_process\n", encoding="utf-8")
+                    if os.name != "nt":
+                        os.chmod(home_no_plugin / "config.yaml", 0o600)
+                    buf3 = io.StringIO()
+                    rc3 = run_cli(
+                        ["--state-dir", str(state_dir), "doctor", "--hermes-home", str(home_no_plugin), "--gateway-addr", f"127.0.0.1:{child_port}"],
+                        stdout=buf3,
+                    )
+                    self.assertEqual(rc3, 0)
+                    d3 = json.loads(buf3.getvalue())
+                    self.assertTrue(d3["ok"])
+                    self.assertFalse(d3["checks"]["plugin_install"]["blocking"])
+                    self.assertFalse(d3["checks"]["plugin_install"]["installed"])
+                    self.assertTrue(any("not installed" in w.lower() for w in d3["warnings"]))
+
+                    # Unknown literal plugins.isolation produces non-blocking warning while ok == True
+                    (home_no_plugin / "config.yaml").write_text("plugins:\n  isolation: sandbox_future\n", encoding="utf-8")
+                    buf4 = io.StringIO()
+                    rc4 = run_cli(
+                        ["--state-dir", str(state_dir), "doctor", "--hermes-home", str(home_no_plugin), "--gateway-addr", f"127.0.0.1:{child_port}"],
+                        stdout=buf4,
+                    )
+                    self.assertEqual(rc4, 0)
+                    d4 = json.loads(buf4.getvalue())
+                    self.assertTrue(d4["ok"])
+                    self.assertTrue(any("sandbox_future" in w for w in d4["warnings"]))
+            finally:
+                for p in (gw_proc, sidecar_proc):
+                    p.terminate()
+                    try:
+                        p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait(timeout=2)
+                    if p.stdout:
+                        p.stdout.close()
+                    if p.stderr:
+                        p.stderr.close()
 
     # PY-1C-30: doctor blocking failure modes vs warnings
     def test_py_1c_30_doctor_blocking_failures_and_stale_pid_warnings(self) -> None:
@@ -621,6 +705,42 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
                 j2 = json.loads(buf2.getvalue())
                 self.assertFalse(j2["checks"]["gateway_discovery"]["reachable"])
                 self.assertEqual(j2["checks"]["gateway_discovery"]["code"], "GATEWAY_UNREACHABLE")
+
+            # 2b. D06: Unlistened real loopback socket in HERMES_GATEWAY_ADDR == symmetric GATEWAY_UNREACHABLE with source="env"
+            import socket as _sock
+
+            s_un = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+            try:
+                s_un.bind(("127.0.0.1", 0))
+                unlistened_addr = f"127.0.0.1:{s_un.getsockname()[1]}"
+                with mock.patch.dict(os.environ, {"HERMES_GATEWAY_ADDR": unlistened_addr}, clear=False):
+                    buf_env = io.StringIO()
+                    rc_env = run_cli(["--state-dir", str(state_dir), "doctor", "--hermes-home", str(home)], stdout=buf_env)
+                    self.assertEqual(rc_env, 1)
+                    j_env = json.loads(buf_env.getvalue())
+                    self.assertFalse(j_env["ok"])
+                    self.assertEqual(j_env["checks"]["gateway_discovery"]["discoveryMethod"], "env")
+                    self.assertFalse(j_env["checks"]["gateway_discovery"]["reachable"])
+                    self.assertEqual(j_env["checks"]["gateway_discovery"]["code"], "GATEWAY_UNREACHABLE")
+
+                    buf_flg = io.StringIO()
+                    rc_flg = run_cli(
+                        ["--state-dir", str(state_dir), "doctor", "--hermes-home", str(home), "--gateway-addr", unlistened_addr],
+                        stdout=buf_flg,
+                    )
+                    self.assertEqual(rc_flg, 1)
+                    j_flg = json.loads(buf_flg.getvalue())
+                    self.assertEqual(j_flg["checks"]["gateway_discovery"]["discoveryMethod"], "explicit")
+                    self.assertEqual(j_flg["checks"]["gateway_discovery"]["code"], "GATEWAY_UNREACHABLE")
+
+                # Invalid HERMES_GATEWAY_ADDR -> INVALID_GATEWAY_ADDR with source="env"
+                with mock.patch.dict(os.environ, {"HERMES_GATEWAY_ADDR": "10.0.0.9:9119"}, clear=False):
+                    buf_badenv = io.StringIO()
+                    rc_badenv = run_cli(["--state-dir", str(state_dir), "doctor", "--hermes-home", str(home)], stdout=buf_badenv)
+                    self.assertEqual(rc_badenv, 1)
+                    self.assertEqual(json.loads(buf_badenv.getvalue())["checks"]["gateway_discovery"]["code"], "INVALID_GATEWAY_ADDR")
+            finally:
+                s_un.close()
 
             # 3. Ambiguous discovery failure includes HERMES_GATEWAY_ADDR hint
             with mock.patch.object(
@@ -849,6 +969,52 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
                             stdout=io.StringIO(),
                         )
             self.assertIn("in_process", err_early.getvalue())
+
+            # 4. Ancillary PY-1C-32: Host-mode Git & directory preservation with installation ENABLED (no --no-install-plugin)
+            for kind in ("git", "dir"):
+                pres_home = root / f"preserve-{kind}"
+                pres_state = root / f"preserve-state-{kind}"
+                pres_home.mkdir()
+                pres_state.mkdir()
+                if os.name != "nt":
+                    os.chmod(pres_home, 0o700)
+                (pres_home / "config.yaml").write_text("plugins:\n  isolation: host\n", encoding="utf-8")
+                if os.name != "nt":
+                    os.chmod(pres_home / "config.yaml", 0o600)
+                existing_plugin = pres_home / "plugins" / "hermes-flux-relay"
+                existing_plugin.mkdir(parents=True)
+                (existing_plugin / "plugin.yaml").write_text("name: hermes-flux-relay\nversion: 0.1.18\n", encoding="utf-8")
+                (existing_plugin / "custom_marker.txt").write_text(f"keep-{kind}\n", encoding="utf-8")
+                if kind == "git":
+                    (existing_plugin / ".git").mkdir()
+                    (existing_plugin / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+                before_plugin = _snapshot_tree(existing_plugin)
+
+                buf_p = io.StringIO()
+                err_p = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"HERMES_HOME": str(pres_home)}, clear=False),
+                    mock.patch("hermes_flux_relay.plugin_install.find_hermes_cli", return_value=None),
+                    mock.patch.object(sys, "stderr", err_p),
+                ):
+                    rc_p = run_cli(
+                        [
+                            "--state-dir",
+                            str(pres_state),
+                            "up",
+                            "--auth-key-stdin",
+                            "--gateway-addr",
+                            "127.0.0.1:18712",
+                        ],
+                        stdin=io.StringIO("hf_pre_preserve\n"),
+                        stdout=buf_p,
+                        http_json=fake_exchange,
+                    )
+                self.assertEqual(rc_p, 0, buf_p.getvalue())
+                pj = json.loads(buf_p.getvalue())
+                self.assertEqual(pj.get("pluginsIsolation"), "host")
+                self.assertIn("in_process", err_p.getvalue())
+                self.assertEqual(_snapshot_tree(existing_plugin), before_plugin, f"{kind} install must be preserved byte-for-byte")
 
     # PY-1C-33: indeterminate YAML blocking verdict in doctor & warning in status
     def test_py_1c_33_indeterminate_yaml_blocks_doctor_and_warns_status(self) -> None:

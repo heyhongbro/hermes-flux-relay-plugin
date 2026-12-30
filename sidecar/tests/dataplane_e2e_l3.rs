@@ -991,6 +991,7 @@ impl RecordedWsUpgrade {
 #[derive(Debug, Clone)]
 enum MockWsAction {
     AcceptEcho,
+    AcceptEchoNotifyClose(mpsc::UnboundedSender<String>),
     RejectHttp {
         status_line: String,
         headers: Vec<(String, String)>,
@@ -1104,6 +1105,7 @@ async fn start_generic_recording_gateway(
                         query,
                         headers: hdrs,
                     };
+                    let rec_query = rec.query.clone();
                     let action = ws_handler(&rec);
                     ws_c.lock().unwrap().push(rec);
 
@@ -1123,6 +1125,23 @@ async fn start_generic_recording_gateway(
                                     }
                                 }
                             }
+                        }
+                        MockWsAction::AcceptEchoNotifyClose(closed_tx) => {
+                            if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                                let _ = ws
+                                    .send(WsMessage::Text(r#"{"event":"gateway.ready"}"#.into()))
+                                    .await;
+                                while let Some(Ok(msg)) = ws.next().await {
+                                    if msg.is_text() || msg.is_binary() {
+                                        if ws.send(msg).await.is_err() {
+                                            break;
+                                        }
+                                    } else if msg.is_close() {
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = closed_tx.send(rec_query);
                         }
                         MockWsAction::RejectHttp {
                             status_line,
@@ -1477,6 +1496,7 @@ fn unique_l3_state_dir(tag: &str) -> std::path::PathBuf {
 
 struct L3SidecarFixture {
     handle: hermes_flux_relay_sidecar::tunnel::SidecarHandle,
+    events_rx: mpsc::UnboundedReceiver<SidecarEvent>,
     pop_ws_url: String,
     gw_tx_slot: Arc<RwLock<Option<mpsc::Sender<TunnelFrame>>>>,
     instance_id: String,
@@ -1553,6 +1573,7 @@ impl L3SidecarFixture {
 
         Self {
             handle,
+            events_rx: events,
             pop_ws_url,
             gw_tx_slot,
             instance_id,
@@ -1878,9 +1899,36 @@ async fn rs_1c_07_learning_get_put_delete_round_trip() {
 
     let recs = gw.take_http_requests();
     assert_eq!(recs.len(), 3);
-    assert_eq!((recs[0].method.as_str(), recs[0].path.as_str(), recs[0].query.as_str()), ("GET", "/api/learning/graph", "profile=default"));
-    assert_eq!((recs[1].method.as_str(), recs[1].path.as_str(), recs[1].header_first("content-type"), recs[1].body.as_slice()), ("PUT", "/api/learning/node", Some("application/json"), put_body.as_slice()));
-    assert_eq!((recs[2].method.as_str(), recs[2].path.as_str(), recs[2].query.as_str(), recs[2].header_first("content-type"), recs[2].body.as_slice()), ("DELETE", "/api/learning/node", "profile=default", Some("application/json"), del_body.as_slice()));
+    assert_eq!(
+        (
+            recs[0].method.as_str(),
+            recs[0].path.as_str(),
+            recs[0].query.as_str(),
+            recs[0].header_first("content-type"),
+            recs[0].body.as_slice(),
+        ),
+        ("GET", "/api/learning/graph", "profile=default", None, b"".as_slice())
+    );
+    assert_eq!(
+        (
+            recs[1].method.as_str(),
+            recs[1].path.as_str(),
+            recs[1].query.as_str(),
+            recs[1].header_first("content-type"),
+            recs[1].body.as_slice(),
+        ),
+        ("PUT", "/api/learning/node", "", Some("application/json"), put_body.as_slice())
+    );
+    assert_eq!(
+        (
+            recs[2].method.as_str(),
+            recs[2].path.as_str(),
+            recs[2].query.as_str(),
+            recs[2].header_first("content-type"),
+            recs[2].body.as_slice(),
+        ),
+        ("DELETE", "/api/learning/node", "profile=default", Some("application/json"), del_body.as_slice())
+    );
 
     gw.stop();
     fixture.cleanup();
@@ -1891,23 +1939,26 @@ async fn rs_1c_08_upstream_accurate_stage_1a_1b_route_round_trip() {
     let cli_priv = [0x63u8; 32];
     let cli_pub = X25519Pub::from(&StaticSecret::from(cli_priv)).to_bytes();
 
+    let rename_replies = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+        MockHttpReply { status_line: "200 OK".into(), headers: vec![], body: br#"{"ok":true}"#.to_vec() },
+        MockHttpReply { status_line: "409 Conflict".into(), headers: vec![], body: br#"{"code":"conflict"}"#.to_vec() },
+        MockHttpReply { status_line: "501 Not Implemented".into(), headers: vec![], body: br#"{"code":"atomic_rename_unsupported"}"#.to_vec() },
+    ])));
+    let rename_replies_c = Arc::clone(&rename_replies);
+
     let gw = start_generic_recording_gateway(
         SocketAddr::from(([127, 0, 0, 1], 0)),
-        Arc::new(|req| match (req.method.as_str(), req.path.as_str()) {
+        Arc::new(move |req| match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/api/status") => MockHttpReply {
                 status_line: "200 OK".into(),
                 headers: vec![("Content-Type".into(), "application/json".into())],
                 body: br#"{"auth_required":false,"version":"1.1.2"}"#.to_vec(),
             },
-            ("POST", "/api/fs/rename") => {
-                if req.query.contains("mode=conflict") {
-                    MockHttpReply { status_line: "409 Conflict".into(), headers: vec![], body: br#"{"code":"conflict"}"#.to_vec() }
-                } else if req.query.contains("mode=unsupported") {
-                    MockHttpReply { status_line: "501 Not Implemented".into(), headers: vec![], body: br#"{"code":"atomic_rename_unsupported"}"#.to_vec() }
-                } else {
-                    MockHttpReply { status_line: "200 OK".into(), headers: vec![], body: br#"{"ok":true}"#.to_vec() }
-                }
-            }
+            ("POST", "/api/fs/rename") => rename_replies_c
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(MockHttpReply { status_line: "500 Internal Server Error".into(), headers: vec![], body: vec![] }),
             ("GET", "/api/fs/stat") => MockHttpReply { status_line: "200 OK".into(), headers: vec![], body: br#"{"exists":true}"#.to_vec() },
             ("GET", "/api/memory/pending") => MockHttpReply { status_line: "200 OK".into(), headers: vec![], body: br#"{"items":[]}"#.to_vec() },
             ("POST", "/api/memory/pending/deadbeef/approve") => MockHttpReply { status_line: "200 OK".into(), headers: vec![], body: br#"{"approved":"deadbeef"}"#.to_vec() },
@@ -1941,8 +1992,8 @@ async fn rs_1c_08_upstream_accurate_stage_1a_1b_route_round_trip() {
 
     let cases: Vec<(&str, &str, &str, Vec<u8>, u32, &[u8])> = vec![
         ("POST", "/api/fs/rename", "profile=compat-profile", br#"{"path":"/tmp/a","name":"b"}"#.to_vec(), 200, br#"{"ok":true}"#),
-        ("POST", "/api/fs/rename", "profile=compat-profile&mode=conflict", br#"{"path":"/tmp/a","name":"b"}"#.to_vec(), 409, br#"{"code":"conflict"}"#),
-        ("POST", "/api/fs/rename", "profile=compat-profile&mode=unsupported", br#"{"path":"/tmp/a","name":"b"}"#.to_vec(), 501, br#"{"code":"atomic_rename_unsupported"}"#),
+        ("POST", "/api/fs/rename", "profile=compat-profile", br#"{"path":"/tmp/a","name":"b"}"#.to_vec(), 409, br#"{"code":"conflict"}"#),
+        ("POST", "/api/fs/rename", "profile=compat-profile", br#"{"path":"/tmp/a","name":"b"}"#.to_vec(), 501, br#"{"code":"atomic_rename_unsupported"}"#),
         ("GET", "/api/fs/stat", "path=%2Ftmp%2Fa", vec![], 200, br#"{"exists":true}"#),
         ("GET", "/api/memory/pending", "", vec![], 200, br#"{"items":[]}"#),
         ("POST", "/api/memory/pending/deadbeef/approve", "", vec![], 200, br#"{"approved":"deadbeef"}"#),
@@ -1976,10 +2027,17 @@ async fn rs_1c_08_upstream_accurate_stage_1a_1b_route_round_trip() {
     let recs = gw.take_http_requests();
     assert_eq!(recs.len(), cases.len());
     for (rec, (method, path, query, body, _, _)) in recs.iter().zip(cases.iter()) {
-        assert_eq!(rec.method, *method);
-        assert_eq!(rec.path, *path);
-        assert_eq!(rec.query, *query);
-        assert_eq!(rec.body, *body);
+        let exp_ct = if body.is_empty() { None } else { Some("application/json") };
+        assert_eq!(
+            (
+                rec.method.as_str(),
+                rec.path.as_str(),
+                rec.query.as_str(),
+                rec.header_first("content-type"),
+                rec.body.as_slice(),
+            ),
+            (*method, *path, *query, exp_ct, body.as_slice())
+        );
     }
 
     gw.stop();
@@ -2139,6 +2197,8 @@ async fn rs_1c_10_separated_cookie_jar_eviction_and_l3_revocation() {
     let cli_a_pub = X25519Pub::from(&StaticSecret::from(cli_a_priv)).to_bytes();
     let cli_b_pub = X25519Pub::from(&StaticSecret::from(cli_b_priv)).to_bytes();
 
+    let (ws_closed_tx, mut ws_closed_rx) = mpsc::unbounded_channel::<String>();
+    let ws_closed_tx_c = ws_closed_tx.clone();
     let gw = start_generic_recording_gateway(
         SocketAddr::from(([127, 0, 0, 1], 0)),
         Arc::new(|req| match (req.method.as_str(), req.path.as_str()) {
@@ -2162,11 +2222,11 @@ async fn rs_1c_10_separated_cookie_jar_eviction_and_l3_revocation() {
             },
             _ => MockHttpReply { status_line: "404 Not Found".into(), headers: vec![], body: vec![] },
         }),
-        Arc::new(|_| MockWsAction::AcceptEcho),
+        Arc::new(move |_| MockWsAction::AcceptEchoNotifyClose(ws_closed_tx_c.clone())),
     )
     .await;
 
-    let fixture = L3SidecarFixture::start("rs10", gw.addr, HashSet::from([cli_a_pub, cli_b_pub])).await;
+    let mut fixture = L3SidecarFixture::start("rs10", gw.addr, HashSet::from([cli_a_pub, cli_b_pub])).await;
     gw.reset_counts();
 
     let mut cli_a = MockRelayClient::connect(&fixture.pop_ws_url, &fixture.instance_id, cli_a_priv, fixture.gw_pub)
@@ -2252,10 +2312,44 @@ async fn rs_1c_10_separated_cookie_jar_eviction_and_l3_revocation() {
             .await
             .unwrap();
     }
-    // Wait briefly for sidecar to apply revocation and disconnect client_A
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Deterministically await SidecarEvent::ClientRevoked AND original client_A WS transport closure (D11, 0 sleep!)
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = fixture.events_rx.recv().await {
+            if matches!(ev, SidecarEvent::ClientRevoked { client_pub_key } if client_pub_key == cli_a_pub) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for SidecarEvent::ClientRevoked");
 
-    // Attempt reconnect from revoked client_A -> must be rejected; 0 upstream hits from client_A
+    let closed_query = tokio::time::timeout(Duration::from_secs(3), ws_closed_rx.recv())
+        .await
+        .expect("timed out waiting for original client_A WS stream closure")
+        .expect("ws_closed_rx dropped prematurely");
+    assert_eq!(closed_query, "ticket=a", "original client_A active WS transport must close on revocation");
+    assert!(ws_closed_rx.try_recv().is_err(), "client_B active WS transport must remain open");
+
+    // Attempt sending over the ORIGINAL revoked cli_a session -> must produce 0 upstream gateway hits
+    let stale_sid = cli_a.next_stream_id;
+    cli_a.next_stream_id += 2;
+    cli_a
+        .send_substream(
+            stale_sid,
+            YAMUX_FLAG_SYN | YAMUX_FLAG_FIN,
+            &SubstreamFrame {
+                payload: Some(Payload::HttpReqHead(HttpReqHead {
+                    method: "GET".into(),
+                    path: "/api/whoami".into(),
+                    query: String::new(),
+                    headers: vec![],
+                    has_body: false,
+                })),
+            },
+        )
+        .await;
+
+    // Attempt new connection from revoked client_A -> must fail with exact DEVICE_REVOKED code (D11)
     let reconn_a = MockRelayClient::connect(
         &fixture.pop_ws_url,
         &fixture.instance_id,
@@ -2263,7 +2357,11 @@ async fn rs_1c_10_separated_cookie_jar_eviction_and_l3_revocation() {
         fixture.gw_pub,
     )
     .await;
-    assert!(reconn_a.is_err(), "revoked client_A must be rejected on reconnect");
+    assert_eq!(
+        reconn_a.err().as_deref(),
+        Some("DEVICE_REVOKED"),
+        "revoked client_A must be rejected with exact DEVICE_REVOKED error code"
+    );
 
     // client_B remains authenticated on BOTH HTTP and WS
     let (sb2, _, body_b2, _) = cli_b
@@ -2457,13 +2555,16 @@ async fn rs_1c_12_ws_local_and_upstream_errors_502_and_closed_port_restart() {
 
     // 4. Stop disposable listener (closed port -> I/O failure -> 502), then restart on SAME port -> 101 succeeds!
     gw.stop();
-    // Wait deterministically until port is closed
-    for _ in 0..40 {
+    // Wait deterministically until port is closed and fail explicitly on exhaustion (D11)
+    let mut port_closed = false;
+    for _ in 0..80 {
         if tokio::net::TcpStream::connect(gw_addr).await.is_err() {
+            port_closed = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
+    assert!(port_closed, "disposable gateway listener port did not close before 502 check");
     let (_, ack_closed) = cli.open_ws("/api/ws", "case=ok").await;
     assert!(!ack_closed.ok && ack_closed.status == 502);
 
