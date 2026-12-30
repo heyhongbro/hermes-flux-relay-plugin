@@ -67,11 +67,22 @@ printf '%s' 'hf_pre_xxx' | hermes relay up --auth-key-stdin
 
 # Inspect plugin status, enrolled instance ID, and active sidecar PID
 hermes relay status
+hermes relay doctor
 
 # List and revoke authorized client devices
 hermes relay devices
 hermes relay revoke --device-id <device-id>
 ```
+
+## Plugin Isolation & Multi-Instance Gateway Configuration
+
+- **Requires `plugins.isolation: in_process`**: `hermes-flux-relay` registers a native gateway platform adapter (`flux_relay`) and CLI command (`hermes relay`). Because Hermes Agent skips `register_platform` and `register_cli_command` under `plugins.isolation: host`, ensure `$HERMES_HOME/config.yaml` uses `plugins.isolation: in_process`:
+  ```yaml
+  plugins:
+    isolation: in_process
+  ```
+- **Host-Mode Recovery Diagnostics**: When Hermes is configured with `plugins.isolation: host`, nested `hermes relay` commands are skipped. Run the standalone CLI (`hermes-flux-relay doctor` / `hermes-flux-relay status`) or the directory-installed module (`PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$HERMES_HOME/plugins/hermes-flux-relay python3 -W ignore::RuntimeWarning:runpy -m hermes_flux_relay.cli doctor` / `status`) to diagnose and verify recovery.
+- **Multi-Instance or Isolated Gated Gateways**: Auto-discovery fails closed whenever multiple gated gateways are active on the same host or local ownership cannot be uniquely proved. Set `HERMES_GATEWAY_ADDR=127.0.0.1:<port>` (or `[::1]:<port>`) or pass `--gateway-addr` explicitly to target a specific loopback instance.
 
 ## Core Security & Transport Features
 

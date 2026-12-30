@@ -29,6 +29,8 @@ capabilities:
   requires_env: []
 ```
 
+- **Runtime Isolation & Multi-Instance Targeting**: Requires `plugins.isolation: in_process` in `$HERMES_HOME/config.yaml` (because Hermes skips `register_platform` and `register_cli_command` in `host` isolation mode). If `plugins.isolation: host` is active, use standalone `hermes-flux-relay doctor` / `hermes-flux-relay status` or `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$HERMES_HOME/plugins/hermes-flux-relay python3 -W ignore::RuntimeWarning:runpy -m hermes_flux_relay.cli doctor` / `status` for read-only diagnostics. On multi-instance or isolated gated hosts, set `HERMES_GATEWAY_ADDR=127.0.0.1:<port>` (or `[::1]:<port>`) explicitly.
+
 ## Release-First Submission Checklist
 
 1. **Merge compliance & lifecycle changes to `main`**: Ensure all L1/L2/L3 CI checks and `hermes plugins validate` pass cleanly.

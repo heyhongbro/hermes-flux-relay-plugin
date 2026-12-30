@@ -488,6 +488,10 @@ def _ensure_real_hermes_platform_stubs_or_imports(
                 self.platform = platform
                 self._running = False
 
+            @property
+            def is_connected(self) -> bool:
+                return self._running
+
             def _mark_connected(self) -> None:
                 self._running = True
 
@@ -540,6 +544,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
 
     try:
+        if os.name != "nt":
+            # Ensure created directories and child Hermes config files do not inherit permissive 0002/0000 container umask
+            os.umask(0o022)
         with tempfile.TemporaryDirectory(
             prefix="hermes-host-verify-",
             ignore_cleanup_errors=(os.name == "nt"),
@@ -549,11 +556,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             isolated_home.mkdir(parents=True, exist_ok=True)
             hermes_home = tmp_path / "hermes-home"
             hermes_home.mkdir(parents=True, exist_ok=True)
-            (hermes_home / "install_id").write_text(f"{state.install_id}\n", encoding="utf-8")
-            (hermes_home / "gateway_state.json").write_text(
+            install_id_file = hermes_home / "install_id"
+            gw_state_file = hermes_home / "gateway_state.json"
+            install_id_file.write_text(f"{state.install_id}\n", encoding="utf-8")
+            gw_state_file.write_text(
                 json.dumps({"install_id": state.install_id, "listener_base": f"http://{gw_addr}"}),
                 encoding="utf-8",
             )
+            if os.name != "nt":
+                os.chmod(isolated_home, 0o700)
+                os.chmod(hermes_home, 0o700)
+                os.chmod(install_id_file, 0o600)
+                os.chmod(gw_state_file, 0o600)
 
             env = os.environ.copy()
             env["HOME"] = str(isolated_home)
@@ -739,8 +753,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     }
                     if sidecar_bin is not None:
                         extra["sidecar_bin"] = str(sidecar_bin)
-                    stub_cfg = types.SimpleNamespace(extra=extra)
+                    stub_cfg = types.SimpleNamespace(enabled=True, extra=extra)
+                    disabled_cfg = types.SimpleNamespace(enabled=False, extra=extra)
+                    invalid_cfg = types.SimpleNamespace(
+                        enabled=True,
+                        extra={"gateway_addr": "10.0.0.5:9119"},
+                    )
                     assert plat_info["validate_config"](stub_cfg) is True
+                    assert plat_info["validate_config"](invalid_cfg) is False
+                    assert plat_info["is_connected"](stub_cfg) is True
+                    assert plat_info["is_connected"](disabled_cfg) is False
+                    assert plat_info["is_connected"](invalid_cfg) is False
 
                     if is_real_host:
                         # Real Hermes Platform("flux_relay") must succeed when loaded by Hermes host.
@@ -751,7 +774,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
                     if sidecar_bin is not None:
                         assert asyncio.run(adapter.connect()) is True
-                        assert bool(getattr(adapter, "_running", False)) is True
+                        assert adapter.is_connected is True
                         assert plat_info["is_connected"](stub_cfg) is True
 
                         _wait_until(
@@ -806,14 +829,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 f"missing HERMES_RELAY_INSTANCE_ID in /proc/{pid1}/environ"
                             )
 
-                        # Kill real Rust sidecar and verify truthful liveness + watchdog auto-restart
+                        # Kill real Rust sidecar and verify truthful liveness + watchdog auto-restart.
+                        # Under the VPS-F3 contract, plat_info["is_connected"](cfg) is Hermes's
+                        # platform enablement gate (True for valid enabled config, False for
+                        # disabled/invalid config) so reconcile never stops standby/respawn,
+                        # while live sidecar status lives on adapter.is_connected and mgr.is_running().
                         proc1.kill()
                         proc1.wait(timeout=5)
-                        assert plat_info["is_connected"](stub_cfg) is False
+                        assert mgr.is_running() is False
+                        assert plat_info["is_connected"](stub_cfg) is True
+                        assert plat_info["is_connected"](disabled_cfg) is False
 
                         _wait_until(
                             lambda: (
                                 mgr.is_running()
+                                and adapter.is_connected
                                 and mgr.process is not None
                                 and mgr.process.pid != pid1
                                 and ws_pop.auth_hello_count >= 2
@@ -822,24 +852,30 @@ def main(argv: Optional[List[str]] = None) -> int:
                             label="watchdog respawn of real Rust sidecar + second WS AuthHello",
                         )
                         pid2 = mgr.process.pid  # type: ignore[union-attr]
+                        assert adapter.is_connected is True
                         assert plat_info["is_connected"](stub_cfg) is True
 
                         asyncio.run(adapter.disconnect())
-                        assert bool(getattr(adapter, "_running", False)) is False
-                        assert plat_info["is_connected"](stub_cfg) is False
+                        assert adapter.is_connected is False
+                        assert mgr.is_running() is False
                         assert mgr.process is None
+                        assert plat_info["is_connected"](stub_cfg) is True
+                        assert plat_info["is_connected"](disabled_cfg) is False
 
                         # Verify on_unload callback cleans up a running sidecar
                         assert asyncio.run(adapter.connect()) is True
                         _wait_until(
-                            lambda: mgr.is_running() and ws_pop.auth_hello_count >= 3,
+                            lambda: mgr.is_running() and adapter.is_connected and ws_pop.auth_hello_count >= 3,
                             timeout=10.0,
                             label="reconnect before on_unload check + third WS AuthHello",
                         )
                         pid3 = mgr.process.pid  # type: ignore[union-attr]
                         unload_cbs[0]()
-                        assert plat_info["is_connected"](stub_cfg) is False
+                        assert adapter.is_connected is False
+                        assert mgr.is_running() is False
                         assert mgr.process is None
+                        assert plat_info["is_connected"](stub_cfg) is True
+                        assert plat_info["is_connected"](disabled_cfg) is False
 
                         summary["checks"]["realSidecarLifecycle"] = {
                             "pid1": pid1,
@@ -879,6 +915,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     dash_mod = _load_plugin_module(dash_api_path)
                     built_router = upstream_dashboard_router(dash_mod, "hermes-flux-relay")
                     assert built_router is not None
+                    dash_api_src = dash_api_path.read_text(encoding="utf-8")
+                    assert "active_host_bound=True" in dash_api_src, "installed dashboard/api.py must pass active_host_bound=True"
 
                     # Also verify our production router builder enforces auth/CSRF/DNS-rebind/409/fast-return
                     pkg_api = importlib.import_module("hermes_flux_relay_dashboard_pkg.dashboard_api")

@@ -29,7 +29,7 @@ from hermes_flux_relay.platform_adapter import (  # noqa: E402
     is_connected_check,
     validate_config,
 )
-from hermes_flux_relay.state import PLUGIN_VERSION, load_config  # noqa: E402
+from hermes_flux_relay.state import PLUGIN_VERSION, load_config, probe_gateway_status  # noqa: E402
 
 
 def _start_loopback_http_server(handler_cls):
@@ -294,13 +294,17 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                     def __init__(self, config=None, platform=None) -> None:
                         self.config = config
                         self.platform = platform
-                        self.connected = False
+                        self._running = False
+
+                    @property
+                    def is_connected(self) -> bool:
+                        return self._running
 
                     def _mark_connected(self) -> None:
-                        self.connected = True
+                        self._running = True
 
                     def _mark_disconnected(self) -> None:
-                        self.connected = False
+                        self._running = False
 
                 gateway_cfg_mod.Platform = StubPlatform
                 gateway_base_mod.BasePlatformAdapter = StubBasePlatformAdapter
@@ -324,11 +328,12 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                 ):
                     adapter = build_relay_adapter(stub_cfg, mgr)
                     self.assertEqual(adapter.platform.value, PLATFORM_NAME)
+                    self.assertFalse(hasattr(adapter, "connected"))
 
                     async def exercise():
                         ok = await adapter.connect()
                         self.assertTrue(ok)
-                        self.assertTrue(adapter.connected)
+                        self.assertTrue(adapter.is_connected)
                         self.assertEqual(len(spawned), 1)
                         self.assertEqual(spawned[0].cmd, [str(fake_bin)])
                         self.assertEqual(spawned[0].env["HERMES_GATEWAY_ADDR"], gw_addr)
@@ -336,7 +341,7 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                         res = await adapter.send("chat_1", "hi")
                         self.assertFalse(res.success)
                         await adapter.disconnect()
-                        self.assertFalse(adapter.connected)
+                        self.assertFalse(adapter.is_connected)
                         self.assertTrue(spawned[0].terminated)
 
                     asyncio.run(exercise())
@@ -444,7 +449,21 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                         spawn_event.set()
                     return p
 
-                mgr = SidecarLifecycleManager(popen_fn=fake_popen, watch_interval_sec=0.05)
+                hermes_home = tmp_path / "hermes-home"
+                hermes_home.mkdir()
+                probed_addrs: list[str] = []
+                probed_lock = threading.Lock()
+
+                def recording_probe(addr: str):
+                    with probed_lock:
+                        probed_addrs.append(addr)
+                    return probe_gateway_status(addr)
+
+                mgr = SidecarLifecycleManager(
+                    popen_fn=fake_popen,
+                    watch_interval_sec=0.05,
+                    probe_status_fn=recording_probe,
+                )
 
                 gateway_mod = types.ModuleType("gateway")
                 gateway_cfg_mod = types.ModuleType("gateway.config")
@@ -464,13 +483,17 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                     def __init__(self, config=None, platform=None) -> None:
                         self.config = config
                         self.platform = platform
-                        self.connected = False
+                        self._running = False
+
+                    @property
+                    def is_connected(self) -> bool:
+                        return self._running
 
                     def _mark_connected(self) -> None:
-                        self.connected = True
+                        self._running = True
 
                     def _mark_disconnected(self) -> None:
-                        self.connected = False
+                        self._running = False
 
                 gateway_cfg_mod.Platform = StubPlatform
                 gateway_base_mod.BasePlatformAdapter = StubBasePlatformAdapter
@@ -493,47 +516,91 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                     }
                 )
 
-                with mock.patch.dict(
-                    sys.modules,
-                    {
-                        "gateway": gateway_mod,
-                        "gateway.config": gateway_cfg_mod,
-                        "gateway.platforms": gateway_plat_mod,
-                        "gateway.platforms.base": gateway_base_mod,
-                    },
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "HOME": str(tmp_path),
+                            "USERPROFILE": str(tmp_path),
+                            "HERMES_HOME": str(hermes_home),
+                        },
+                        clear=False,
+                    ),
+                    mock.patch.dict(
+                        sys.modules,
+                        {
+                            "gateway": gateway_mod,
+                            "gateway.config": gateway_cfg_mod,
+                            "gateway.platforms": gateway_plat_mod,
+                            "gateway.platforms.base": gateway_base_mod,
+                        },
+                    ),
                 ):
-                    # Unenrolled connect enters standby without marking connected
-                    standby_mgr = SidecarLifecycleManager(popen_fn=fake_popen, watch_interval_sec=0)
-                    standby_adapter = build_relay_adapter(unenrolled_cfg, standby_mgr)
-                    self.assertTrue(asyncio.run(standby_adapter.connect()))
-                    self.assertFalse(standby_adapter.connected)
-                    self.assertFalse(is_connected_check(unenrolled_cfg, standby_mgr))
+                    for env_key in (
+                        "HERMES_GATEWAY_ADDR",
+                        "HERMES_DASHBOARD_PORT",
+                        "HERMES_SERVE_PORT",
+                        "HERMES_WEBAPP_PORT",
+                        "HERMES_RELAY_STATE_DIR",
+                        "HERMES_DATA_DIR_SUFFIX",
+                    ):
+                        os.environ.pop(env_key, None)
 
-                    # Enrolled connect starts sidecar and truthfully reports liveness
+                    # Unenrolled connect enters standby without marking connected, while keeping
+                    # the Hermes platform enablement gate True so reconcile does not stop standby.
+                    standby_mgr = SidecarLifecycleManager(
+                        popen_fn=fake_popen,
+                        watch_interval_sec=0,
+                        probe_status_fn=recording_probe,
+                    )
+                    standby_adapter = build_relay_adapter(unenrolled_cfg, standby_mgr)
+                    self.assertFalse(hasattr(standby_adapter, "connected"))
+                    self.assertTrue(asyncio.run(standby_adapter.connect()))
+                    self.assertFalse(standby_adapter.is_connected)
+                    self.assertFalse(standby_mgr.is_running())
+                    self.assertTrue(is_connected_check(unenrolled_cfg, standby_mgr))
+
+                    # Enrolled connect starts sidecar and truthfully reports liveness on adapter.is_connected / mgr
                     adapter = build_relay_adapter(stub_cfg, mgr)
+                    self.assertFalse(hasattr(adapter, "connected"))
                     self.assertTrue(asyncio.run(adapter.connect()))
-                    self.assertTrue(adapter.connected)
+                    self.assertTrue(adapter.is_connected)
+                    self.assertTrue(mgr.is_running())
                     self.assertTrue(is_connected_check(stub_cfg, mgr))
                     self.assertEqual(len(spawned), 1)
 
-                    # Crash sidecar: is_connected_check must NOT fall back to validate_config
+                    # Crash sidecar: live status (adapter.is_connected / mgr.is_running) must drop to False,
+                    # while is_connected_check remains True so Hermes reconcile does not kill the watchdog.
                     self.assertTrue(validate_config(stub_cfg))
                     spawned[0].crash(1)
                     self.assertTrue(respawn_started.wait(timeout=3.0), "watchdog did not detect crash")
-                    self.assertFalse(is_connected_check(stub_cfg, mgr))
+                    self.assertFalse(adapter.is_connected)
+                    self.assertFalse(mgr.is_running())
+                    self.assertTrue(is_connected_check(stub_cfg, mgr))
                     allow_respawn.set()
 
-                    # Watchdog respawns sidecar automatically
+                    # Watchdog respawns sidecar automatically and flips live status back to True
                     self.assertTrue(spawn_event.wait(timeout=3.0), "watchdog did not restart crashed sidecar")
                     deadline = time.monotonic() + 2.0
-                    while not is_connected_check(stub_cfg, mgr) and time.monotonic() < deadline:
+                    while not (adapter.is_connected and mgr.is_running()) and time.monotonic() < deadline:
                         time.sleep(0.02)
+                    self.assertTrue(adapter.is_connected)
+                    self.assertTrue(mgr.is_running())
                     self.assertTrue(is_connected_check(stub_cfg, mgr))
 
                     asyncio.run(adapter.disconnect())
-                    self.assertFalse(adapter.connected)
-                    self.assertFalse(is_connected_check(stub_cfg, mgr))
+                    self.assertFalse(adapter.is_connected)
+                    self.assertFalse(mgr.is_running())
+                    self.assertFalse(
+                        is_connected_check(types.SimpleNamespace(enabled=False, extra=stub_cfg.extra), mgr)
+                    )
+                    self.assertTrue(is_connected_check(stub_cfg, mgr))
                     self.assertTrue(spawned[-1].terminated)
+                    with probed_lock:
+                        observed = list(probed_addrs)
+                    self.assertGreaterEqual(len(observed), 1)
+                    self.assertEqual(set(observed), {gw_addr})
+                    self.assertNotIn("127.0.0.1:9119", observed)
         finally:
             gw_srv.shutdown()
             gw_srv.server_close()
@@ -607,17 +674,29 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                     def __init__(self, config=None, platform=None) -> None:
                         self.config = config
                         self.platform = platform
-                        self.connected = False
+                        self._running = False
+
+                    @property
+                    def is_connected(self) -> bool:
+                        return self._running
 
                     def _mark_connected(self) -> None:
-                        self.connected = True
+                        self._running = True
 
                     def _mark_disconnected(self) -> None:
-                        self.connected = False
+                        self._running = False
 
                 gateway_cfg_mod.Platform = StubPlatform
                 gateway_base_mod.BasePlatformAdapter = StubBasePlatformAdapter
                 gateway_base_mod.SendResult = StubSendResult
+
+                probed_addrs: list[str] = []
+                probed_lock = threading.Lock()
+
+                def recording_probe(addr: str):
+                    with probed_lock:
+                        probed_addrs.append(addr)
+                    return probe_gateway_status(addr)
 
                 with mock.patch.dict(
                     os.environ,
@@ -628,13 +707,24 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                     },
                     clear=False,
                 ):
-                    os.environ.pop("HERMES_RELAY_STATE_DIR", None)
-                    os.environ.pop("HERMES_GATEWAY_ADDR", None)
+                    for env_key in (
+                        "HERMES_RELAY_STATE_DIR",
+                        "HERMES_GATEWAY_ADDR",
+                        "HERMES_DASHBOARD_PORT",
+                        "HERMES_SERVE_PORT",
+                        "HERMES_WEBAPP_PORT",
+                        "HERMES_DATA_DIR_SUFFIX",
+                    ):
+                        os.environ.pop(env_key, None)
                     seeded = env_enablement()
                     self.assertEqual(seeded, {"state_dir": str(state_dir)})
                     self.assertTrue(validate_config(types.SimpleNamespace(extra=seeded)))
 
-                    mgr = SidecarLifecycleManager(popen_fn=LiveProc, watch_interval_sec=0.1)
+                    mgr = SidecarLifecycleManager(
+                        popen_fn=LiveProc,
+                        watch_interval_sec=0.1,
+                        probe_status_fn=recording_probe,
+                    )
                     cfg = types.SimpleNamespace(
                         extra={
                             "state_dir": str(state_dir),
@@ -652,9 +742,11 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                         },
                     ):
                         adapter = build_relay_adapter(cfg, mgr)
+                        self.assertFalse(hasattr(adapter, "connected"))
                         self.assertTrue(asyncio.run(adapter.connect()))
-                        self.assertFalse(adapter.connected)
-                        self.assertFalse(is_connected_check(cfg, mgr))
+                        self.assertFalse(adapter.is_connected)
+                        self.assertFalse(mgr.is_running())
+                        self.assertTrue(is_connected_check(cfg, mgr))
                         self.assertEqual(len(spawned), 0)
 
                         state_dir.mkdir(parents=True, exist_ok=True)
@@ -678,15 +770,25 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
 
                         self.assertTrue(spawn_event.wait(timeout=3.0), "standby watcher did not start sidecar after enrollment")
                         deadline = time.monotonic() + 2.0
-                        while not (adapter.connected and is_connected_check(cfg, mgr)) and time.monotonic() < deadline:
+                        while not (adapter.is_connected and mgr.is_running()) and time.monotonic() < deadline:
                             time.sleep(0.02)
-                        self.assertTrue(adapter.connected)
+                        self.assertTrue(adapter.is_connected)
+                        self.assertTrue(mgr.is_running())
                         self.assertTrue(is_connected_check(cfg, mgr))
 
                         asyncio.run(adapter.disconnect())
-                        self.assertFalse(adapter.connected)
-                        self.assertFalse(is_connected_check(cfg, mgr))
+                        self.assertFalse(adapter.is_connected)
+                        self.assertFalse(mgr.is_running())
+                        self.assertFalse(
+                            is_connected_check(types.SimpleNamespace(enabled=False, extra=cfg.extra), mgr)
+                        )
+                        self.assertTrue(is_connected_check(cfg, mgr))
                         self.assertTrue(spawned[-1].terminated)
+                        with probed_lock:
+                            observed = list(probed_addrs)
+                        self.assertGreaterEqual(len(observed), 1)
+                        self.assertEqual(set(observed), {gw_addr})
+                        self.assertNotIn("127.0.0.1:9119", observed)
         finally:
             gw_srv.shutdown()
             gw_srv.server_close()
@@ -1187,6 +1289,381 @@ class RelayPluginL3LifecycleTests(unittest.TestCase):
                 if p.poll() is None:
                     p.kill()
                     p.wait(timeout=2)
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_l3_vps_f3_reconcile_during_standby_discovery_wait_hot_enroll_and_restart(self) -> None:
+        """Regression for VPS-F3: Hermes v1.0.7/v1.1.2 reconcile_profile_platforms must not stop
+        flux_relay during enrolled discovery-wait standby, unenrolled hot-enroll standby,
+        transient sidecar crash respawn, or block hot re-enable after disable."""
+        install_id = "gw_vps_f3_reconcile"
+        gateway_ready = threading.Event()
+
+        class DelayedGatewayHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/api/status" and gateway_ready.is_set():
+                    body = json.dumps({"overall": "ok", "install_id": install_id}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(503)
+                self.end_headers()
+
+            def log_message(self, _fmt: str, *_args) -> None:  # noqa: D401
+                return
+
+        gw_srv, gw_addr = _start_loopback_http_server(DelayedGatewayHandler)
+
+        gateway_mod = types.ModuleType("gateway")
+        gateway_cfg_mod = types.ModuleType("gateway.config")
+        gateway_plat_mod = types.ModuleType("gateway.platforms")
+        gateway_base_mod = types.ModuleType("gateway.platforms.base")
+
+        class StubPlatform:
+            def __init__(self, value: str) -> None:
+                self.value = value
+
+        class StubSendResult:
+            def __init__(self, success: bool, error: str = "") -> None:
+                self.success = success
+                self.error = error
+
+        class StubBasePlatformAdapter:
+            def __init__(self, config=None, platform=None) -> None:
+                self.config = config
+                self.platform = platform
+                self._running = False
+
+            @property
+            def is_connected(self) -> bool:
+                return self._running
+
+            def _mark_connected(self) -> None:
+                self._running = True
+
+            def _mark_disconnected(self) -> None:
+                self._running = False
+
+        gateway_cfg_mod.Platform = StubPlatform
+        gateway_base_mod.BasePlatformAdapter = StubBasePlatformAdapter
+        gateway_base_mod.SendResult = StubSendResult
+
+        class FakeRegistry:
+            def __init__(self) -> None:
+                self.platform_entry: dict[str, object] = {}
+
+            def register_platform(self, **kwargs) -> None:
+                self.platform_entry = dict(kwargs)
+
+        class CrashableSidecar:
+            def __init__(self) -> None:
+                self._rc: int | None = None
+                self.terminated = False
+
+            def poll(self):
+                return self._rc
+
+            def crash(self, code: int = 1) -> None:
+                self._rc = code
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self._rc = 0
+
+            def wait(self, timeout=None):  # noqa: ARG002
+                if self._rc is None:
+                    self._rc = 0
+                return self._rc
+
+            def kill(self) -> None:
+                self._rc = -9
+
+        def _simulate_hermes_reconcile(
+            entry: dict[str, object],
+            adapter_obj: object,
+            reconcile_cfg: object,
+        ) -> bool:
+            """Mirrors Hermes v1.0.7/v1.1.2 config_env + reconcile_profile_platforms decision."""
+            check_fn = entry["is_connected"]
+            if not check_fn(reconcile_cfg):
+                asyncio.run(adapter_obj.disconnect())
+                return False
+            return True
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                hermes_home = tmp_path / "hermes-home"
+                hermes_home.mkdir()
+                fake_bin = tmp_path / "hermes-flux-sidecar"
+                fake_bin.write_bytes(b"fake")
+
+                probed_addrs: list[str] = []
+                probed_lock = threading.Lock()
+
+                def recording_probe(addr: str):
+                    with probed_lock:
+                        probed_addrs.append(addr)
+                    return probe_gateway_status(addr)
+
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "HOME": str(tmp_path),
+                            "USERPROFILE": str(tmp_path),
+                            "HERMES_HOME": str(hermes_home),
+                        },
+                        clear=False,
+                    ),
+                    mock.patch.dict(
+                        sys.modules,
+                        {
+                            "gateway": gateway_mod,
+                            "gateway.config": gateway_cfg_mod,
+                            "gateway.platforms": gateway_plat_mod,
+                            "gateway.platforms.base": gateway_base_mod,
+                        },
+                    ),
+                ):
+                    for env_key in (
+                        "HERMES_GATEWAY_ADDR",
+                        "HERMES_DASHBOARD_PORT",
+                        "HERMES_SERVE_PORT",
+                        "HERMES_WEBAPP_PORT",
+                        "HERMES_RELAY_STATE_DIR",
+                        "HERMES_DATA_DIR_SUFFIX",
+                    ):
+                        os.environ.pop(env_key, None)
+
+                    # --- Scenario 1: Enrolled implicit-discovery standby (exact VPS-F3 reproduction) ---
+                    enrolled_state_dir = tmp_path / "enrolled-standby"
+                    enrolled_state_dir.mkdir()
+                    (enrolled_state_dir / "config.json").write_text(
+                        json.dumps(
+                            {
+                                "instance_id": "inst_vps_f3_enrolled",
+                                "gateway_install_id": install_id,
+                                "control_plane_url": "http://127.0.0.1:4100",
+                                "gateway_addr": gw_addr,
+                                "pop_manifest_b64": "AQID",
+                                "root_pub_key_hex": "11" * 32,
+                                "ed25519_seed_hex": "22" * 32,
+                                "x25519_seed_hex": "33" * 32,
+                                "gw_identity_pub_key_hex": "44" * 32,
+                                "gw_pub_key_hex": "55" * 32,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+
+                    spawned_1: list[CrashableSidecar] = []
+                    first_spawn_1 = threading.Event()
+                    respawn_started_1 = threading.Event()
+                    allow_respawn_1 = threading.Event()
+                    second_spawn_1 = threading.Event()
+                    reenable_spawn_1 = threading.Event()
+
+                    def fake_popen_1(_cmd, env=None):  # noqa: ARG001
+                        idx = len(spawned_1)
+                        if idx == 1:
+                            respawn_started_1.set()
+                            allow_respawn_1.wait(timeout=3.0)
+                        proc = CrashableSidecar()
+                        spawned_1.append(proc)
+                        if idx == 0:
+                            first_spawn_1.set()
+                        elif idx == 1:
+                            second_spawn_1.set()
+                        elif idx == 2:
+                            reenable_spawn_1.set()
+                        return proc
+
+                    registry_1 = FakeRegistry()
+                    mgr_1 = register(
+                        registry_1,
+                        live_gateway_fallback_delay_sec=0,
+                        live_gateway_watch_interval_sec=0.05,
+                    )
+                    mgr_1._popen_fn = fake_popen_1
+                    mgr_1._probe_status_fn = recording_probe
+                    try:
+                        plat_cfg_1 = types.SimpleNamespace(
+                            enabled=True,
+                            extra={
+                                "state_dir": str(enrolled_state_dir),
+                                "sidecar_bin": str(fake_bin),
+                                "watch_interval_sec": 0.05,
+                            },
+                        )
+                        adapter_1 = registry_1.platform_entry["adapter_factory"](plat_cfg_1)
+                        self.assertFalse(hasattr(adapter_1, "connected"))
+                        self.assertTrue(asyncio.run(adapter_1.connect()))
+                        # Gateway Webapp has not bound yet -> standby (started=True, running=False)
+                        self.assertTrue(mgr_1.started)
+                        self.assertFalse(mgr_1.is_running())
+                        self.assertFalse(adapter_1.is_connected)
+                        self.assertEqual(len(spawned_1), 0)
+
+                        # Hermes v1.0.7/v1.1.2 fires plugin-loaded-during-start reconcile while in standby
+                        reconcile_cfg_1 = types.SimpleNamespace(enabled=True, extra=dict(plat_cfg_1.extra))
+                        self.assertTrue(
+                            _simulate_hermes_reconcile(registry_1.platform_entry, adapter_1, reconcile_cfg_1),
+                            "VPS-F3 regression: reconcile stopped flux_relay during enrolled discovery standby",
+                        )
+                        self.assertTrue(mgr_1.started)
+                        self.assertFalse(mgr_1.stopped)
+
+                        # Embedded Webapp binds /api/status -> surviving watcher spawns sidecar
+                        gateway_ready.set()
+                        self.assertTrue(
+                            first_spawn_1.wait(timeout=3.0),
+                            "watcher did not spawn sidecar after gateway became ready",
+                        )
+                        deadline = time.monotonic() + 2.0
+                        while not (adapter_1.is_connected and mgr_1.is_running()) and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertTrue(adapter_1.is_connected)
+                        self.assertTrue(mgr_1.is_running())
+
+                        # --- Scenario 3: Transient sidecar crash / restart window ---
+                        spawned_1[0].crash(1)
+                        self.assertTrue(respawn_started_1.wait(timeout=3.0), "watchdog did not enter respawn")
+                        self.assertFalse(adapter_1.is_connected)
+                        self.assertFalse(mgr_1.is_running())
+                        self.assertTrue(
+                            _simulate_hermes_reconcile(registry_1.platform_entry, adapter_1, reconcile_cfg_1),
+                            "VPS-F3 regression: reconcile stopped flux_relay during sidecar crash respawn",
+                        )
+                        allow_respawn_1.set()
+                        self.assertTrue(second_spawn_1.wait(timeout=3.0), "sidecar did not respawn")
+                        deadline = time.monotonic() + 2.0
+                        while not (adapter_1.is_connected and mgr_1.is_running()) and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertTrue(adapter_1.is_connected)
+                        self.assertTrue(mgr_1.is_running())
+
+                        # --- Scenario 4: Negative controls + disable/re-enable lifecycle ---
+                        is_conn = registry_1.platform_entry["is_connected"]
+                        self.assertFalse(validate_config(None))
+                        self.assertFalse(is_conn(None))
+                        self.assertFalse(validate_config(types.SimpleNamespace(extra="not-a-dict")))
+                        self.assertFalse(is_conn(types.SimpleNamespace(enabled=True, extra="not-a-dict")))
+                        non_loopback_cfg = types.SimpleNamespace(
+                            enabled=True,
+                            extra={"gateway_addr": "10.0.0.5:9119"},
+                        )
+                        self.assertFalse(validate_config(non_loopback_cfg))
+                        self.assertFalse(is_conn(non_loopback_cfg))
+                        valid_loopback_cfg = types.SimpleNamespace(
+                            enabled=True,
+                            extra={"gateway_addr": gw_addr},
+                        )
+                        self.assertTrue(validate_config(valid_loopback_cfg))
+                        self.assertTrue(is_conn(valid_loopback_cfg))
+
+                        # Explicit disable stops adapter via reconcile
+                        disabled_cfg = types.SimpleNamespace(enabled=False, extra=dict(plat_cfg_1.extra))
+                        self.assertTrue(validate_config(disabled_cfg))
+                        self.assertFalse(
+                            _simulate_hermes_reconcile(registry_1.platform_entry, adapter_1, disabled_cfg)
+                        )
+                        self.assertTrue(mgr_1.stopped)
+                        self.assertFalse(adapter_1.is_connected)
+                        self.assertFalse(mgr_1.is_running())
+
+                        # Hot re-enable after disable must pass is_connected and restart sidecar
+                        self.assertTrue(is_conn(reconcile_cfg_1))
+                        self.assertTrue(asyncio.run(adapter_1.connect()))
+                        self.assertTrue(reenable_spawn_1.wait(timeout=3.0))
+                        self.assertTrue(adapter_1.is_connected)
+                        self.assertTrue(mgr_1.is_running())
+                    finally:
+                        mgr_1.on_gateway_shutdown()
+
+                    # --- Scenario 2: Unenrolled standby awaiting zero-restart hot-enrollment ---
+                    unenrolled_state_dir = tmp_path / "unenrolled-hot-enroll"
+                    unenrolled_state_dir.mkdir()
+                    spawned_2: list[CrashableSidecar] = []
+                    hot_enroll_spawn = threading.Event()
+
+                    def fake_popen_2(_cmd, env=None):  # noqa: ARG001
+                        proc = CrashableSidecar()
+                        spawned_2.append(proc)
+                        hot_enroll_spawn.set()
+                        return proc
+
+                    registry_2 = FakeRegistry()
+                    mgr_2 = register(
+                        registry_2,
+                        live_gateway_fallback_delay_sec=0,
+                        live_gateway_watch_interval_sec=0.05,
+                    )
+                    mgr_2._popen_fn = fake_popen_2
+                    mgr_2._probe_status_fn = recording_probe
+                    try:
+                        plat_cfg_2 = types.SimpleNamespace(
+                            enabled=True,
+                            extra={
+                                "state_dir": str(unenrolled_state_dir),
+                                "sidecar_bin": str(fake_bin),
+                                "watch_interval_sec": 0.05,
+                            },
+                        )
+                        adapter_2 = registry_2.platform_entry["adapter_factory"](plat_cfg_2)
+                        self.assertFalse(hasattr(adapter_2, "connected"))
+                        self.assertTrue(asyncio.run(adapter_2.connect()))
+                        self.assertTrue(mgr_2.started)
+                        self.assertFalse(mgr_2.is_running())
+                        self.assertFalse(adapter_2.is_connected)
+                        self.assertEqual(len(spawned_2), 0)
+
+                        # Reconcile fires before user runs `hermes relay up` -> must stay in standby
+                        reconcile_cfg_2 = types.SimpleNamespace(enabled=True, extra=dict(plat_cfg_2.extra))
+                        self.assertTrue(
+                            _simulate_hermes_reconcile(registry_2.platform_entry, adapter_2, reconcile_cfg_2),
+                            "VPS-F3 regression: reconcile stopped flux_relay during unenrolled hot-enroll standby",
+                        )
+                        self.assertFalse(mgr_2.stopped)
+
+                        # User enrolls while gateway stays running -> surviving watcher auto-starts sidecar
+                        (unenrolled_state_dir / "config.json").write_text(
+                            json.dumps(
+                                {
+                                    "instance_id": "inst_vps_f3_hot_enroll",
+                                    "gateway_install_id": install_id,
+                                    "control_plane_url": "http://127.0.0.1:4100",
+                                    "gateway_addr": gw_addr,
+                                    "pop_manifest_b64": "AQID",
+                                    "root_pub_key_hex": "11" * 32,
+                                    "ed25519_seed_hex": "22" * 32,
+                                    "x25519_seed_hex": "33" * 32,
+                                    "gw_identity_pub_key_hex": "44" * 32,
+                                    "gw_pub_key_hex": "55" * 32,
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        self.assertTrue(
+                            hot_enroll_spawn.wait(timeout=3.0),
+                            "watcher did not spawn sidecar after hot enrollment",
+                        )
+                        deadline = time.monotonic() + 2.0
+                        while not (adapter_2.is_connected and mgr_2.is_running()) and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertTrue(adapter_2.is_connected)
+                        self.assertTrue(mgr_2.is_running())
+                    finally:
+                        mgr_2.on_gateway_shutdown()
+
+                    with probed_lock:
+                        observed_probes = list(probed_addrs)
+                    self.assertGreaterEqual(len(observed_probes), 2)
+                    self.assertEqual(set(observed_probes), {gw_addr})
+                    self.assertNotIn("127.0.0.1:9119", observed_probes)
+        finally:
             gw_srv.shutdown()
             gw_srv.server_close()
 

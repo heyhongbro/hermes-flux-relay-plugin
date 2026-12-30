@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, TextIO
 
 from .bootstrap import detect_platform_triple, resolve_sidecar_binary, sidecar_asset_name
 from .enrollment import unbind_local_enrollment, verify_and_pin_root_key
+from .isolation import inspect_plugins_isolation
 from .pkce import compute_canonical_pkce_challenge, sign_gateway_auth_pop, sign_gateway_pop
 from .plugin_install import (
     PLUGIN_DIR_NAME,
@@ -31,24 +32,31 @@ from .plugin_install import (
     resolve_hermes_home,
     uninstall_plugin_dir,
 )
+from . import state as _state_mod
 from .state import (
     DEFAULT_CONTROL_PLANE_URL,
     DEFAULT_GATEWAY_ADDR,
     MAX_CONTROL_PLANE_JSON_BYTES,
     PLUGIN_VERSION,
     GatewayDiscoveryError,
+    GatewayDiscoveryResult,
     build_sidecar_env,
     build_sidecar_process_env,
     clear_sidecar_pid_record,
+    config_path,
     default_state_dir,
     discover_gateway_addr,
+    discover_gateway_with_evidence,
     ensure_gateway_identity,
     is_recorded_sidecar_running,
     load_config,
     probe_gateway_install_id,
+    probe_gateway_status_typed,
     read_bounded,
     read_local_install_id,
     read_sidecar_pid_record,
+    resolve_bound_hermes_home,
+    revalidate_discovered_gateway,
     save_config,
     terminate_existing_sidecar,
     urlopen_no_redirect,
@@ -124,6 +132,25 @@ def _wait_sidecar_with_signals(proc: Any) -> int:
                     signal.signal(sig_val, prev)
                 except (OSError, RuntimeError, ValueError):
                     pass
+
+
+def _cli_discover_gateway(
+    *,
+    explicit_addr: Optional[str] = None,
+    hermes_home: Optional[str | Path] = None,
+    saved_cfg: Optional[Dict[str, Any]] = None,
+) -> GatewayDiscoveryResult:
+    if discover_gateway_addr is not _state_mod.discover_gateway_addr:
+        addr = discover_gateway_addr(
+            explicit_addr=explicit_addr,
+            saved_cfg=saved_cfg,
+        )
+        return GatewayDiscoveryResult(addr=addr, method="explicit")
+    return discover_gateway_with_evidence(
+        explicit_addr=explicit_addr,
+        hermes_home=hermes_home,
+        saved_cfg=saved_cfg,
+    )
 
 
 def redact_secrets(text: str) -> str:
@@ -407,7 +434,12 @@ def configure_cli_parser(
     p_serve.add_argument("--preferred-pop", default=None)
     p_serve.add_argument("--preferred-region", default=None)
 
-    sub.add_parser("status", help="Show local relay platform & binary status")
+    p_status = sub.add_parser("status", help="Show local relay platform & binary status")
+    p_status.add_argument("--hermes-home", default=None)
+
+    p_doc = sub.add_parser("doctor", help="Run read-only diagnostics for isolation, gateway discovery, and state")
+    p_doc.add_argument("--hermes-home", default=None)
+    p_doc.add_argument("--gateway-addr", default=None)
 
     p_dev = sub.add_parser("devices", help="List authorized devices")
     p_dev.add_argument("--instance-id", default=None)
@@ -459,46 +491,249 @@ def _dispatch_args(
     if command == "status":
         triple = detect_platform_triple()
         cfg = load_config(state_dir)
-        all_plugin_dirs = find_all_installed_plugin_dirs()
-        detected_plugin_dir = find_installed_plugin_dir()
-        plugin_dir = detected_plugin_dir or (resolve_hermes_home() / "plugins" / PLUGIN_DIR_NAME)
+        status_home = resolve_hermes_home(getattr(args, "hermes_home", None))
+        iso = inspect_plugins_isolation(hermes_home=status_home)
+        all_plugin_dirs = find_all_installed_plugin_dirs(status_home)
+        detected_plugin_dir = find_installed_plugin_dir(status_home)
+        plugin_dir = detected_plugin_dir or (status_home / "plugins" / PLUGIN_DIR_NAME)
         duplicate_dirs = [str(p) for p in all_plugin_dirs] if len(all_plugin_dirs) > 1 else []
         pid_rec = read_sidecar_pid_record(state_dir)
         detected_addr: Optional[str] = None
         try:
-            detected_addr = discover_gateway_addr(saved_cfg=cfg)
+            detected_addr = discover_gateway_addr(hermes_home=status_home, saved_cfg=cfg)
         except (GatewayDiscoveryError, ValueError):
             detected_addr = None
-        out_stream.write(
-            json.dumps(
-                {
-                    "version": PLUGIN_VERSION,
-                    "platform": triple,
-                    "asset": sidecar_asset_name(triple),
-                    "stateDir": str(state_dir),
-                    "pluginDir": str(plugin_dir),
-                    "pluginInstalled": detected_plugin_dir is not None,
-                    "duplicatePluginDirs": duplicate_dirs,
-                    "sidecarPid": pid_rec["pid"] if pid_rec else None,
-                    "sidecarRunning": is_recorded_sidecar_running(pid_rec),
-                    "configured": bool(cfg.get("pop_manifest_b64") and cfg.get("instance_id")),
-                    "instanceId": cfg.get("instance_id"),
-                    "relayEnabled": cfg["relay_enabled"] if isinstance(cfg.get("relay_enabled"), bool) else None,
-                    "relayQuota": cfg.get("relay_quota") if isinstance(cfg.get("relay_quota"), dict) else None,
-                    "controlPlaneUrl": cfg.get("control_plane_url") or base,
-                    "gwPubKeyHex": cfg.get("gw_pub_key_hex"),
-                    "detectedGatewayAddr": detected_addr,
-                }
-            )
-            + "\n"
-        )
+        status_payload: Dict[str, Any] = {
+            "version": PLUGIN_VERSION,
+            "platform": triple,
+            "asset": sidecar_asset_name(triple),
+            "stateDir": str(state_dir),
+            "packagePath": str(Path(__file__).resolve().parent),
+            "pluginDir": str(plugin_dir),
+            "pluginInstalled": detected_plugin_dir is not None,
+            "duplicatePluginDirs": duplicate_dirs,
+            "pluginsIsolation": iso["configuredMode"],
+            "pluginsIsolationSupported": bool(iso["supported"]),
+            "runtimeHosted": bool(iso["runtimeHosted"]),
+            "sidecarPid": pid_rec["pid"] if pid_rec else None,
+            "sidecarRunning": is_recorded_sidecar_running(pid_rec),
+            "configured": bool(cfg.get("pop_manifest_b64") and cfg.get("instance_id")),
+            "instanceId": cfg.get("instance_id"),
+            "relayEnabled": cfg["relay_enabled"] if isinstance(cfg.get("relay_enabled"), bool) else None,
+            "relayQuota": cfg.get("relay_quota") if isinstance(cfg.get("relay_quota"), dict) else None,
+            "controlPlaneUrl": cfg.get("control_plane_url") or base,
+            "gwPubKeyHex": cfg.get("gw_pub_key_hex"),
+            "detectedGatewayAddr": detected_addr,
+        }
+        if not iso["supported"] and iso.get("warning"):
+            status_payload["pluginsIsolationWarning"] = iso["warning"]
+        out_stream.write(redact_secrets(json.dumps(status_payload)) + "\n")
         return 0
 
+    if command == "doctor":
+        doc_home = resolve_hermes_home(getattr(args, "hermes_home", None))
+        iso = inspect_plugins_isolation(hermes_home=doc_home)
+        warnings: List[str] = []
+        errors: List[str] = []
+
+        # 1. plugins_isolation (blocking)
+        iso_ok = bool(iso["supported"])
+        if not iso_ok:
+            errors.append(redact_secrets(str(iso.get("warning") or "Unsupported plugins.isolation mode.")))
+        elif iso.get("warning"):
+            warnings.append(redact_secrets(str(iso["warning"])))
+        iso_check: Dict[str, Any] = {
+            "ok": iso_ok,
+            "blocking": True,
+            "configuredMode": iso["configuredMode"],
+            "supported": bool(iso["supported"]),
+            "runtimeHosted": bool(iso["runtimeHosted"]),
+            "configPath": iso["configPath"],
+            "reason": iso["reason"],
+        }
+
+        # 2. local_state (blocking ONLY on corrupt config.json)
+        cfg_file = config_path(state_dir)
+        cfg_valid = True
+        cfg_obj: Dict[str, Any] = {}
+        cfg_detail: Optional[str] = None
+        if cfg_file.exists():
+            try:
+                parsed_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if not isinstance(parsed_cfg, dict):
+                    cfg_valid = False
+                    cfg_detail = "config.json must contain a JSON object"
+                else:
+                    cfg_obj = parsed_cfg
+            except (OSError, ValueError) as exc:
+                cfg_valid = False
+                cfg_detail = redact_secrets(str(exc))
+        if not cfg_valid:
+            errors.append(f"Corrupt local config.json at {cfg_file}: {cfg_detail}")
+        enrolled = bool(cfg_obj.get("pop_manifest_b64") and cfg_obj.get("instance_id")) if cfg_valid else False
+        if cfg_valid and not enrolled:
+            warnings.append("Relay is not enrolled yet; run `hermes relay login` or `hermes relay up --auth-key-stdin`.")
+        pid_rec = read_sidecar_pid_record(state_dir)
+        sidecar_running = is_recorded_sidecar_running(pid_rec)
+        sidecar_stale_pid = bool(pid_rec is not None and not sidecar_running)
+        if sidecar_stale_pid:
+            warnings.append(f"Stale sidecar.pid detected (pid={pid_rec['pid'] if pid_rec else None}).")
+        local_state_check: Dict[str, Any] = {
+            "ok": cfg_valid,
+            "blocking": True,
+            "stateDir": str(state_dir),
+            "configValid": cfg_valid,
+            "enrolled": enrolled,
+            "sidecarPid": pid_rec["pid"] if pid_rec else None,
+            "sidecarRunning": sidecar_running,
+            "sidecarStalePid": sidecar_stale_pid,
+            "detail": cfg_detail,
+        }
+
+        # 3. gateway_discovery (blocking)
+        explicit_gw = getattr(args, "gateway_addr", None)
+        env_gw = os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
+        diag_target: Optional[str] = None
+        diag_source: Optional[str] = None
+        if explicit_gw is not None:
+            diag_target = str(explicit_gw)
+            diag_source = "explicit"
+        elif env_gw:
+            diag_target = env_gw
+            diag_source = "env"
+
+        gw_check: Dict[str, Any]
+        if diag_target is not None:
+            try:
+                validated_gw = validate_loopback_gateway_addr(diag_target)
+            except ValueError as exc:
+                detail_msg = redact_secrets(str(exc))
+                errors.append(detail_msg)
+                gw_check = {
+                    "ok": False,
+                    "blocking": True,
+                    "gatewayAddr": None,
+                    "discoveryMethod": diag_source,
+                    "authRequired": None,
+                    "installIdPresent": False,
+                    "reachable": False,
+                    "code": "INVALID_GATEWAY_ADDR",
+                    "detail": detail_msg,
+                }
+            else:
+                probe_res = probe_gateway_status_typed(validated_gw)
+                if probe_res.status == "ok":
+                    gw_check = {
+                        "ok": True,
+                        "blocking": True,
+                        "gatewayAddr": validated_gw,
+                        "discoveryMethod": diag_source,
+                        "authRequired": probe_res.auth_required,
+                        "installIdPresent": probe_res.install_id_state == "valid",
+                        "reachable": True,
+                        "code": None,
+                        "detail": None,
+                    }
+                else:
+                    detail_msg = (
+                        f"Configured {diag_source} gateway {validated_gw} is unreachable or returned invalid /api/status "
+                        "(check Hermes Gateway or HERMES_GATEWAY_ADDR)."
+                    )
+                    errors.append(detail_msg)
+                    gw_check = {
+                        "ok": False,
+                        "blocking": True,
+                        "gatewayAddr": validated_gw,
+                        "discoveryMethod": diag_source,
+                        "authRequired": None,
+                        "installIdPresent": False,
+                        "reachable": False,
+                        "code": "GATEWAY_UNREACHABLE",
+                        "detail": detail_msg,
+                    }
+        else:
+            try:
+                disc = discover_gateway_with_evidence(
+                    hermes_home=doc_home,
+                    saved_cfg=cfg_obj if cfg_valid else None,
+                )
+                gw_check = {
+                    "ok": True,
+                    "blocking": True,
+                    "gatewayAddr": disc.addr,
+                    "discoveryMethod": disc.method,
+                    "authRequired": disc.auth_required,
+                    "installIdPresent": bool(disc.install_id),
+                    "reachable": True,
+                    "code": None,
+                    "detail": None,
+                }
+            except (GatewayDiscoveryError, ValueError) as exc:
+                detail_msg = redact_secrets(str(exc))
+                errors.append(detail_msg)
+                gw_check = {
+                    "ok": False,
+                    "blocking": True,
+                    "gatewayAddr": None,
+                    "discoveryMethod": None,
+                    "authRequired": None,
+                    "installIdPresent": False,
+                    "reachable": False,
+                    "code": getattr(exc, "code", "GATEWAY_DISCOVERY_FAILED"),
+                    "detail": detail_msg,
+                }
+
+        # 4. plugin_install (non-blocking warning, scoped to --hermes-home)
+        all_plugin_dirs = find_all_installed_plugin_dirs(doc_home)
+        detected_plugin_dir = find_installed_plugin_dir(doc_home)
+        plugin_dir = detected_plugin_dir or (doc_home / "plugins" / PLUGIN_DIR_NAME)
+        duplicate_dirs = [str(p) for p in all_plugin_dirs] if len(all_plugin_dirs) > 1 else []
+        if detected_plugin_dir is None:
+            warnings.append(f"Directory plugin not installed under {doc_home / 'plugins'}.")
+        if duplicate_dirs:
+            warnings.append(f"Multiple plugin directories declare hermes-flux-relay: {', '.join(duplicate_dirs)}")
+        plugin_install_check: Dict[str, Any] = {
+            "ok": detected_plugin_dir is not None and not duplicate_dirs,
+            "blocking": False,
+            "pluginDir": str(plugin_dir),
+            "installed": detected_plugin_dir is not None,
+            "duplicatePluginDirs": duplicate_dirs,
+        }
+
+        checks = {
+            "plugins_isolation": iso_check,
+            "gateway_discovery": gw_check,
+            "plugin_install": plugin_install_check,
+            "local_state": local_state_check,
+        }
+        overall_ok = all(chk["ok"] for chk in checks.values() if chk["blocking"])
+        doc_payload = {
+            "ok": overall_ok,
+            "version": PLUGIN_VERSION,
+            "stateDir": str(state_dir),
+            "hermesHome": str(doc_home),
+            "packagePath": str(Path(__file__).resolve().parent),
+            "pluginsIsolation": iso["configuredMode"],
+            "pluginsIsolationSupported": bool(iso["supported"]),
+            "runtimeHosted": bool(iso["runtimeHosted"]),
+            "checks": checks,
+            "warnings": warnings,
+            "errors": errors,
+        }
+        out_stream.write(redact_secrets(json.dumps(doc_payload)) + "\n")
+        return 0 if overall_ok else 1
+
     if command == "install-plugin":
+        inst_home = resolve_hermes_home(args.hermes_home)
+        iso = inspect_plugins_isolation(hermes_home=inst_home)
         res = install_plugin_dir(
             hermes_home=args.hermes_home,
             enable=not args.no_enable,
         )
+        res["pluginsIsolation"] = iso["configuredMode"]
+        if not iso["supported"] and iso.get("warning"):
+            res["pluginsIsolationWarning"] = iso["warning"]
+            sys.stderr.write(f"Warning: {redact_secrets(str(iso['warning']))}\n")
         out_stream.write(redact_secrets(json.dumps(res)) + "\n")
         return 0
 
@@ -522,15 +757,20 @@ def _dispatch_args(
 
     if command == "login":
         saved_cfg = load_config(state_dir)
-        gateway_addr = discover_gateway_addr(
+        bound_home = resolve_bound_hermes_home()
+        disc = _cli_discover_gateway(
             explicit_addr=args.gateway_addr,
             saved_cfg=saved_cfg,
         )
+        gateway_addr = disc.addr
         ident = ensure_gateway_identity(
             state_dir,
             instance_id=args.instance_id,
             hostname=args.hostname,
             gateway_addr=gateway_addr,
+            discovery_method=disc.method,
+            discovery_result=disc,
+            hermes_home=bound_home,
         )
         instance_id = args.instance_id or ident["instance_id"]
         gw_pub_hex = args.gw_pub_key_hex or ident["gw_pub_key_hex"]
@@ -611,11 +851,7 @@ def _dispatch_args(
                 bytes.fromhex(gw_pub_hex),
                 challenge,
             )
-            local_install_id = (
-                ident.get("gateway_install_id")
-                or read_local_install_id(saved_cfg=ident)
-                or probe_gateway_install_id(gateway_addr)
-            )
+            local_install_id = ident.get("gateway_install_id")
             tok_body: Dict[str, Any] = {
                 "code": cb_res["code"],
                 "code_verifier": verifier,
@@ -634,6 +870,11 @@ def _dispatch_args(
                 body=tok_body,
             )
             _verify_and_pin_root_key(ident, tok_resp.get("rootPubKeyHex"), state_dir=state_dir)
+            if not revalidate_discovered_gateway(disc):
+                raise GatewayDiscoveryError(
+                    f"Discovered gateway {gateway_addr} ownership changed before enrollment commit.",
+                    code="DISCOVERY_REVALIDATION_FAILED",
+                )
             canonical_id = str(tok_resp.get("instanceId") or instance_id).strip()
             ident["instance_id"] = canonical_id
             if local_install_id:
@@ -676,10 +917,16 @@ def _dispatch_args(
 
     if command == "up":
         saved_cfg = load_config(state_dir)
-        gateway_addr = discover_gateway_addr(
+        up_home = resolve_hermes_home()
+        iso = inspect_plugins_isolation(hermes_home=up_home)
+        if not iso["supported"] and iso.get("warning"):
+            sys.stderr.write(f"Warning: {redact_secrets(str(iso['warning']))}\n")
+        bound_home = resolve_bound_hermes_home()
+        disc = _cli_discover_gateway(
             explicit_addr=args.gateway_addr,
             saved_cfg=saved_cfg,
         )
+        gateway_addr = disc.addr
         pre_auth_key = read_auth_key_safe(
             auth_key_stdin=args.auth_key_stdin,
             auth_key_file=args.auth_key_file,
@@ -690,15 +937,14 @@ def _dispatch_args(
             instance_id=args.instance_id,
             hostname=args.hostname,
             gateway_addr=gateway_addr,
+            discovery_method=disc.method,
+            discovery_result=disc,
+            hermes_home=bound_home,
         )
         instance_id = args.instance_id or ident["instance_id"]
         gw_pub_hex = args.gw_pub_key_hex or ident["gw_pub_key_hex"]
         gw_id_hex = args.gw_identity_pub_key_hex or ident["gw_identity_pub_key_hex"]
-        local_install_id = (
-            ident.get("gateway_install_id")
-            or read_local_install_id(saved_cfg=ident)
-            or probe_gateway_install_id(gateway_addr)
-        )
+        local_install_id = ident.get("gateway_install_id")
         ex_body: Dict[str, Any] = {
             "pre_auth_key": pre_auth_key,
             "instance_id": instance_id,
@@ -717,6 +963,11 @@ def _dispatch_args(
         canonical_id = str(resp.get("instanceId") or instance_id).strip()
         if resp.get("popManifestB64") and resp.get("rootPubKeyHex"):
             _verify_and_pin_root_key(ident, resp.get("rootPubKeyHex"), state_dir=state_dir)
+            if not revalidate_discovered_gateway(disc):
+                raise GatewayDiscoveryError(
+                    f"Discovered gateway {gateway_addr} ownership changed before enrollment commit.",
+                    code="DISCOVERY_REVALIDATION_FAILED",
+                )
             ident["instance_id"] = canonical_id
             if local_install_id:
                 ident["gateway_install_id"] = local_install_id
@@ -746,7 +997,10 @@ def _dispatch_args(
             "stateDir": str(state_dir),
             "readyForServe": bool(resp.get("ok") or (resp.get("popManifestB64") and resp.get("rootPubKeyHex"))),
             "relayEnabled": up_relay_enabled,
+            "pluginsIsolation": iso["configuredMode"],
         }
+        if not iso["supported"] and iso.get("warning"):
+            out_payload["pluginsIsolationWarning"] = iso["warning"]
         if up_relay_quota is not None:
             out_payload["relayQuota"] = up_relay_quota
         if up_relay_enabled is False:
@@ -803,6 +1057,11 @@ def _dispatch_args(
                 watch_plugin_manifest=watched_manifest,
             )
             bin_path = resolve_sidecar_binary(explicit_path=args.sidecar_bin)
+            if not revalidate_discovered_gateway(disc):
+                raise GatewayDiscoveryError(
+                    f"Discovered gateway {gateway_addr} ownership changed before sidecar launch.",
+                    code="DISCOVERY_REVALIDATION_FAILED",
+                )
             terminate_existing_sidecar(state_dir)
             proc = (popen_fn or subprocess.Popen)([str(bin_path)], env=env)
             out_payload["started"] = True
@@ -837,10 +1096,11 @@ def _dispatch_args(
             state_dir=state_dir,
             insecure_ws_test=bool(args.insecure_ws_test),
         )
-        gateway_addr = discover_gateway_addr(
+        disc = _cli_discover_gateway(
             explicit_addr=args.gateway_addr,
             saved_cfg=cfg,
         )
+        gateway_addr = disc.addr
         sidecar_env = build_sidecar_env(
             cfg,
             gateway_addr=gateway_addr,
@@ -849,6 +1109,11 @@ def _dispatch_args(
         )
         env = build_sidecar_process_env(sidecar_env)
         bin_path = resolve_sidecar_binary(explicit_path=args.sidecar_bin)
+        if not revalidate_discovered_gateway(disc):
+            raise GatewayDiscoveryError(
+                f"Discovered gateway {gateway_addr} ownership changed before sidecar launch.",
+                code="DISCOVERY_REVALIDATION_FAILED",
+            )
         terminate_existing_sidecar(state_dir)
         popen = popen_fn or subprocess.Popen
         env_with_stdin = build_sidecar_process_env(sidecar_env, watch_stdin_eof=True)

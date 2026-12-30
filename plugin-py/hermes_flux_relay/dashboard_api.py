@@ -7,12 +7,27 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
+class _FallbackHTTPException(Exception):
+    """Keyword-compatible HTTPException fallback when FastAPI is not installed."""
+
+    def __init__(
+        self,
+        status_code: int,
+        detail: Any = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        self.status_code = int(status_code)
+        self.detail = detail
+        self.headers = headers
+        super().__init__(str(detail) if detail is not None else f"HTTP {self.status_code}")
+
+
 try:
     from fastapi import APIRouter, HTTPException, Request
     from fastapi.responses import JSONResponse
-except ImportError:  # pragma: no cover - stdlib-only unit test environments
+except ImportError:
     APIRouter = Any  # type: ignore[misc,assignment]
-    HTTPException = Exception  # type: ignore[misc,assignment]
+    HTTPException = _FallbackHTTPException  # type: ignore[misc,assignment]
     Request = Any  # type: ignore[misc,assignment]
     JSONResponse = Any  # type: ignore[misc,assignment]
 
@@ -22,6 +37,7 @@ from .enrollment import (
     get_enrollment_status,
     redact_enrollment_secrets,
 )
+from .state import _UNSPECIFIED
 
 ENROLL_CUSTOM_HEADER = "x-hermes-flux-enroll"
 _logger = logging.getLogger(__name__)
@@ -117,9 +133,121 @@ def _verify_gateway_auth(request: Any) -> None:
     raise HTTPException(status_code=401, detail="Unauthorized")
 
 
+def handle_plugin_status_request(
+    request: Any,
+    *,
+    state_dir: Optional[Path] = None,
+    hermes_home: Any = _UNSPECIFIED,
+    active_host_bound: bool = False,
+    auth_checker: Optional[Callable[[Any], None]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Production GET /status handler usable both inside FastAPI and stdlib-only tests."""
+    check_auth = auth_checker or _verify_gateway_auth
+    check_auth(request)
+    return (
+        200,
+        get_enrollment_status(
+            state_dir,
+            hermes_home=hermes_home,
+            active_host_bound=active_host_bound,
+        ),
+    )
+
+
+async def handle_plugin_enroll_request(
+    request: Any,
+    *,
+    state_dir: Optional[Path] = None,
+    hermes_home: Any = _UNSPECIFIED,
+    active_host_bound: bool = False,
+    auth_checker: Optional[Callable[[Any], None]] = None,
+    http_json: Optional[Callable[..., Any]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Production POST /enroll handler enforcing all 4 security guards unconditionally."""
+    check_auth = auth_checker or _verify_gateway_auth
+    check_auth(request)
+
+    headers_map = dict(request.headers.items())
+    client_host = request.client.host if getattr(request, "client", None) is not None else None
+    auth_required = getattr(getattr(request, "app", None), "state", None)
+    auth_required_val = getattr(auth_required, "auth_required", None) if auth_required is not None else None
+
+    rejected = validate_enroll_security_headers(
+        headers=headers_map,
+        client_host=client_host,
+        auth_required=auth_required_val,
+    )
+    if rejected is not None:
+        status_code, code, detail = rejected
+        return (status_code, {"ok": False, "code": code, "detail": detail})
+
+    content_type = str(request.headers.get("content-type") or "").lower()
+    if "application/json" not in content_type:
+        return (
+            400,
+            {"ok": False, "code": "INVALID_CONTENT_TYPE", "detail": "Expected application/json."},
+        )
+
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return (
+            400,
+            {"ok": False, "code": "INVALID_JSON", "detail": "Invalid JSON body."},
+        )
+    if not isinstance(body, dict):
+        return (
+            400,
+            {"ok": False, "code": "INVALID_JSON", "detail": "JSON object required."},
+        )
+
+    # Never accept client-supplied control_plane_url (SSRF / key-swap guard).
+    pre_auth_key = body.get("pre_auth_key")
+    force_rebind = body.get("force_rebind") is True
+    try:
+        result = await asyncio.to_thread(
+            enroll_with_pre_auth_key,
+            pre_auth_key,
+            state_dir=state_dir,
+            hermes_home=hermes_home,
+            active_host_bound=active_host_bound,
+            reject_if_enrolled=not force_rebind,
+            allow_loopback_http_probe=False,
+            http_json=http_json,
+        )
+        if result.get("rebound"):
+            _logger.warning(
+                "Relay enrollment rebound via dashboard API (previousInstanceId=%s, instanceId=%s, clientHost=%s)",
+                result.get("previousInstanceId"),
+                result.get("instanceId"),
+                client_host or "unknown",
+            )
+        return (200, result)
+    except EnrollmentError as exc:
+        payload: Dict[str, Any] = {
+            "ok": False,
+            "code": exc.code,
+            "detail": str(exc),
+        }
+        if exc.instance_id:
+            payload["instanceId"] = exc.instance_id
+        return (exc.status_code, payload)
+    except Exception as exc:  # noqa: BLE001
+        return (
+            500,
+            {
+                "ok": False,
+                "code": "ENROLL_INTERNAL_ERROR",
+                "detail": redact_enrollment_secrets(str(exc)),
+            },
+        )
+
+
 def build_dashboard_router(
     *,
     state_dir: Optional[Path] = None,
+    hermes_home: Any = _UNSPECIFIED,
+    active_host_bound: bool = False,
     auth_checker: Optional[Callable[[Any], None]] = None,
     http_json: Optional[Callable[..., Any]] = None,
 ) -> Any:
@@ -128,91 +256,28 @@ def build_dashboard_router(
         raise RuntimeError("fastapi is required to build the dashboard router")
 
     router = APIRouter()
-    check_auth = auth_checker or _verify_gateway_auth
 
     @router.get("/status")
     async def plugin_status(request: Request) -> JSONResponse:
-        check_auth(request)
-        return JSONResponse(status_code=200, content=get_enrollment_status(state_dir))
+        status_code, content = handle_plugin_status_request(
+            request,
+            state_dir=state_dir,
+            hermes_home=hermes_home,
+            active_host_bound=active_host_bound,
+            auth_checker=auth_checker,
+        )
+        return JSONResponse(status_code=status_code, content=content)
 
     @router.post("/enroll")
     async def plugin_enroll(request: Request) -> JSONResponse:
-        check_auth(request)
-
-        headers_map = dict(request.headers.items())
-        client_host = request.client.host if getattr(request, "client", None) is not None else None
-        auth_required = getattr(getattr(request, "app", None), "state", None)
-        auth_required_val = getattr(auth_required, "auth_required", None) if auth_required is not None else None
-
-        rejected = validate_enroll_security_headers(
-            headers=headers_map,
-            client_host=client_host,
-            auth_required=auth_required_val,
+        status_code, content = await handle_plugin_enroll_request(
+            request,
+            state_dir=state_dir,
+            hermes_home=hermes_home,
+            active_host_bound=active_host_bound,
+            auth_checker=auth_checker,
+            http_json=http_json,
         )
-        if rejected is not None:
-            status_code, code, detail = rejected
-            return JSONResponse(
-                status_code=status_code,
-                content={"ok": False, "code": code, "detail": detail},
-            )
-
-        content_type = str(request.headers.get("content-type") or "").lower()
-        if "application/json" not in content_type:
-            return JSONResponse(
-                status_code=400,
-                content={"ok": False, "code": "INVALID_CONTENT_TYPE", "detail": "Expected application/json."},
-            )
-
-        try:
-            body = await request.json()
-        except Exception:  # noqa: BLE001
-            return JSONResponse(
-                status_code=400,
-                content={"ok": False, "code": "INVALID_JSON", "detail": "Invalid JSON body."},
-            )
-        if not isinstance(body, dict):
-            return JSONResponse(
-                status_code=400,
-                content={"ok": False, "code": "INVALID_JSON", "detail": "JSON object required."},
-            )
-
-        # Never accept client-supplied control_plane_url (SSRF / key-swap guard).
-        pre_auth_key = body.get("pre_auth_key")
-        force_rebind = body.get("force_rebind") is True
-        try:
-            result = await asyncio.to_thread(
-                enroll_with_pre_auth_key,
-                pre_auth_key,
-                state_dir=state_dir,
-                reject_if_enrolled=not force_rebind,
-                allow_loopback_http_probe=False,
-                http_json=http_json,
-            )
-            if result.get("rebound"):
-                _logger.warning(
-                    "Relay enrollment rebound via dashboard API (previousInstanceId=%s, instanceId=%s, clientHost=%s)",
-                    result.get("previousInstanceId"),
-                    result.get("instanceId"),
-                    client_host or "unknown",
-                )
-            return JSONResponse(status_code=200, content=result)
-        except EnrollmentError as exc:
-            payload: Dict[str, Any] = {
-                "ok": False,
-                "code": exc.code,
-                "detail": str(exc),
-            }
-            if exc.instance_id:
-                payload["instanceId"] = exc.instance_id
-            return JSONResponse(status_code=exc.status_code, content=payload)
-        except Exception as exc:  # noqa: BLE001
-            return JSONResponse(
-                status_code=500,
-                content={
-                    "ok": False,
-                    "code": "ENROLL_INTERNAL_ERROR",
-                    "detail": redact_enrollment_secrets(str(exc)),
-                },
-            )
+        return JSONResponse(status_code=status_code, content=content)
 
     return router

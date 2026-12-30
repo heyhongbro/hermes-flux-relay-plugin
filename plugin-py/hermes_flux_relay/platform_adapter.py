@@ -41,8 +41,12 @@ def check_requirements() -> bool:
 
 
 def validate_config(config: Any) -> bool:
-    extra = getattr(config, "extra", None) or {}
-    raw_addr = str(extra.get("gateway_addr") or "").strip()
+    if config is None:
+        return False
+    extra = getattr(config, "extra", None)
+    if extra is not None and not isinstance(extra, dict):
+        return False
+    raw_addr = str((extra or {}).get("gateway_addr") or "").strip()
     if raw_addr:
         try:
             validate_loopback_gateway_addr(raw_addr)
@@ -52,10 +56,19 @@ def validate_config(config: Any) -> bool:
 
 
 def is_connected_check(config: Any, mgr: Optional[Any] = None) -> bool:
-    if mgr is not None and (getattr(mgr, "started", False) or getattr(mgr, "stopped", False)):
-        return bool(mgr.is_running())
-    if mgr is not None and mgr.process is not None and mgr.process.poll() is None:
-        return True
+    """Platform enablement gate for Hermes config_env and reconcile_profile_platforms.
+
+    Upstream Hermes calls entry.is_connected(PlatformConfig(enabled=True, extra=...))
+    during gateway startup and profile reconciliation to decide whether flux_relay
+    should remain configured and running. Returning False during standby (awaiting
+    gateway Webapp bind, zero-restart hot enrollment, or transient sidecar restart)
+    causes Hermes to stop the adapter and permanently kill its background watcher.
+    Live sidecar connectivity is tracked separately on adapter.is_connected and
+    mgr.is_running().
+    """
+    _ = mgr  # Signature kept for backward compatibility; live state lives on adapter.is_connected / mgr.is_running().
+    if config is None or getattr(config, "enabled", True) is False:
+        return False
     return validate_config(config)
 
 

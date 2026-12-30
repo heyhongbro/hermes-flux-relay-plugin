@@ -15,6 +15,8 @@ from .state import (
     DEFAULT_CONTROL_PLANE_URL,
     MAX_CONTROL_PLANE_JSON_BYTES,
     PLUGIN_VERSION,
+    _UNSPECIFIED,
+    GatewayIdentityError,
     config_file_lock,
     default_state_dir,
     enroll_file_lock,
@@ -23,9 +25,9 @@ from .state import (
     load_config,
     read_anti_rollback_root_vk_hex,
     read_bounded,
-    read_local_install_id,
     read_sidecar_pid_record,
     resolve_hermes_home_dir,
+    resolve_readonly_local_install_id,
     save_config,
     terminate_existing_sidecar,
     urlopen_no_redirect,
@@ -233,7 +235,13 @@ def read_installed_plugin_version(
     return PLUGIN_VERSION
 
 
-def get_enrollment_status(state_dir: Optional[Path] = None) -> Dict[str, Any]:
+def get_enrollment_status(
+    state_dir: Optional[Path] = None,
+    *,
+    hermes_home: Any = _UNSPECIFIED,
+    env: Optional[Dict[str, str]] = None,
+    active_host_bound: bool = False,
+) -> Dict[str, Any]:
     target_dir = Path(state_dir) if state_dir is not None else default_state_dir()
     cfg = load_config(target_dir)
     enrolled = is_config_enrolled(cfg)
@@ -250,10 +258,11 @@ def get_enrollment_status(state_dir: Optional[Path] = None) -> Dict[str, Any]:
         out["relayEnabled"] = cfg["relay_enabled"]
     if enrolled and isinstance(cfg.get("relay_quota"), dict):
         out["relayQuota"] = cfg["relay_quota"]
-    local_install_id = (
-        cfg.get("gateway_install_id")
-        or (read_local_install_id(hermes_home=target_dir.parent, saved_cfg=None) if state_dir is not None else None)
-        or read_local_install_id(saved_cfg=cfg)
+    local_install_id = resolve_readonly_local_install_id(
+        cfg,
+        hermes_home=hermes_home,
+        env=env,
+        active_host_bound=active_host_bound,
     )
     if local_install_id:
         out["installId"] = str(local_install_id)
@@ -266,8 +275,14 @@ def enroll_with_pre_auth_key(
     state_dir: Optional[Path] = None,
     control_plane_url: Optional[str] = None,
     gateway_addr: Optional[str] = None,
+    instance_id: Optional[str] = None,
+    hermes_home: Any = _UNSPECIFIED,
+    env: Optional[Dict[str, str]] = None,
+    active_host_bound: bool = False,
     reject_if_enrolled: bool = True,
     allow_loopback_http_probe: bool = False,
+    discovery_method: Optional[str] = None,
+    probe_status_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     http_json: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Perform fast, locked enrollment exchange without downloading or spawning sidecar."""
@@ -289,34 +304,43 @@ def enroll_with_pre_auth_key(
                     instance_id=prev_instance_id,
                 )
 
+            env_map = os.environ if env is None else env
             effective_addr = (
                 str(gateway_addr).strip()
                 if gateway_addr and str(gateway_addr).strip()
                 else str(saved_cfg.get("gateway_addr") or "").strip()
-                or os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
+                or str(env_map.get("HERMES_GATEWAY_ADDR") or "").strip()
                 or None
             )
-            ident = ensure_gateway_identity(
-                target_dir,
-                gateway_addr=effective_addr,
-                probe_fn=(None if allow_loopback_http_probe else (lambda _addr: None)),
-            )
-            instance_id = str(ident["instance_id"])
+            eff_method = discovery_method
+            if eff_method is None and effective_addr:
+                eff_method = "explicit" if (gateway_addr and str(gateway_addr).strip()) else "env"
+            try:
+                ident = ensure_gateway_identity(
+                    target_dir,
+                    instance_id=instance_id,
+                    gateway_addr=effective_addr,
+                    probe_status_fn=probe_status_fn,
+                    allow_loopback_http_probe=allow_loopback_http_probe,
+                    discovery_method=eff_method,
+                    hermes_home=hermes_home,
+                    env=env,
+                    active_host_bound=active_host_bound,
+                )
+            except GatewayIdentityError as exc:
+                raise EnrollmentError(
+                    str(exc),
+                    code=exc.code,
+                    status_code=exc.status_code,
+                ) from None
+            eff_instance_id = str(ident["instance_id"])
             gw_pub_hex = str(ident["gw_pub_key_hex"])
             gw_id_hex = str(ident["gw_identity_pub_key_hex"])
-            local_install_id = (
-                ident.get("gateway_install_id")
-                or (
-                    read_local_install_id(hermes_home=target_dir.parent, saved_cfg=None)
-                    if state_dir is not None
-                    else None
-                )
-                or read_local_install_id(saved_cfg=ident)
-            )
+            local_install_id = ident.get("gateway_install_id")
 
         ex_body: Dict[str, Any] = {
             "pre_auth_key": pre_auth_key,
-            "instance_id": instance_id,
+            "instance_id": eff_instance_id,
             "gw_pub_key_hex": gw_pub_hex,
             "gw_identity_pub_key_hex": gw_id_hex,
             "hostname": ident.get("hostname"),
@@ -371,7 +395,7 @@ def enroll_with_pre_auth_key(
                 status_code=502,
             )
 
-        canonical_id = str(resp.get("instanceId") or instance_id).strip()
+        canonical_id = str(resp.get("instanceId") or eff_instance_id).strip()
         try:
             verify_and_pin_root_key(ident, resp.get("rootPubKeyHex"), state_dir=target_dir)
         except ValueError as exc:

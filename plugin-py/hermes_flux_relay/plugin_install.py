@@ -48,7 +48,14 @@ from pathlib import Path
 
 _DASHBOARD_DIR = Path(__file__).resolve().parent
 _ROOT_DIR = _DASHBOARD_DIR.parent
-_PKG_DIR = _ROOT_DIR / "hermes_flux_relay"
+_CANDIDATES = (
+    _ROOT_DIR / "hermes_flux_relay",
+    _ROOT_DIR / "plugin-py" / "hermes_flux_relay",
+)
+_PKG_DIR = next((cand for cand in _CANDIDATES if (cand / "__init__.py").is_file()), None)
+if _PKG_DIR is None:
+    raise ImportError(f"Cannot locate hermes_flux_relay package from {_ROOT_DIR}")
+
 _PKG_NAME = "hermes_flux_relay_dashboard_pkg"
 _PKG_PREFIX = f"{_PKG_NAME}."
 for _mod_name in [k for k in list(sys.modules) if k == _PKG_NAME or k.startswith(_PKG_PREFIX)]:
@@ -66,7 +73,7 @@ sys.modules[_PKG_NAME] = _MOD
 _SPEC.loader.exec_module(_MOD)
 
 _API_MOD = importlib.import_module(f"{_PKG_NAME}.dashboard_api")
-router = _API_MOD.build_dashboard_router()
+router = _API_MOD.build_dashboard_router(active_host_bound=True)
 
 __all__ = ["router"]
 '''
