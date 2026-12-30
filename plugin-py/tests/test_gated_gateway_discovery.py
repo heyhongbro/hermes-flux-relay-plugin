@@ -2370,6 +2370,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
             platform_name="linux",
             posix_ops=ops,
             os_inspector=insp_win,
+            extra_hints=["127.0.0.1:9119"],
             probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a in ("127.0.0.1:9119", "127.0.0.1:18712") else None,
         )
         self.assertEqual(res.addr, "127.0.0.1:18712")
@@ -3716,6 +3717,462 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
                 )
             self.assertEqual(rc_lg, 0)
             self.assertNotIn("install_id", lg_tok_bodies[0])
+
+    # VPS-F1 (P0): Stale dead isolated spawn-ledger row must NEVER poison live non-isolated daemon discovery
+    def test_py_1c_vps_f1_stale_dead_isolated_ledger_never_poisons_live_non_isolated_daemon(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        now_ts = 1_700_000_100.0
+
+        # 1. Exact VPS v1.0.7 & v1.1.2 scenarios:
+        #    - Historical dead spawn-ledger row (`isolated: true`, dead PID 123064 / 123208) on 18707 / 18712
+        #    - Live non-isolated `hermes gateway run` (`gateway_state.json` + `gateway.pid`, PID 180331 / 185043)
+        #    - v1.1.2 also opens a secondary internal loopback port (43363) on the same live PID
+        for ver, home_str, port, dead_pid, live_pid, extra_socks in (
+            ("v1.0.7", "/mock_matrix/homes/v1.0.7", 18707, 123064, 180331, []),
+            (
+                "v1.1.2",
+                "/mock_matrix/homes/v1.1.2",
+                18712,
+                123208,
+                185043,
+                [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:43363", 43363, 185043, "socket:[43363]")],
+            ),
+        ):
+            target_addr = f"127.0.0.1:{port}"
+            ledger_bytes = json.dumps(
+                [
+                    {
+                        "pid": dead_pid,
+                        "purpose": "serve",
+                        "host": "127.0.0.1",
+                        "port": port,
+                        "hermes_home": home_str,
+                        "boot_id": "boot-vps-1",
+                        "boot_start": 10.0,
+                        "create_time": 1_699_900_000.0,
+                        "isolated": True,
+                        "registered_at": 1_699_900_001.0,
+                    }
+                ]
+            ).encode("utf-8")
+            gst_bytes = json.dumps(
+                {
+                    "pid": live_pid,
+                    "start_time": 55500,
+                    "pidns": "4026532534",
+                    "updated_at": now_ts - 10.0,
+                }
+            ).encode("utf-8")
+            gpid_bytes = json.dumps(
+                {
+                    "pid": live_pid,
+                    "kind": "hermes-gateway",
+                    "hermes_home": home_str,
+                    "start_time": 55500,
+                    "pidns": "4026532534",
+                }
+            ).encode("utf-8")
+            # Also include a stale dead .webapp-isolated-owner.json to prove it never poisons or gets adopted
+            stale_iso_owner = json.dumps({"pid": dead_pid + 1, "ct": 1111}).encode("utf-8")
+            ops, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": home_str},
+                    ("spawn-ledger.json",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": ledger_bytes},
+                    ("gateway_state.json",): {"mode": stat.S_IFREG | 0o600, "ino": 3, "data": gst_bytes},
+                    ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 4, "data": gpid_bytes},
+                    (".webapp-isolated-owner.json",): {"mode": stat.S_IFREG | 0o600, "ino": 5, "data": stale_iso_owner},
+                    ("config.yaml",): {"mode": stat.S_IFREG | 0o600, "ino": 6, "data": b"plugins:\n  isolation: in_process\n"},
+                },
+                root_path=home_str,
+            )
+            sock_list = [ls_cls("ipv4", "127.0.0.1", target_addr, port, live_pid, f"socket:[{port}]"), *extra_socks]
+            insp = _MockOSInspector(
+                listeners_seq=[sock_list, sock_list],
+                processes={
+                    dead_pid: lp_cls(pid=dead_pid, alive=False),
+                    dead_pid + 1: lp_cls(pid=dead_pid + 1, alive=False),
+                    live_pid: lp_cls(
+                        pid=live_pid,
+                        alive=True,
+                        state="S",
+                        argv=("hermes", "gateway", "run"),
+                        uid=1000,
+                        pidns="4026532534",
+                        self_pidns="4026532534",
+                        boot_id="boot-vps-1",
+                        start_ticks=55500,
+                        clk_tck=100,
+                    ),
+                },
+                uid=1000,
+            )
+            probed: List[str] = []
+            res = disc_ev(
+                env={"HERMES_HOME": home_str},
+                platform_name="linux",
+                posix_ops=ops,
+                os_inspector=insp,
+                now=now_ts,
+                proc_root=Path("/nonexistent-vps-f1-proc"),
+                probe_status_fn=lambda a, ta=target_addr, p=probed: (
+                    p.append(a),
+                    {"auth_required": True, "gateway_running": True} if a == ta else None,
+                )[1],
+            )
+            self.assertEqual(res.addr, target_addr, ver)
+            self.assertEqual(res.method, "gated_local_verified", ver)
+            self.assertNotIn("127.0.0.1:9119", probed, ver)
+
+            # Verify REAL CLI `doctor` end-to-end (no mocked discovery!) reports ok=True and exit code 0
+            # when a stale dead isolated spawn-ledger row coexists with a live non-isolated gateway daemon!
+            with tempfile.TemporaryDirectory() as td_doc:
+                doc_root = Path(td_doc).resolve()
+                doc_home = doc_root / ver
+                doc_home.mkdir()
+                if os.name != "nt":
+                    os.chmod(doc_home, 0o700)
+                sd_doc = doc_root / "state"
+                sd_doc.mkdir()
+                (doc_home / "config.yaml").write_text("plugins:\n  isolation: in_process\n", encoding="utf-8")
+                doc_ledger = json.loads(ledger_bytes.decode("utf-8"))
+                doc_ledger[0]["hermes_home"] = str(doc_home)
+                if not sys.platform.startswith("linux"):
+                    doc_ledger[0]["boot_start"] = None
+                    doc_ledger[0]["boot_id"] = None
+                (doc_home / "spawn-ledger.json").write_text(json.dumps(doc_ledger), encoding="utf-8")
+                live_st_val = 55500 if sys.platform.startswith("linux") else round(1_700_000_000.0 * 100.0)
+                (doc_home / "gateway_state.json").write_text(
+                    json.dumps({"pid": live_pid, "start_time": live_st_val, "pidns": "4026532534", "updated_at": time.time() - 5.0}),
+                    encoding="utf-8",
+                )
+                (doc_home / "gateway.pid").write_text(
+                    json.dumps({"pid": live_pid, "kind": "hermes-gateway", "hermes_home": str(doc_home), "start_time": live_st_val, "pidns": "4026532534"}),
+                    encoding="utf-8",
+                )
+                if os.name != "nt":
+                    for fn in ("config.yaml", "spawn-ledger.json", "gateway_state.json", "gateway.pid"):
+                        os.chmod(doc_home / fn, 0o600)
+                cur_sid_d = state_mod._read_win32_process_owner_sid(os.getpid()) if os.name == "nt" else None
+                cur_uid_d = os.geteuid() if hasattr(os, "geteuid") else 1000
+                doc_insp = _MockOSInspector(
+                    listeners_seq=[sock_list, sock_list],
+                    processes={
+                        dead_pid: lp_cls(pid=dead_pid, alive=False),
+                        live_pid: lp_cls(
+                            pid=live_pid,
+                            alive=True,
+                            state="S",
+                            argv=("hermes", "gateway", "run"),
+                            uid=cur_uid_d,
+                            owner_sid=cur_sid_d,
+                            pidns="4026532534",
+                            self_pidns="4026532534",
+                            boot_id="boot-vps-1",
+                            start_ticks=55500,
+                            clk_tck=100,
+                            create_time=1_700_000_000.0,
+                        ),
+                    },
+                    uid=cur_uid_d,
+                    owner_sid=cur_sid_d,
+                )
+                out_doc = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"HERMES_HOME": str(doc_home)}, clear=False),
+                    mock.patch.object(state_mod, "_DefaultOSInspector", return_value=doc_insp),
+                    mock.patch.object(
+                        state_mod,
+                        "probe_gateway_status_typed",
+                        side_effect=lambda a, **_kw: state_mod.StatusProbeResult(
+                            status="ok", install_id_state="omitted", auth_required=True, gateway_running=True
+                        )
+                        if a == target_addr
+                        else state_mod.StatusProbeResult(status="unreachable", install_id_state="omitted"),
+                    ),
+                ):
+                    os.environ.pop("HERMES_GATEWAY_ADDR", None)
+                    rc_doc = run_cli(["--state-dir", str(sd_doc), "doctor", "--hermes-home", str(doc_home)], stdout=out_doc)
+                self.assertEqual(rc_doc, 0, f"{ver}: {out_doc.getvalue()}")
+                doc_json = json.loads(out_doc.getvalue())
+                self.assertTrue(doc_json["ok"], ver)
+                self.assertEqual(doc_json["checks"]["gateway_discovery"]["gatewayAddr"], target_addr, ver)
+
+        # 2. Live birth-matched isolated spawn-ledger row MUST STILL fail closed (`DISCOVERY_ISOLATED_EXCLUDED`, 0 probes)
+        #    under allow_isolated=False AND succeed under allow_isolated=True (standalone v0.22.5 preserved!)
+        live_iso_home = "/mock_matrix/homes/v0.22.5"
+        live_iso_pid = 176036
+        iso_ledger = json.dumps(
+            [
+                {
+                    "pid": live_iso_pid,
+                    "purpose": "serve",
+                    "host": "127.0.0.1",
+                    "port": 18725,
+                    "hermes_home": live_iso_home,
+                    "boot_id": "boot-vps-1",
+                    "boot_start": 20.0,
+                    "create_time": 1_700_000_000.0,
+                    "isolated": True,
+                }
+            ]
+        ).encode("utf-8")
+        ops_iso, _ = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": live_iso_home},
+                ("spawn-ledger.json",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": iso_ledger},
+                ("install_id",): {"mode": stat.S_IFREG | 0o600, "ino": 3, "data": b"inst_v0225_iso_1234\n"},
+            },
+            root_path=live_iso_home,
+        )
+        iso_socks = [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18725", 18725, live_iso_pid, "socket:[18725]")]
+        iso_proc_map = {
+            live_iso_pid: lp_cls(
+                pid=live_iso_pid,
+                alive=True,
+                state="S",
+                argv=("hermes", "serve", "--isolated"),
+                uid=1000,
+                pidns="4026532534",
+                self_pidns="4026532534",
+                boot_id="boot-vps-1",
+                start_ticks=2000,
+                clk_tck=100,
+                create_time=1_700_000_000.0,
+            )
+        }
+        probed_live_iso: List[str] = []
+        with self.assertRaises(GatewayDiscoveryError) as live_iso_ctx:
+            disc_ev(
+                env={"HERMES_HOME": live_iso_home},
+                platform_name="linux",
+                posix_ops=ops_iso,
+                os_inspector=_MockOSInspector(listeners_seq=[iso_socks, iso_socks], processes=iso_proc_map, uid=1000),
+                proc_root=Path("/nonexistent-vps-f1-proc"),
+                probe_status_fn=lambda a: (probed_live_iso.append(a), {"auth_required": True, "gateway_running": False})[1],
+            )
+        self.assertEqual(live_iso_ctx.exception.code, "DISCOVERY_ISOLATED_EXCLUDED")
+        self.assertEqual(probed_live_iso, [])
+
+        res_iso_opt = disc_ev(
+            env={"HERMES_HOME": live_iso_home},
+            allow_isolated=True,
+            platform_name="linux",
+            posix_ops=ops_iso,
+            os_inspector=_MockOSInspector(listeners_seq=[iso_socks, iso_socks], processes=iso_proc_map, uid=1000),
+            proc_root=Path("/nonexistent-vps-f1-proc"),
+            probe_status_fn=lambda a: {
+                "auth_required": True,
+                "gateway_running": False,
+                "install_id": "inst_v0225_iso_1234",
+            }
+            if a == "127.0.0.1:18725"
+            else None,
+        )
+        self.assertEqual((res_iso_opt.addr, res_iso_opt.method), ("127.0.0.1:18725", "standalone_webapp_verified"))
+
+        # 3. PID-less isolated row: fails closed alone, but yields to a live OS-verified non-isolated owner on same port!
+        pidless_home = "/mock_matrix/homes/pidless"
+        pidless_ledger = json.dumps(
+            [{"purpose": "serve", "host": "127.0.0.1", "port": 18707, "hermes_home": pidless_home, "isolated": True}]
+        ).encode("utf-8")
+        ops_pl_only, _ = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": pidless_home},
+                ("spawn-ledger.json",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": pidless_ledger},
+            },
+            root_path=pidless_home,
+        )
+        with self.assertRaises(GatewayDiscoveryError) as pl_ctx:
+            disc_ev(
+                env={"HERMES_HOME": pidless_home},
+                platform_name="linux",
+                posix_ops=ops_pl_only,
+                os_inspector=_MockOSInspector(listeners_seq=[[], []], uid=1000),
+                proc_root=Path("/nonexistent-vps-f1-proc"),
+                probe_status_fn=lambda _a: {"auth_required": True, "gateway_running": True},
+            )
+        self.assertEqual(pl_ctx.exception.code, "DISCOVERY_ISOLATED_EXCLUDED")
+
+        ops_pl_live, _ = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": pidless_home},
+                ("spawn-ledger.json",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": pidless_ledger},
+                ("gateway.pid",): {
+                    "mode": stat.S_IFREG | 0o600,
+                    "ino": 3,
+                    "data": json.dumps({"pid": 180331, "kind": "hermes-gateway", "hermes_home": pidless_home, "start_time": 55500, "pidns": "4026532534"}).encode("utf-8"),
+                },
+            },
+            root_path=pidless_home,
+        )
+        pl_socks = [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18707", 18707, 180331, "socket:[18707]")]
+        res_pl_live = disc_ev(
+            env={"HERMES_HOME": pidless_home},
+            platform_name="linux",
+            posix_ops=ops_pl_live,
+            os_inspector=_MockOSInspector(
+                listeners_seq=[pl_socks, pl_socks],
+                processes={
+                    180331: lp_cls(pid=180331, alive=True, state="S", argv=("hermes", "gateway", "run"), uid=1000, pidns="4026532534", self_pidns="4026532534", start_ticks=55500, clk_tck=100)
+                },
+                uid=1000,
+            ),
+            proc_root=Path("/nonexistent-vps-f1-proc"),
+            probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18707" else None,
+        )
+        self.assertEqual(res_pl_live.addr, "127.0.0.1:18707")
+
+    # VPS-F2 (P1): /proc/<pid>/environ HERMES_HOME filtering & non-leaking DEFAULT_GATEWAY_ADDR (9119)
+    def test_py_1c_vps_f2_proc_environ_filtering_and_scoped_home_no_9119_leak(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        read_proc_env = _require_state_attr(self, "_read_proc_effective_hermes_home")
+        scan_proc = _require_state_attr(self, "_scan_proc_gateway_candidates_with_flags")
+        is_non_def = _require_state_attr(self, "_is_non_default_scoped_home")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proc_root = root / "proc"
+
+            def _add_proc(pid: str, cmd: bytes, env_bytes: Optional[bytes] = None) -> Path:
+                pdir = proc_root / pid
+                pdir.mkdir(parents=True, exist_ok=True)
+                (pdir / "cmdline").write_bytes(cmd)
+                if env_bytes is not None:
+                    (pdir / "environ").write_bytes(env_bytes)
+                return pdir
+
+            # 1. Production /root/.hermes daemon on 18789 (HOME=/root, no HERMES_HOME)
+            _add_proc("637", b"hermes\x00serve\x00--port\x0018789\x00", b"HOME=/root\x00PATH=/usr/bin\x00")
+            # 2. Unreadable /proc/638/environ (simulated PermissionError) on 18790
+            p638 = _add_proc("638", b"hermes\x00serve\x00--port\x0018790\x00", b"HOME=/root\x00")
+            # 3. Unattributable /proc/639/environ (no HOME/HERMES_HOME + empty/malformed entries) on 18791
+            _add_proc("639", b"hermes\x00serve\x00--port\x0018791\x00", b"PATH=/usr/bin\x00=empty\x00noeq\x00\x00")
+            # 4. Invalid relative HERMES_HOME in /proc/640/environ on 18792
+            _add_proc("640", b"hermes\x00serve\x00--port\x0018792\x00", b"HERMES_HOME=rel/path\x00")
+            # 5. Matching scoped v1.0.7 process on 18707 (using ~ expansion against its own environ HOME!)
+            _add_proc("641", b"hermes\x00serve\x00--port\x0018707\x00", b"HOME=/mock_matrix\x00HERMES_HOME=~/homes/v1.0.7\x00")
+            # 6. Process with HERMES_DATA_DIR_SUFFIX=-dev on default home
+            p642 = _add_proc("642", b"hermes\x00serve\x00--port\x0018793\x00", b"HOME=/home/u\x00HERMES_DATA_DIR_SUFFIX=-dev\x00")
+
+            # Direct _read_proc_effective_hermes_home unit checks
+            self.assertEqual(read_proc_env(p642, platform_name="linux"), ("/home/u/.hermes-dev", "ok"))
+            self.assertEqual(read_proc_env(proc_root / "639", platform_name="linux"), (None, "unattributable"))
+            self.assertEqual(read_proc_env(proc_root / "640", platform_name="linux"), (None, "unattributable"))
+            self.assertEqual(read_proc_env(proc_root / "missing_pid", platform_name="linux"), (None, "missing"))
+
+            orig_read_bytes = Path.read_bytes
+
+            def _eacces_638(self_p: Path) -> bytes:
+                if self_p == p638 / "environ":
+                    raise PermissionError(errno.EACCES, "Permission denied", str(self_p))
+                return orig_read_bytes(self_p)
+
+            scoped_home = "/mock_matrix/homes/v1.0.7"
+            ops_scoped, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": scoped_home},
+                    ("install_id",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": b"inst_v107_scoped_1234\n"},
+                },
+                root_path=scoped_home,
+            )
+
+            with mock.patch.object(Path, "read_bytes", _eacces_638):
+                # Direct unreadable check
+                self.assertEqual(read_proc_env(p638, platform_name="linux"), (None, "unreadable"))
+
+                # Scoped discovery for /mock_matrix/homes/v1.0.7 MUST probe ONLY 127.0.0.1:18707 (0 probes to 18789/18790/18791/18792/9119!)
+                probed_scoped: List[str] = []
+                res_s = disc_ev(
+                    env={"HERMES_HOME": scoped_home, "HOME": "/root"},
+                    platform_name="linux",
+                    posix_ops=ops_scoped,
+                    proc_root=proc_root,
+                    os_inspector=_MockOSInspector(listeners_seq=[[], []], uid=1000),
+                    probe_status_fn=lambda a: (
+                        probed_scoped.append(a),
+                        {"install_id": "inst_v107_scoped_1234", "gateway_running": True} if a == "127.0.0.1:18707" else None,
+                    )[1],
+                )
+                self.assertEqual(res_s.addr, "127.0.0.1:18707")
+                self.assertEqual(probed_scoped, ["127.0.0.1:18707"])
+                for forbidden in ("127.0.0.1:18789", "127.0.0.1:18790", "127.0.0.1:18791", "127.0.0.1:18792", "127.0.0.1:9119"):
+                    self.assertNotIn(forbidden, probed_scoped)
+
+                # Even when scoped v1.0.7 has NO matching /proc or live daemon (stopped), 0 probes to 18789 or 9119!
+                probed_stopped: List[str] = []
+                with self.assertRaises(GatewayDiscoveryError):
+                    disc_ev(
+                        env={"HERMES_HOME": "/mock_matrix/homes/v1.0.7-stopped", "HOME": "/root"},
+                        platform_name="linux",
+                        posix_ops=ops_scoped,
+                        proc_root=proc_root,
+                        os_inspector=_MockOSInspector(listeners_seq=[[], []], uid=1000),
+                        probe_status_fn=lambda a: (probed_stopped.append(a), None)[1],
+                    )
+                self.assertEqual(probed_stopped, [])
+
+                # Missing-environ synthetic entry suppressed when has_scoped_os_joined=True
+                _add_proc("643", b"hermes\x00serve\x00--port\x0018794\x00", None)
+                cands_joined, _ = scan_proc(
+                    proc_root=proc_root,
+                    target_home=Path(scoped_home),
+                    is_scoped_non_default=True,
+                    has_scoped_os_joined=True,
+                    platform_name="linux",
+                )
+                self.assertNotIn("127.0.0.1:18794", cands_joined)
+                self.assertEqual(cands_joined, ["127.0.0.1:18707"])
+
+                # Invalid layout target_home falls back cleanly; default home filters out other HERMES_HOME (18707) while keeping /root/.hermes (18789)
+                cands_def, _ = scan_proc(
+                    proc_root=proc_root,
+                    target_home=Path("/root/.hermes"),
+                    is_scoped_non_default=False,
+                    has_scoped_os_joined=False,
+                    platform_name="linux",
+                )
+                self.assertIn("127.0.0.1:18789", cands_def)
+                self.assertNotIn("127.0.0.1:18707", cands_def)
+
+                cands_empty_target, _ = scan_proc(
+                    proc_root=proc_root,
+                    target_home=Path(""),
+                    is_scoped_non_default=True,
+                    has_scoped_os_joined=True,
+                    platform_name="linux",
+                )
+                self.assertEqual(cands_empty_target, [])
+
+            # Legacy default-home control: when home == platform default and no OS-joined listeners, 9119 fallback still works!
+            def_home_path = state_mod._platform_default_hermes_home({"HOME": "/home/u"}, platform_name="linux")
+            self.assertFalse(is_non_def(def_home_path, {"HOME": "/home/u"}, "linux"))
+            self.assertTrue(is_non_def(Path("C:\\Other\\hermes"), {"LOCALAPPDATA": "C:\\Users\\u\\AppData\\Local"}, "win32"))
+            self.assertFalse(is_non_def(Path("C:\\Users\\u\\AppData\\Local\\hermes"), {"LOCALAPPDATA": "C:\\Users\\u\\AppData\\Local"}, "win32"))
+
+            ops_def, _ = _make_fake_posix_ops(
+                {(): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": str(def_home_path).replace("\\", "/")}},
+                root_path=str(def_home_path).replace("\\", "/"),
+            )
+            probed_def: List[str] = []
+            res_def = disc_ev(
+                hermes_home=def_home_path,
+                env={"HOME": "/home/u"},
+                platform_name="linux",
+                posix_ops=ops_def,
+                proc_root=root / "noproc",
+                os_inspector=_MockOSInspector(listeners_seq=[[], []], uid=1000),
+                probe_status_fn=lambda a: (
+                    probed_def.append(a),
+                    {"gateway_running": True} if a == "127.0.0.1:9119" else None,
+                )[1],
+            )
+            self.assertEqual(res_def.addr, "127.0.0.1:9119")
+            self.assertEqual(probed_def, ["127.0.0.1:9119"])
 
     def test_py_1c_cross_os_ffi_and_inspector_branches(self) -> None:
         """Cross-platform unit coverage of OS parsers, DefaultOSInspector & mocked WinDLL/CDLL FFI."""

@@ -2097,13 +2097,72 @@ def _parse_url_loopback_candidate(raw_url: Any) -> Optional[str]:
         return None
 
 
+def _read_proc_effective_hermes_home(
+    entry: Path,
+    *,
+    platform_name: str = "linux",
+) -> Tuple[Optional[str], str]:
+    """Read /proc/<pid>/environ (pure stdlib) and derive the process's effective HERMES_HOME.
+
+    Returns ``(effective_home_or_none, status)`` where status is one of:
+    - ``"ok"``: derived from explicit ``HERMES_HOME`` or ``<HOME>/.hermes``
+    - ``"missing"``: ``environ`` file does not exist (exited process or synthetic test without environ)
+    - ``"unreadable"``: ``PermissionError`` / other ``OSError`` reading ``environ``
+    - ``"unattributable"``: ``environ`` readable but contains neither usable ``HERMES_HOME`` nor ``HOME``
+    """
+    try:
+        raw_env = (entry / "environ").read_bytes()
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "unreadable"
+    env_vars: Dict[str, str] = {}
+    for item in raw_env.split(b"\0"):
+        if not item or b"=" not in item:
+            continue
+        k_b, v_b = item.split(b"=", 1)
+        k = k_b.decode("utf-8", errors="ignore").strip()
+        if k:
+            env_vars[k] = v_b.decode("utf-8", errors="ignore")
+    raw_hh = str(env_vars.get("HERMES_HOME") or "").strip()
+    if raw_hh:
+        expanded = _expand_hermes_home_from_env(raw_hh, env_vars, platform_name=platform_name)
+        if expanded is not None:
+            return (
+                expanded.as_posix()
+                if (platform_name != "win32" and isinstance(expanded, PureWindowsPath) and not expanded.drive)
+                else str(expanded)
+            ), "ok"
+        return None, "unattributable"
+    raw_home = str(env_vars.get("HOME") or "").strip()
+    if raw_home and _is_abs_for_platform(raw_home, platform_name):
+        suffix = str(env_vars.get("HERMES_DATA_DIR_SUFFIX") or "")
+        return posixpath.join(raw_home, f".hermes{suffix}"), "ok"
+    return None, "unattributable"
+
+
 def _scan_proc_gateway_candidates_with_flags(
     proc_root: Optional[Path] = None,
+    *,
+    target_home: Optional[Path] = None,
+    is_scoped_non_default: bool = False,
+    has_scoped_os_joined: bool = False,
+    platform_name: Optional[str] = None,
 ) -> Tuple[List[str], Set[str]]:
-    """Scan /proc/<pid>/cmdline for serve/dashboard candidates and isolated exclusions."""
+    """Scan /proc/<pid>/cmdline for serve/dashboard candidates filtered by /proc/<pid>/environ HERMES_HOME (VPS-F2)."""
     root = proc_root if proc_root is not None else Path("/proc")
     if not root.is_dir():
         return [], set()
+    plat = sys.platform if platform_name is None else platform_name
+    is_real_proc = proc_root is None or root == Path("/proc")
+    canonical_target: Optional[PurePath] = None
+    if target_home is not None:
+        decomp_t, err_t = decompose_hermes_home_layout(target_home, platform_name=plat)
+        if err_t is None and decomp_t is not None:
+            canonical_target = decomp_t.canonical_home
+        else:
+            canonical_target = target_home
+
     found: List[str] = []
     isolated_addrs: Set[str] = set()
     try:
@@ -2127,6 +2186,17 @@ def _scan_proc_gateway_candidates_with_flags(
             continue
         if not any(sub in argv for sub in ("serve", "dashboard")):
             continue
+        if canonical_target is not None:
+            proc_home, env_status = _read_proc_effective_hermes_home(entry, platform_name=plat)
+            if env_status == "ok" and proc_home is not None:
+                if not _home_matches_canonical(proc_home, canonical_target, platform_name=plat):
+                    continue
+            elif env_status in ("unreadable", "unattributable"):
+                if is_real_proc or is_scoped_non_default:
+                    continue
+            else:  # env_status == "missing"
+                if is_real_proc or has_scoped_os_joined:
+                    continue
         host: Any = "127.0.0.1"
         port: Any = None
         is_isolated = "--isolated" in argv
@@ -2356,13 +2426,17 @@ def _collect_scoped_runtime_records(
         for row in scoped_rows:
             is_iso = row.get("isolated") is True
             hint_addr = _normalize_loopback_candidate(row.get("host") or "127.0.0.1", row.get("port"))
-            if hint_addr:
-                if is_iso:
-                    isolated_addrs.add(hint_addr)
-                hints.append((hint_addr, "spawn-ledger"))
             pid = _is_valid_pid_value(row.get("pid"))
             birth, bad_boot = _parse_ledger_birth(row)
-            if pid is not None and birth is not None and not bad_boot:
+            has_strong_identity = pid is not None and birth is not None and not bad_boot
+            if hint_addr:
+                # Only pre-mark PID-less/birth-less isolated rows here; PID-backed rows are
+                # liveness-checked against the OS inspector in _build_discovery_candidates (VPS-F1).
+                if is_iso and not has_strong_identity:
+                    isolated_addrs.add(hint_addr)
+                hints.append((hint_addr, "spawn-ledger"))
+            if has_strong_identity:
+                assert pid is not None and birth is not None
                 records.append(
                     _TrustedRuntimeRecord(
                         source="spawn-ledger",
@@ -2744,6 +2818,23 @@ def probe_gateway_install_id(gateway_addr: str) -> Optional[str]:
     return res.install_id if res.status == "ok" and res.install_id_state == "valid" else None
 
 
+def _is_non_default_scoped_home(
+    home: Path,
+    env_map: Mapping[str, str],
+    plat: str,
+) -> bool:
+    """True when ``home`` does not match the platform default Hermes root."""
+    default_home = _platform_default_hermes_home(env_map, platform_name=plat)
+    native_match = (plat == "win32") == (sys.platform == "win32")
+    if not native_match:
+        if plat == "win32":
+            return ntpath.normcase(ntpath.normpath(str(home))) != ntpath.normcase(ntpath.normpath(str(default_home)))
+        h_s = home.as_posix() if (isinstance(home, PureWindowsPath) and not home.drive) else str(home)
+        d_s = default_home.as_posix() if (isinstance(default_home, PureWindowsPath) and not default_home.drive) else str(default_home)
+        return posixpath.normpath(h_s) != posixpath.normpath(d_s)
+    return _norm_path_key(home) != _norm_path_key(default_home)
+
+
 def _build_discovery_candidates(
     *,
     home: Path,
@@ -2762,7 +2853,7 @@ def _build_discovery_candidates(
     collect_listeners_when_empty: bool = True,
 ) -> Tuple[List[str], List[str], List[_TrustedRuntimeRecord], Optional[List[ListenerSocket]]]:
     """Single shared candidate pipeline used by BOTH collect_gateway_candidates and discover_gateway_with_evidence (D05)."""
-    records, scoped_hints, isolated_addrs, _unsafe_reasons = _collect_scoped_runtime_records(
+    records, scoped_hints, pidless_isolated_addrs, _unsafe_reasons = _collect_scoped_runtime_records(
         home,
         now=now,
         platform_name=plat,
@@ -2773,24 +2864,69 @@ def _build_discovery_candidates(
     conflicting_pids = _detect_same_pid_birth_conflicts(records)
     valid_records = [r for r in records if r.pid not in conflicting_pids]
 
-    proc_cands, proc_isolated = _scan_proc_gateway_candidates_with_flags(proc_root=proc_root)
-    isolated_addrs = set(isolated_addrs) | set(proc_isolated)
-
     listeners_s1: Optional[List[ListenerSocket]] = None
     if collect_listeners_when_empty or valid_records:
         listeners_s1 = inspector.collect_listeners()
 
+    # Evaluate OS liveness & birth matching once per unique PID in valid_records (VPS-F1)
+    live_by_pid: Dict[int, LiveProcessInfo] = {}
+    rec_pids: Dict[int, List[_TrustedRuntimeRecord]] = {}
+    for r in valid_records:
+        rec_pids.setdefault(r.pid, []).append(r)
+        if r.pid not in live_by_pid:
+            live_by_pid[r.pid] = inspector.inspect_process(r.pid)
+
+    live_verified_rec_ids: Set[int] = set()
+    for r in valid_records:
+        if _record_matches_live_process(r, live_by_pid[r.pid], inspector, plat):
+            live_verified_rec_ids.add(id(r))
+
     os_joined_addrs: List[str] = []
+    live_non_isolated_addrs: Set[str] = set()
+    live_listener_addrs: Set[str] = {sock.canonical_addr for sock in (listeners_s1 or ())}
     if listeners_s1 is not None and valid_records:
-        rec_pids: Dict[int, List[_TrustedRuntimeRecord]] = {}
-        for r in valid_records:
-            rec_pids.setdefault(r.pid, []).append(r)
         for sock in listeners_s1:
             if sock.pid in rec_pids:
-                if any(r.isolated for r in rec_pids[sock.pid]):
-                    isolated_addrs.add(sock.canonical_addr)
+                if any((not r.isolated) and (id(r) in live_verified_rec_ids) for r in rec_pids[sock.pid]):
+                    live_non_isolated_addrs.add(sock.canonical_addr)
                 if sock.canonical_addr not in os_joined_addrs:
                     os_joined_addrs.append(sock.canonical_addr)
+
+    home_is_non_default = _is_non_default_scoped_home(home, env_map, plat)
+    explicit_env_home = bool(str(env_map.get("HERMES_HOME") or "").strip())
+
+    proc_cands, proc_isolated = _scan_proc_gateway_candidates_with_flags(
+        proc_root=proc_root,
+        target_home=home,
+        is_scoped_non_default=home_is_non_default,
+        has_scoped_os_joined=bool(os_joined_addrs),
+        platform_name=plat,
+    )
+
+    # Assemble liveness-gated isolated_addrs (VPS-F1):
+    # - Live OS-verified isolated records ALWAYS exclude their hint_addr and OS-joined sockets.
+    # - Dead / birth-mismatched historical isolated ledger rows MUST NOT exclude an address held
+    #   by a live OS-verified non-isolated owner (or another active listener when the isolated PID is dead).
+    # - PID-less isolated hints fail closed unless overridden by a live OS-verified non-isolated owner.
+    isolated_addrs: Set[str] = set(proc_isolated)
+    for addr in pidless_isolated_addrs:
+        if addr not in live_non_isolated_addrs:
+            isolated_addrs.add(addr)
+    for r in valid_records:
+        if not r.isolated:
+            continue
+        if id(r) in live_verified_rec_ids:
+            if r.hint_addr:
+                isolated_addrs.add(r.hint_addr)
+            if listeners_s1 is not None:
+                for sock in listeners_s1:
+                    if sock.pid == r.pid:
+                        isolated_addrs.add(sock.canonical_addr)
+        elif r.hint_addr:
+            if r.hint_addr not in live_non_isolated_addrs and (
+                listeners_s1 is None or r.hint_addr not in live_listener_addrs
+            ):
+                isolated_addrs.add(r.hint_addr)
 
     combined: List[str] = []
 
@@ -2819,7 +2955,14 @@ def _build_discovery_candidates(
                 _add_cand(validate_loopback_gateway_addr(h))
             except ValueError:
                 pass
-    if include_default_hint:
+
+    # VPS-F2: Do not append unscoped DEFAULT_GATEWAY_ADDR (127.0.0.1:9119) when:
+    # (a) scoped OS-joined live listeners already exist for this HERMES_HOME, OR
+    # (b) HERMES_HOME is explicitly scoped to a non-default home (via env or scoped hints).
+    suppress_default_9119 = bool(os_joined_addrs) or (
+        home_is_non_default and (explicit_env_home or bool(scoped_hints))
+    )
+    if include_default_hint and not suppress_default_9119:
         _add_cand(DEFAULT_GATEWAY_ADDR)
 
     excluded_in_combined = [c for c in combined if (not allow_isolated and c in isolated_addrs)]
