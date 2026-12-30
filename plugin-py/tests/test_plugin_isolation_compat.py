@@ -404,7 +404,7 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
     # PY-1C-28: Host-mode recovery on standalone CLI & directory module for BOTH doctor & status
     def test_py_1c_28_host_mode_recovery_cli_and_directory_module_read_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             home = root / "hermes-home"
             home.mkdir()
             state_dir = root / "state"
@@ -513,7 +513,7 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
             self.fail("GatewayDiscoveryResult missing (Stage 1C required)")
 
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             home = root / "hermes-home"
             home.mkdir()
             state_dir = root / "state"
@@ -526,15 +526,20 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
             install_plugin_dir(hermes_home=home, enable=False, force=True)
 
             # 1. Real live Hermes-shaped subprocess + real live verified sidecar PID control (ancillary PY-1C-29)
+            #    FastHTTPServer skips socket.getfqdn() reverse-DNS stalls on macOS CI runners (CI-3b).
             helper_code = (
-                "import http.server, json, os, sys\n"
+                "import http.server, json, os, socketserver, sys\n"
+                "class FastHTTPServer(http.server.HTTPServer):\n"
+                "    def server_bind(self):\n"
+                "        socketserver.TCPServer.server_bind(self)\n"
+                "        self.server_name, self.server_port = '127.0.0.1', self.server_address[1]\n"
                 "class H(http.server.BaseHTTPRequestHandler):\n"
                 "    def do_GET(self):\n"
                 "        body = json.dumps({'auth_required': True, 'gateway_running': True, 'version': '1.1.2'}).encode()\n"
                 "        self.send_response(200); self.send_header('Content-Type','application/json')\n"
                 "        self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)\n"
                 "    def log_message(self, *a): pass\n"
-                "srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n"
+                "srv = FastHTTPServer(('127.0.0.1', 0), H)\n"
                 "sys.stdout.write(json.dumps({'pid': os.getpid(), 'port': srv.server_address[1]}) + '\\n')\n"
                 "sys.stdout.flush()\n"
                 "srv.serve_forever()\n"
@@ -543,7 +548,7 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
             script.parent.mkdir(parents=True)
             script.write_text(helper_code, encoding="utf-8")
             gw_proc = subprocess.Popen(
-                [sys.executable, str(script), "serve", "--port", "0"],
+                [sys.executable, "-u", str(script), "serve", "--port", "0"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -557,7 +562,7 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
             )
             try:
                 assert gw_proc.stdout is not None
-                # Bounded readiness-pipe read (5s deadline, matching PY-1C-19 / R2-04)
+                # Bounded readiness-pipe read (15s deadline + stderr/rc diagnostics, matching PY-1C-19 / CI-3b)
                 ready_box: List[str] = []
                 ready_ev = threading.Event()
 
@@ -568,7 +573,19 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
 
                 rt = threading.Thread(target=_read_ready, daemon=True)
                 rt.start()
-                self.assertTrue(ready_ev.wait(timeout=5.0), "timed out waiting for PY-1C-29 subprocess readiness line")
+                if not ready_ev.wait(timeout=15.0):
+                    rc_now = gw_proc.poll()
+                    gw_proc.terminate()
+                    err_diag = ""
+                    try:
+                        _, err_diag = gw_proc.communicate(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        gw_proc.kill()
+                        _, err_diag = gw_proc.communicate(timeout=2.0)
+                    self.fail(
+                        f"timed out waiting for PY-1C-29 subprocess readiness line "
+                        f"(returncode={rc_now}, ready={ready_box!r}, stderr={err_diag!r})"
+                    )
                 ready_line = ready_box[0] if ready_box else ""
                 self.assertTrue(ready_line.strip())
                 ready = json.loads(ready_line)
@@ -673,7 +690,7 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
         from hermes_flux_relay import state as state_mod
 
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             home = root / "hermes-home"
             home.mkdir()
             state_dir = root / "state"
@@ -821,7 +838,7 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
         from hermes_flux_relay import state as state_mod
 
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             home = root / "hermes-home"
             home.mkdir()
             state_dir = root / "state"
@@ -887,7 +904,7 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
     # PY-1C-32: Setup commands warning under plugins.isolation: host (incl. early up failure)
     def test_py_1c_32_setup_commands_warn_under_host_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             home = root / "hermes-home"
             home.mkdir()
             state_dir = root / "state"
@@ -1032,7 +1049,7 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
     # PY-1C-33: indeterminate YAML blocking verdict in doctor & warning in status
     def test_py_1c_33_indeterminate_yaml_blocks_doctor_and_warns_status(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             home = root / "hermes-home"
             home.mkdir()
             state_dir = root / "state"

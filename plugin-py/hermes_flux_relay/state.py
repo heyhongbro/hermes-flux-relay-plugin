@@ -52,6 +52,34 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 PLUGIN_VERSION = "0.1.18"
 LEGACY_CONTROL_PLANE_URL = "https://cloud.hermesflux.com"
 DEFAULT_CONTROL_PLANE_URL = "https://broker.hermesflux.com"
+_REAL_SUBPROCESS_POPEN = subprocess.Popen
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_system_command(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    run_fn: Optional[Callable[..., Any]] = None,
+) -> Any:
+    """Run an OS inspection command safely even when tests monkeypatch subprocess.Popen globally."""
+    if run_fn is not None:
+        return run_fn(list(argv), capture_output=True, text=True, timeout=timeout)
+    if subprocess.run is not _REAL_SUBPROCESS_RUN or subprocess.Popen is _REAL_SUBPROCESS_POPEN:
+        return subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout)
+    proc = _REAL_SUBPROCESS_POPEN(
+        list(argv),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(list(argv), proc.returncode, stdout, stderr)
 
 
 def migrate_legacy_control_plane_url(url: str) -> str:
@@ -1561,13 +1589,11 @@ def _collect_macos_tcp_listeners(
     *,
     run_fn: Optional[Callable[..., Any]] = None,
 ) -> Optional[List[ListenerSocket]]:
-    runner = subprocess.run if run_fn is None else run_fn
     try:
-        res = runner(
+        res = _run_system_command(
             ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fptnf"],
-            capture_output=True,
-            text=True,
             timeout=2.0,
+            run_fn=run_fn,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -2483,7 +2509,10 @@ def _collect_scoped_runtime_records(
         if not isinstance(decomp.anchor_root, Path):
             return
         profiles_dir = decomp.anchor_root / "profiles"
-        if not profiles_dir.is_dir() or profiles_dir.is_symlink():
+        try:
+            if profiles_dir.is_symlink() or not profiles_dir.is_dir():
+                return
+        except OSError:
             return
         examined = 0
         try:
@@ -4036,10 +4065,8 @@ def _read_darwin_proc_pidpath(pid: int) -> Optional[str]:
 
 def _run_darwin_ps(pid: int, field: str) -> Optional[str]:
     try:
-        res = subprocess.run(
+        res = _run_system_command(
             ["ps", "-p", str(pid), "-o", f"{field}="],
-            capture_output=True,
-            text=True,
             timeout=2.0,
         )
     except (OSError, subprocess.SubprocessError):

@@ -540,6 +540,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
 
     try:
+        if os.name != "nt":
+            # Ensure created directories and child Hermes config files do not inherit permissive 0002/0000 container umask
+            os.umask(0o022)
         with tempfile.TemporaryDirectory(
             prefix="hermes-host-verify-",
             ignore_cleanup_errors=(os.name == "nt"),
@@ -549,11 +552,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             isolated_home.mkdir(parents=True, exist_ok=True)
             hermes_home = tmp_path / "hermes-home"
             hermes_home.mkdir(parents=True, exist_ok=True)
-            (hermes_home / "install_id").write_text(f"{state.install_id}\n", encoding="utf-8")
-            (hermes_home / "gateway_state.json").write_text(
+            install_id_file = hermes_home / "install_id"
+            gw_state_file = hermes_home / "gateway_state.json"
+            install_id_file.write_text(f"{state.install_id}\n", encoding="utf-8")
+            gw_state_file.write_text(
                 json.dumps({"install_id": state.install_id, "listener_base": f"http://{gw_addr}"}),
                 encoding="utf-8",
             )
+            if os.name != "nt":
+                os.chmod(isolated_home, 0o700)
+                os.chmod(hermes_home, 0o700)
+                os.chmod(install_id_file, 0o600)
+                os.chmod(gw_state_file, 0o600)
 
             env = os.environ.copy()
             env["HOME"] = str(isolated_home)

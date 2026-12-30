@@ -177,6 +177,7 @@ jobs:
             "nousresearch/hermes-agent:${{ matrix.hermes-tag }}" \
             -lc '
               set -euo pipefail
+              umask 022
               id
               HERMES_BIN="$(command -v hermes)"
               echo "hermes_bin=$HERMES_BIN"
@@ -189,7 +190,14 @@ jobs:
                 HERMES_PY="${SHEBANG%% *}"
               fi
               echo "hermes_py=$HERMES_PY"
-              CMD="\"$HERMES_PY\" /plugin/scripts/verify_hermes_host.py --plugin-dir /plugin --sidecar-bin /sidecar/hermes-flux-relay-sidecar --require-hermes-host && HERMES_REQUIRE_HOST_TESTS=1 HERMES_REQUIRE_UPSTREAM_HOSTED_ADMISSION=1 \"$HERMES_PY\" /plugin/scripts/run_stage1c_host_tests.py"
+              if ! "$HERMES_PY" -c "import yaml" >/dev/null 2>&1; then
+                if command -v uv >/dev/null 2>&1; then
+                  uv pip install --python "$HERMES_PY" pyyaml
+                else
+                  "$HERMES_PY" -m pip install pyyaml
+                fi
+              fi
+              CMD="umask 022 && \"$HERMES_PY\" /plugin/scripts/verify_hermes_host.py --plugin-dir /plugin --sidecar-bin /sidecar/hermes-flux-relay-sidecar --require-hermes-host && HERMES_REQUIRE_HOST_TESTS=1 HERMES_REQUIRE_UPSTREAM_HOSTED_ADMISSION=1 \"$HERMES_PY\" /plugin/scripts/run_stage1c_host_tests.py"
               if [ "$(id -u)" = "0" ] && id -u hermes >/dev/null 2>&1; then
                 exec su -s /bin/bash hermes -c "$CMD"
               else
@@ -223,7 +231,8 @@ jobs:
           $env:UV_PROJECT_ENVIRONMENT = $venv
           $env:VIRTUAL_ENV = $venv
           uv sync --project $hermesRepo --frozen --no-dev --python 3.14
-          & (Join-Path $venv "Scripts\python.exe") -c "import cryptography, ruamel.yaml, gateway.config; print('HERMES WINDOWS ENV OK')"
+          uv pip install --python (Join-Path $venv "Scripts\python.exe") pyyaml
+          & (Join-Path $venv "Scripts\python.exe") -c "import cryptography, ruamel.yaml, yaml, gateway.config; print('HERMES WINDOWS ENV OK')"
       - name: Run full host + real-sidecar verification on Windows
         shell: pwsh
         run: |

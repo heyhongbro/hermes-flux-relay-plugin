@@ -1453,7 +1453,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
             {
                 "pid": 500,
                 "kind": "hermes-gateway",
-                "hermes_home": "/root/profiles/work",
+                "hermes_home": "/mock_hermes_root/profiles/work",
                 "start_time": 100,
                 "pidns": "4026532534",
             }
@@ -1462,13 +1462,13 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
             {
                 (): {"mode": stat.S_IFDIR | 0o700, "ino": 1},
                 ("profiles",): {"mode": stat.S_IFDIR | 0o700, "ino": 2},
-                ("profiles", "work"): {"mode": stat.S_IFDIR | 0o700, "ino": 3, "logical_match": "/root/profiles/work"},
+                ("profiles", "work"): {"mode": stat.S_IFDIR | 0o700, "ino": 3, "logical_match": "/mock_hermes_root/profiles/work"},
                 ("profiles", "work", "gateway.pid"): {"mode": stat.S_IFREG | 0o600, "ino": 4, "data": prof_gpid},
             },
-            root_path="/root",
+            root_path="/mock_hermes_root",
         )
         res_pardir_ok = disc_ev(
-            env={"HERMES_HOME": "/root/profiles/real_dir/../work"},
+            env={"HERMES_HOME": "/mock_hermes_root/profiles/real_dir/../work"},
             platform_name="linux",
             posix_ops=ops_prof_ok,
             lstat_fn=lambda _p: types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o700),
@@ -1483,11 +1483,11 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         link_lstat = lambda p: types.SimpleNamespace(  # noqa: E731
             st_mode=(stat.S_IFLNK | 0o777) if p.name == "link_x" else (stat.S_IFDIR | 0o700)
         )
-        res_div = read_trusted("/root/profiles/link_x/../work", ("gateway.pid",), platform_name="linux", lstat_fn=link_lstat)
+        res_div = read_trusted("/mock_hermes_root/profiles/link_x/../work", ("gateway.pid",), platform_name="linux", lstat_fn=link_lstat)
         self.assertEqual((res_div.status, res_div.reason), ("unsafe", "ambiguous_pardir_traversal"))
         with self.assertRaises(GatewayDiscoveryError):
             disc_ev(
-                env={"HERMES_HOME": "/root/profiles/link_x/../work"},
+                env={"HERMES_HOME": "/mock_hermes_root/profiles/link_x/../work"},
                 platform_name="linux",
                 posix_ops=ops_prof_ok,
                 lstat_fn=link_lstat,
@@ -1501,18 +1501,18 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
             {
                 (): {"mode": stat.S_IFDIR | 0o700, "ino": 1},
                 ("profiles",): {"mode": stat.S_IFDIR | 0o700, "ino": 2, "is_symlink": True},
-                ("profiles", "work"): {"mode": stat.S_IFDIR | 0o700, "ino": 3, "logical_match": "/root/profiles/work"},
+                ("profiles", "work"): {"mode": stat.S_IFDIR | 0o700, "ino": 3, "logical_match": "/mock_hermes_root/profiles/work"},
                 ("profiles", "work", "gateway.pid"): {"mode": stat.S_IFREG | 0o600, "ino": 4, "data": prof_gpid},
             },
-            root_path="/root",
+            root_path="/mock_hermes_root",
         )
         self.assertEqual(
-            read_trusted("/root/profiles/work", ("gateway.pid",), platform_name="linux", posix_ops=posix_sym_dir).status,
+            read_trusted("/mock_hermes_root/profiles/work", ("gateway.pid",), platform_name="linux", posix_ops=posix_sym_dir).status,
             "unsafe",
         )
         with self.assertRaises(GatewayDiscoveryError):
             disc_ev(
-                env={"HERMES_HOME": "/root/profiles/work"},
+                env={"HERMES_HOME": "/mock_hermes_root/profiles/work"},
                 platform_name="linux",
                 posix_ops=posix_sym_dir,
                 os_inspector=_live_linux_insp(),
@@ -1682,7 +1682,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
             {
                 "pid": 500,
                 "kind": "hermes-gateway",
-                "hermes_home": "/root",
+                "hermes_home": "/mock_hermes_root",
                 "start_time": 100,
                 "pidns": "4026532534",
             }
@@ -1733,14 +1733,14 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         for ok_mode in (0o600, 0o640, 0o644):
             ops, _ = _make_fake_posix_ops(
                 {
-                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/mock_hermes_root"},
                     ("gateway.pid",): {"mode": stat.S_IFREG | ok_mode, "ino": 2, "data": posix_gpid},
                 },
-                root_path="/root",
+                root_path="/mock_hermes_root",
             )
-            self.assertEqual(read_trusted("/root", ("gateway.pid",), platform_name="linux", posix_ops=ops).status, "ok")
+            self.assertEqual(read_trusted("/mock_hermes_root", ("gateway.pid",), platform_name="linux", posix_ops=ops).status, "ok")
             res_ok = disc_ev(
-                env={"HERMES_HOME": "/root"},
+                env={"HERMES_HOME": "/mock_hermes_root"},
                 platform_name="linux",
                 posix_ops=ops,
                 os_inspector=_lin_insp(),
@@ -1752,15 +1752,15 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         for bad_mode in (0o620, 0o602, 0o666):
             ops, _ = _make_fake_posix_ops(
                 {
-                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/mock_hermes_root"},
                     ("gateway.pid",): {"mode": stat.S_IFREG | bad_mode, "ino": 2, "data": posix_gpid},
                 },
-                root_path="/root",
+                root_path="/mock_hermes_root",
             )
-            self.assertEqual(read_trusted("/root", ("gateway.pid",), platform_name="linux", posix_ops=ops).status, "unsafe")
+            self.assertEqual(read_trusted("/mock_hermes_root", ("gateway.pid",), platform_name="linux", posix_ops=ops).status, "unsafe")
             with self.assertRaises(GatewayDiscoveryError):
                 disc_ev(
-                    env={"HERMES_HOME": "/root"},
+                    env={"HERMES_HOME": "/mock_hermes_root"},
                     platform_name="linux",
                     posix_ops=ops,
                     os_inspector=_lin_insp(),
@@ -1768,38 +1768,79 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
                     probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18712" else None,
                 )
 
-        for bad_root_mode in (0o770, 0o777):
-            ops, _ = _make_fake_posix_ops(
+        for ok_root_mode in (0o700, 0o755):
+            ops_r, _ = _make_fake_posix_ops(
                 {
-                    (): {"mode": stat.S_IFDIR | bad_root_mode, "ino": 1, "logical_match": "/root"},
+                    (): {"mode": stat.S_IFDIR | ok_root_mode, "ino": 1, "logical_match": "/mock_hermes_root"},
                     ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": posix_gpid},
                 },
-                root_path="/root",
+                root_path="/mock_hermes_root",
             )
-            self.assertEqual(read_trusted("/root", ("gateway.pid",), platform_name="linux", posix_ops=ops).status, "unsafe")
+            self.assertEqual(read_trusted("/mock_hermes_root", ("gateway.pid",), platform_name="linux", posix_ops=ops_r).status, "ok")
+
+        for bad_root_mode in (0o770, 0o775, 0o777):
+            ops, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | bad_root_mode, "ino": 1, "logical_match": "/mock_hermes_root"},
+                    ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": posix_gpid},
+                },
+                root_path="/mock_hermes_root",
+            )
+            res_bad_r = read_trusted("/mock_hermes_root", ("gateway.pid",), platform_name="linux", posix_ops=ops)
+            self.assertEqual((res_bad_r.status, res_bad_r.reason), ("unsafe", "root_unsafe_mode"))
             with self.assertRaises(GatewayDiscoveryError):
                 disc_ev(
-                    env={"HERMES_HOME": "/root"},
+                    env={"HERMES_HOME": "/mock_hermes_root"},
                     platform_name="linux",
                     posix_ops=ops,
                     os_inspector=_lin_insp(),
                     now=now_ts,
                     probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18712" else None,
                 )
+
+        # CI-1 regression: unreadable `<anchor_root>/profiles` raising PermissionError must NOT crash discovery
+        with tempfile.TemporaryDirectory() as td_perm:
+            perm_home = Path(td_perm) / "perm-home"
+            perm_home.mkdir()
+            if os.name != "nt":
+                os.chmod(perm_home, 0o700)
+            perm_hits = {"n": 0}
+            orig_is_symlink = Path.is_symlink
+            orig_is_dir = Path.is_dir
+
+            def _eacces_is_symlink(self_p: Path) -> bool:
+                if self_p.name == "profiles":
+                    perm_hits["n"] += 1
+                    raise PermissionError(errno.EACCES, "Permission denied", str(self_p))
+                return orig_is_symlink(self_p)
+
+            def _eacces_is_dir(self_p: Path, *, follow_symlinks: bool = True) -> bool:
+                if self_p.name == "profiles":
+                    perm_hits["n"] += 1
+                    raise PermissionError(errno.EACCES, "Permission denied", str(self_p))
+                return orig_is_dir(self_p, follow_symlinks=follow_symlinks)
+
+            with (
+                mock.patch.object(Path, "is_symlink", _eacces_is_symlink),
+                mock.patch.object(Path, "is_dir", _eacces_is_dir),
+            ):
+                recs_p, hints_p, _, _ = state_mod._collect_scoped_runtime_records(perm_home)
+                self.assertEqual((recs_p, hints_p), ([], []))
+            self.assertGreaterEqual(perm_hits["n"], 1, "CI-1 regression must hit PermissionError in _scan_bounded_profile_launchers")
 
         # Foreign UID (including privileged euid==0 vs owner uid==2000) & EACCES fail closed through discovery!
         ops_uid, _ = _make_fake_posix_ops(
             {
-                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "uid": 2000, "logical_match": "/root"},
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "uid": 2000, "logical_match": "/mock_hermes_root"},
                 ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "uid": 2000, "data": posix_gpid},
             },
-            root_path="/root",
+            root_path="/mock_hermes_root",
             euid=0,
         )
-        self.assertEqual(read_trusted("/root", ("gateway.pid",), platform_name="linux", posix_ops=ops_uid).status, "unsafe")
+        self.assertEqual(read_trusted("/mock_hermes_root", ("gateway.pid",), platform_name="linux", posix_ops=ops_uid).status, "unsafe")
         with self.assertRaises(GatewayDiscoveryError):
             disc_ev(
-                env={"HERMES_HOME": "/root"},
+                env={"HERMES_HOME": "/mock_hermes_root"},
                 platform_name="linux",
                 posix_ops=ops_uid,
                 os_inspector=_lin_insp(uid=0),
@@ -1809,15 +1850,15 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
 
         ops_eacces, _ = _make_fake_posix_ops(
             {
-                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/mock_hermes_root"},
                 ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "raise_errno": errno.EACCES},
             },
-            root_path="/root",
+            root_path="/mock_hermes_root",
         )
-        self.assertEqual(read_trusted("/root", ("gateway.pid",), platform_name="linux", posix_ops=ops_eacces).status, "unsafe")
+        self.assertEqual(read_trusted("/mock_hermes_root", ("gateway.pid",), platform_name="linux", posix_ops=ops_eacces).status, "unsafe")
         with self.assertRaises(GatewayDiscoveryError):
             disc_ev(
-                env={"HERMES_HOME": "/root"},
+                env={"HERMES_HOME": "/mock_hermes_root"},
                 platform_name="linux",
                 posix_ops=ops_eacces,
                 os_inspector=_lin_insp(),
@@ -1828,14 +1869,14 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         # Independent valid evidence control: world-writable gateway_state.json (0o666) STILL allows valid 0o600 gateway.pid!
         ops_indep9, _ = _make_fake_posix_ops(
             {
-                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/mock_hermes_root"},
                 ("gateway_state.json",): {"mode": stat.S_IFREG | 0o666, "ino": 2, "data": b"{}"},
                 ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 3, "data": posix_gpid},
             },
-            root_path="/root",
+            root_path="/mock_hermes_root",
         )
         res_indep9 = disc_ev(
-            env={"HERMES_HOME": "/root"},
+            env={"HERMES_HOME": "/mock_hermes_root"},
             platform_name="linux",
             posix_ops=ops_indep9,
             os_inspector=_lin_insp(),
@@ -2049,11 +2090,11 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         for sz, exp_st in ((0, "ok"), (1, "ok"), (512, "ok"), (1_048_576, "ok"), (1_048_577, "unsafe")):
             ops, _ = _make_fake_posix_ops(
                 {
-                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/mock_hermes_root"},
                     ("f.json",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": b"1" * sz},
                 }
             )
-            res = read_trusted(Path("/root"), ("f.json",), platform_name="linux", posix_ops=ops)
+            res = read_trusted(Path("/mock_hermes_root"), ("f.json",), platform_name="linux", posix_ops=ops)
             self.assertEqual(res.status, exp_st, f"size={sz}")
             if exp_st == "unsafe":
                 self.assertEqual(res.reason, "oversized")
@@ -2062,13 +2103,13 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         for bad_bytes in (b"", b"1"):
             ops_s, _ = _make_fake_posix_ops(
                 {
-                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/mock_hermes_root"},
                     ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": bad_bytes},
                     ("spawn-ledger.json",): {"mode": stat.S_IFREG | 0o600, "ino": 3, "data": bad_bytes},
                 }
             )
             recs_s, hints_s, _, _ = state_mod._collect_scoped_runtime_records(
-                Path("/root"), platform_name="linux", posix_ops=ops_s
+                Path("/mock_hermes_root"), platform_name="linux", posix_ops=ops_s
             )
             self.assertEqual(recs_s, [])
             self.assertEqual(hints_s, [])
@@ -2077,11 +2118,11 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         for non_reg_mode in (stat.S_IFDIR | 0o700, stat.S_IFIFO | 0o600):
             ops, _ = _make_fake_posix_ops(
                 {
-                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/mock_hermes_root"},
                     ("leaf",): {"mode": non_reg_mode, "ino": 2},
                 }
             )
-            res = read_trusted(Path("/root"), ("leaf",), platform_name="linux", posix_ops=ops)
+            res = read_trusted(Path("/mock_hermes_root"), ("leaf",), platform_name="linux", posix_ops=ops)
             self.assertEqual(res.status, "unsafe")
             self.assertEqual(res.reason, "leaf_not_regular")
 
@@ -2113,7 +2154,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         ):
             ops, _ = _make_fake_posix_ops(
                 {
-                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/mock_hermes_root"},
                     ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": gpid_data},
                 }
             )
@@ -2126,7 +2167,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
             )
             with self.assertRaises(GatewayDiscoveryError, msg=label):
                 disc_ev(
-                    hermes_home=Path("/root"),
+                    hermes_home=Path("/mock_hermes_root"),
                     env={},
                     platform_name="linux",
                     posix_ops=ops,
@@ -2212,7 +2253,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
 
         ops, _ = _make_fake_posix_ops(
             {
-                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/mock_hermes_root"},
                 ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": json.dumps({"pid": 444, "start_time": 100}).encode()},
             }
         )
@@ -2227,7 +2268,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         )
         with self.assertRaises(GatewayDiscoveryError):
             disc_ev(
-                hermes_home=Path("/root"),
+                hermes_home=Path("/mock_hermes_root"),
                 env={},
                 platform_name="linux",
                 posix_ops=ops,
@@ -2240,7 +2281,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         insp_none = _MockOSInspector(listeners_seq=[None, None])
         with self.assertRaises(GatewayDiscoveryError):
             disc_ev(
-                hermes_home=Path("/root"),
+                hermes_home=Path("/mock_hermes_root"),
                 env={},
                 platform_name="linux",
                 posix_ops=ops,
@@ -2303,7 +2344,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
 
         ops, _ = _make_fake_posix_ops(
             {
-                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/mock_hermes_root"},
                 ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": json.dumps({"pid": 700, "start_time": 100}).encode()},
             }
         )
@@ -2324,7 +2365,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
             processes={700: live_700},
         )
         res = disc_ev(
-            hermes_home=Path("/root"),
+            hermes_home=Path("/mock_hermes_root"),
             env={},
             platform_name="linux",
             posix_ops=ops,
@@ -2349,7 +2390,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         )
         with self.assertRaises(GatewayDiscoveryError):
             disc_ev(
-                hermes_home=Path("/root"),
+                hermes_home=Path("/mock_hermes_root"),
                 env={},
                 platform_name="linux",
                 posix_ops=ops,
@@ -2367,7 +2408,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         )
         with self.assertRaises(GatewayDiscoveryError):
             disc_ev(
-                hermes_home=Path("/root"),
+                hermes_home=Path("/mock_hermes_root"),
                 env={},
                 platform_name="linux",
                 posix_ops=ops,
@@ -2411,7 +2452,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         # (c) 33 unique eligible endpoints (incl. competing match supplied ONLY via Phase A OS PID-join) -> FAIL CLOSED w/ 0 probes!
         ops, _ = _make_fake_posix_ops(
             {
-                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/mock_hermes_root"},
                 ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": json.dumps({"pid": 333, "start_time": 100}).encode()},
             }
         )
@@ -2423,7 +2464,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
             probed_ov: List[str] = []
             with self.assertRaises(GatewayDiscoveryError) as ov_ctx:
                 disc_ev(
-                    hermes_home=Path("/root"),
+                    hermes_home=Path("/mock_hermes_root"),
                     env={},
                     platform_name="linux",
                     posix_ops=ops,
@@ -2444,7 +2485,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
 
         ops, _ = _make_fake_posix_ops(
             {
-                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/mock_hermes_root"},
                 ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": json.dumps({"pid": 111, "start_time": 100}).encode()},
                 (".webapp-isolated-owner.json",): {"mode": stat.S_IFREG | 0o600, "ino": 3, "data": json.dumps({"pid": 222, "ct": 200}).encode()},
             }
@@ -2467,7 +2508,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         )
         with self.assertRaises(GatewayDiscoveryError) as amb_ctx:
             disc_ev(
-                hermes_home=Path("/root"),
+                hermes_home=Path("/mock_hermes_root"),
                 env={},
                 platform_name="linux",
                 posix_ops=ops,
@@ -2482,7 +2523,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         # Ancillary PY-1C-16: 3-way verified gated ambiguity lists ALL 3 addresses!
         ops3, _ = _make_fake_posix_ops(
             {
-                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/mock_hermes_root"},
                 ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": json.dumps({"pid": 111, "start_time": 100}).encode()},
                 (".webapp-isolated-owner.json",): {"mode": stat.S_IFREG | 0o600, "ino": 3, "data": json.dumps({"pid": 222, "ct": 200}).encode()},
                 ("gateway_state.json",): {
@@ -2513,7 +2554,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         )
         with self.assertRaises(GatewayDiscoveryError) as amb3:
             disc_ev(
-                hermes_home=Path("/root"),
+                hermes_home=Path("/mock_hermes_root"),
                 env={},
                 now=1700000010.0,
                 platform_name="linux",
@@ -2680,9 +2721,14 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         self.assertFalse(is_hermes_fn([sys.executable, *sys.argv]))
         self.assertFalse(is_hermes_fn(["python3", "-m", "unittest", "discover"]))
 
+        # FastHTTPServer skips socket.getfqdn() reverse-DNS stalls on macOS CI runners (CI-3b).
         helper_code = (
-            "import http.server, json, os, sys, threading\n"
+            "import http.server, json, os, socketserver, sys, threading\n"
             "req_log = sys.argv[1]\n"
+            "class FastHTTPServer(http.server.HTTPServer):\n"
+            "    def server_bind(self):\n"
+            "        socketserver.TCPServer.server_bind(self)\n"
+            "        self.server_name, self.server_port = '127.0.0.1', self.server_address[1]\n"
             "class H(http.server.BaseHTTPRequestHandler):\n"
             "    def do_GET(self):\n"
             "        with open(req_log, 'a', encoding='utf-8') as f: f.write(self.path + '\\n')\n"
@@ -2693,13 +2739,13 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
             "        else:\n"
             "            self.send_response(404); self.end_headers()\n"
             "    def log_message(self, *a): pass\n"
-            "srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n"
+            "srv = FastHTTPServer(('127.0.0.1', 0), H)\n"
             "sys.stdout.write(json.dumps({'pid': os.getpid(), 'port': srv.server_address[1]}) + '\\n')\n"
             "sys.stdout.flush()\n"
             "srv.serve_forever()\n"
         )
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             home = root / "hermes"
             home.mkdir()
             if os.name != "nt":
@@ -2711,14 +2757,14 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
 
             # Spawn real Hermes-shaped subprocess with --port 0 (NO usable argv port!)
             proc = subprocess.Popen(
-                [sys.executable, str(script), str(req_log), "serve", "--port", "0"],
+                [sys.executable, "-u", str(script), str(req_log), "serve", "--port", "0"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
             try:
                 assert proc.stdout is not None
-                # Bounded readiness read with 5s deadline (D09 / ancillary PY-1C-19)
+                # Bounded readiness read with 15s deadline + stderr/rc diagnostics (D09 / CI-3b)
                 ready_box: List[str] = []
                 ready_ev = threading.Event()
 
@@ -2729,7 +2775,19 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
 
                 rt = threading.Thread(target=_read_ready, daemon=True)
                 rt.start()
-                self.assertTrue(ready_ev.wait(timeout=5.0), "timed out waiting for PY-1C-19 subprocess readiness line")
+                if not ready_ev.wait(timeout=15.0):
+                    rc_now = proc.poll()
+                    proc.terminate()
+                    err_diag = ""
+                    try:
+                        _, err_diag = proc.communicate(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        _, err_diag = proc.communicate(timeout=2.0)
+                    self.fail(
+                        f"timed out waiting for PY-1C-19 subprocess readiness line "
+                        f"(returncode={rc_now}, ready={ready_box!r}, stderr={err_diag!r})"
+                    )
                 ready_line = ready_box[0] if ready_box else ""
                 if not ready_line.strip():
                     err_txt = proc.stderr.read() if proc.stderr else ""
@@ -3988,6 +4046,31 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
             self.assertAlmostEqual(darwin_ct_fn(1234) or 0.0, 1700000000.5)
         with mock.patch.object(state_mod.ctypes, "CDLL", side_effect=OSError("no dylib")):
             self.assertIsNone(darwin_ct_fn(1234))
+
+        # CI-3a regression: global subprocess.Popen monkeypatch (e.g. HotProc(cmd, env=None) in test_plugin_l3_lifecycle.py)
+        # MUST NOT crash macOS OS inspection helpers (`_run_system_command`, `_collect_macos_tcp_listeners`, `_run_darwin_ps`)!
+        run_sys_cmd = _require_state_attr(self, "_run_system_command")
+
+        class _StrictHotProc:
+            def __init__(self, cmd: Any, env: Any = None) -> None:  # noqa: ARG002
+                raise AssertionError("_StrictHotProc must not be invoked by _run_system_command")
+
+        with mock.patch.object(subprocess, "Popen", side_effect=_StrictHotProc):
+            # 1. Successful real command completes without touching monkeypatched subprocess.Popen
+            cp = run_sys_cmd([sys.executable, "-c", "print('hotproc_immune')"], timeout=5.0)
+            self.assertEqual(cp.returncode, 0)
+            self.assertEqual(cp.stdout.strip(), "hotproc_immune")
+            # 2. Timeout path kills child and re-raises TimeoutExpired cleanly
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run_sys_cmd([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.05)
+            # 3. Direct _collect_macos_tcp_listeners & _run_darwin_ps never raise TypeError under HotProc
+            res_lsof = collect_mac()
+            self.assertTrue(res_lsof is None or isinstance(res_lsof, list))
+            res_ps = state_mod._run_darwin_ps(os.getpid(), "uid")
+            self.assertTrue(res_ps is None or isinstance(res_ps, str))
+        # Normal unpatched subprocess.run path also executes cleanly
+        cp_norm = run_sys_cmd([sys.executable, "-c", "print('normal_ok')"], timeout=5.0)
+        self.assertEqual((cp_norm.returncode, cp_norm.stdout.strip()), (0, "normal_ok"))
 
     def test_py_1c_trusted_reader_revalidation_and_lifecycle_edge_branches(self) -> None:
         """Exhaustive error-branch coverage for trusted readers, revalidation, CLI & lifecycle hooks."""
