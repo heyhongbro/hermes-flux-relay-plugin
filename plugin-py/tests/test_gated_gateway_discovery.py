@@ -5097,7 +5097,7 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
 
         dar_insp = inspector_cls(platform_name="darwin")
         with (
-            mock.patch.object(state_mod, "is_pid_alive", return_value=True),
+            mock.patch.object(state_mod, "_query_darwin_pid_liveness", return_value=("alive", None)),
             mock.patch.object(state_mod, "_read_pid_cmdline", return_value=["hermes", "serve"]),
             mock.patch.object(state_mod, "_run_darwin_ps", return_value="501"),
             mock.patch.object(state_mod, "_read_darwin_process_create_time", return_value=1700000000.5),
@@ -5107,8 +5107,33 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
             di = dar_insp.inspect_process(777)
             self.assertTrue(di.alive)
             self.assertEqual((di.uid, di.create_time), (501, 1700000000.5))
-        with mock.patch.object(state_mod, "is_pid_alive", return_value=False):
-            self.assertFalse(dar_insp.inspect_process(777).alive)
+        with mock.patch.object(state_mod, "_query_darwin_pid_liveness", return_value=("dead", None)):
+            di_dead = dar_insp.inspect_process(777)
+            self.assertFalse(di_dead.alive)
+            self.assertIsNone(di_dead.inspection_error)
+        with mock.patch.object(state_mod, "_query_darwin_pid_liveness", return_value=("error", "darwin_ps_exec_failed")):
+            di_err = dar_insp.inspect_process(777)
+            self.assertFalse(di_err.alive)
+            self.assertEqual(di_err.inspection_error, "darwin_ps_exec_failed")
+
+        win_insp = inspector_cls(platform_name="win32")
+        with (
+            mock.patch.object(state_mod, "_query_win32_pid_liveness", return_value=("alive", None)),
+            mock.patch.object(state_mod, "_read_pid_cmdline", return_value=["hermes", "gateway", "run"]),
+            mock.patch.object(state_mod, "_read_win32_process_owner_sid", return_value="S-1-5-21-7"),
+            mock.patch.object(state_mod, "_read_win32_process_create_time", return_value=1700000000.25),
+        ):
+            wi = win_insp.inspect_process(888)
+            self.assertTrue(wi.alive)
+            self.assertEqual((wi.owner_sid, wi.create_time), ("S-1-5-21-7", 1700000000.25))
+        with mock.patch.object(state_mod, "_query_win32_pid_liveness", return_value=("dead", None)):
+            wi_dead = win_insp.inspect_process(888)
+            self.assertFalse(wi_dead.alive)
+            self.assertIsNone(wi_dead.inspection_error)
+        with mock.patch.object(state_mod, "_query_win32_pid_liveness", return_value=("error", "win32_open_process_access_denied")):
+            wi_err = win_insp.inspect_process(888)
+            self.assertFalse(wi_err.alive)
+            self.assertEqual(wi_err.inspection_error, "win32_open_process_access_denied")
 
         unk_insp = inspector_cls(platform_name="plan9")
         self.assertIsNone(unk_insp.collect_listeners())
@@ -5746,6 +5771,612 @@ class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
         ):
             os.environ.pop("HERMES_PLUGIN_HOST_PROCESS", None)
             self.assertIsNotNone(hermes_flux_relay.register(_MinReg()))
+
+    # R6-01 (P0): Missing listener table must NOT leak same-PID gateway_state URLs or automatic hints
+    def test_py_1c_r6_01_missing_listener_table_isolated_hints_and_opt_in(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        now_ts = 1_700_000_000.0
+        iso_home = "/mock_r6_01/hermes"
+        iso_pid = 222
+        live_iso = lp_cls(
+            pid=iso_pid,
+            alive=True,
+            state="S",
+            argv=("hermes", "gateway", "run"),
+            uid=1000,
+            pidns="1",
+            self_pidns="1",
+            start_ticks=200,
+            clk_tck=100,
+        )
+        gst_same_pid = json.dumps(
+            {
+                "pid": iso_pid,
+                "start_time": 200,
+                "pidns": "1",
+                "updated_at": now_ts - 5.0,
+                "listener_base": "http://127.0.0.1:18712",
+                "platforms": {"webapp": {"listener_base": "http://127.0.0.1:18713"}},
+            }
+        ).encode("utf-8")
+        marker_bytes = json.dumps({"pid": iso_pid, "ct": 200}).encode("utf-8")
+        cfg_yaml = b"webapp:\n  enabled: true\n  host: 127.0.0.1\n  port: 18715\n"
+
+        # 1. Paired WITH listener table vs WITHOUT listener table (listeners_s1=None)
+        ops_full, _ = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": iso_home},
+                (".webapp-isolated-owner.json",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": marker_bytes},
+                ("gateway_state.json",): {"mode": stat.S_IFREG | 0o600, "ino": 3, "data": gst_same_pid},
+                ("config.yaml",): {"mode": stat.S_IFREG | 0o600, "ino": 4, "data": cfg_yaml},
+            },
+            root_path=iso_home,
+        )
+        vis_socks = [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, iso_pid, "socket:[222]")]
+
+        # WITH listener table: same-PID gateway_state URLs (18712 & platform 18713) are excluded!
+        cands_with = collect_gateway_candidates(
+            env={"HERMES_HOME": iso_home},
+            platform_name="linux",
+            posix_ops=ops_full,
+            os_inspector=_MockOSInspector(listeners_seq=[vis_socks], processes={iso_pid: live_iso}, uid=1000),
+            proc_root=Path("/nonexistent-r6-01"),
+        )
+        self.assertNotIn("127.0.0.1:18712", cands_with)
+        self.assertNotIn("127.0.0.1:18713", cands_with)
+
+        # WITH listener table, marker + same-PID gateway_state only -> 0 probes & DISCOVERY_ISOLATED_EXCLUDED
+        ops_pair, _ = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": iso_home},
+                (".webapp-isolated-owner.json",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": marker_bytes},
+                ("gateway_state.json",): {"mode": stat.S_IFREG | 0o600, "ino": 3, "data": gst_same_pid},
+            },
+            root_path=iso_home,
+        )
+        for status_kind, status_body in (
+            ("gated", {"auth_required": True, "gateway_running": True}),
+            ("ungated_legacy", {"gateway_running": True}),
+        ):
+            probed_vis: List[str] = []
+            with self.assertRaises(GatewayDiscoveryError, msg=f"with-table {status_kind}") as ctx_v:
+                disc_ev(
+                    env={"HERMES_HOME": iso_home},
+                    now=now_ts,
+                    platform_name="linux",
+                    posix_ops=ops_pair,
+                    os_inspector=_MockOSInspector(listeners_seq=[vis_socks, vis_socks], processes={iso_pid: live_iso}, uid=1000),
+                    proc_root=Path("/nonexistent-r6-01"),
+                    probe_status_fn=lambda a, p=probed_vis, b=status_body: (p.append(a), b)[1],
+                )
+            self.assertEqual(ctx_v.exception.code, "DISCOVERY_ISOLATED_EXCLUDED", status_kind)
+            self.assertEqual(probed_vis, [], status_kind)
+
+        # WITHOUT listener table (listeners_s1=None): ALL automatic hints (same-PID URL, platform URL,
+        # saved-only secondary port, config.yaml, env port) MUST be withheld with 0 probes!
+        self.assertEqual(
+            collect_gateway_candidates(
+                env={"HERMES_HOME": iso_home, "HERMES_DASHBOARD_PORT": "18716"},
+                saved_cfg={"gateway_addr": "127.0.0.1:18714"},
+                platform_name="linux",
+                posix_ops=ops_full,
+                os_inspector=_MockOSInspector(listeners_seq=[None], processes={iso_pid: live_iso}, uid=1000),
+                proc_root=Path("/nonexistent-r6-01"),
+            ),
+            [],
+        )
+        for status_kind, status_body in (
+            ("gated", {"auth_required": True, "gateway_running": True}),
+            ("ungated_legacy", {"gateway_running": True}),
+        ):
+            probed_none: List[str] = []
+            with self.assertRaises(GatewayDiscoveryError, msg=f"no-table-full {status_kind}") as ctx_n:
+                disc_ev(
+                    env={"HERMES_HOME": iso_home, "HERMES_DASHBOARD_PORT": "18716"},
+                    saved_cfg={"gateway_addr": "127.0.0.1:18714"},
+                    now=now_ts,
+                    platform_name="linux",
+                    posix_ops=ops_full,
+                    os_inspector=_MockOSInspector(listeners_seq=[None, None], processes={iso_pid: live_iso}, uid=1000),
+                    proc_root=Path("/nonexistent-r6-01"),
+                    probe_status_fn=lambda a, p=probed_none, b=status_body: (p.append(a), b)[1],
+                )
+            self.assertEqual(ctx_n.exception.code, "DISCOVERY_ISOLATED_EXCLUDED", status_kind)
+            self.assertEqual(probed_none, [], status_kind)
+
+        # Saved-only secondary port + marker-only with listeners_s1=None -> 0 probes & DISCOVERY_ISOLATED_EXCLUDED
+        ops_marker_only, _ = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": iso_home},
+                (".webapp-isolated-owner.json",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": marker_bytes},
+            },
+            root_path=iso_home,
+        )
+        for saved_val in ({"gateway_addr": "127.0.0.1:18714"}, None):
+            probed_so: List[str] = []
+            with self.assertRaises(GatewayDiscoveryError) as ctx_so:
+                disc_ev(
+                    env={"HERMES_HOME": iso_home},
+                    saved_cfg=saved_val,
+                    platform_name="linux",
+                    posix_ops=ops_marker_only,
+                    os_inspector=_MockOSInspector(listeners_seq=[None, None], processes={iso_pid: live_iso}, uid=1000),
+                    proc_root=Path("/nonexistent-r6-01"),
+                    probe_status_fn=lambda a, p=probed_so: (p.append(a), {"gateway_running": True})[1],
+                )
+            self.assertEqual(ctx_so.exception.code, "DISCOVERY_ISOLATED_EXCLUDED")
+            self.assertEqual(probed_so, [])
+
+        # 2. Explicit allow_isolated=True opt-in preserved WITH and WITHOUT listener table
+        res_opt_vis = disc_ev(
+            env={"HERMES_HOME": iso_home},
+            allow_isolated=True,
+            now=now_ts,
+            platform_name="linux",
+            posix_ops=ops_pair,
+            os_inspector=_MockOSInspector(listeners_seq=[vis_socks, vis_socks], processes={iso_pid: live_iso}, uid=1000),
+            proc_root=Path("/nonexistent-r6-01"),
+            probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18712" else None,
+        )
+        self.assertEqual((res_opt_vis.addr, res_opt_vis.method), ("127.0.0.1:18712", "gated_local_verified"))
+
+        cands_opt_none = collect_gateway_candidates(
+            env={"HERMES_HOME": iso_home},
+            saved_cfg={"gateway_addr": "127.0.0.1:18714"},
+            allow_isolated=True,
+            platform_name="linux",
+            posix_ops=ops_pair,
+            os_inspector=_MockOSInspector(listeners_seq=[None], processes={iso_pid: live_iso}, uid=1000),
+            proc_root=Path("/nonexistent-r6-01"),
+        )
+        self.assertIn("127.0.0.1:18712", cands_opt_none)
+        self.assertIn("127.0.0.1:18714", cands_opt_none)
+
+        # 3. Verified non-isolated replacement WITH listener table still succeeds cleanly (0 probes to isolated PID)
+        ops_repl, _ = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": iso_home},
+                (".webapp-isolated-owner.json",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": marker_bytes},
+                ("gateway_state.json",): {"mode": stat.S_IFREG | 0o600, "ino": 3, "data": gst_same_pid},
+                ("gateway.pid",): {
+                    "mode": stat.S_IFREG | 0o600,
+                    "ino": 4,
+                    "data": json.dumps({"pid": 111, "kind": "hermes-gateway", "hermes_home": iso_home, "start_time": 100, "pidns": "1"}).encode("utf-8"),
+                },
+            },
+            root_path=iso_home,
+        )
+        repl_socks = [
+            ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18707", 18707, 111, "socket:[111]"),
+            ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, iso_pid, "socket:[222]"),
+        ]
+        probed_repl: List[str] = []
+        res_repl = disc_ev(
+            env={"HERMES_HOME": iso_home},
+            now=now_ts,
+            platform_name="linux",
+            posix_ops=ops_repl,
+            os_inspector=_MockOSInspector(
+                listeners_seq=[repl_socks, repl_socks],
+                processes={
+                    111: lp_cls(pid=111, alive=True, state="S", argv=("hermes", "gateway", "run"), uid=1000, pidns="1", self_pidns="1", start_ticks=100),
+                    iso_pid: live_iso,
+                },
+                uid=1000,
+            ),
+            proc_root=Path("/nonexistent-r6-01"),
+            probe_status_fn=lambda a: (
+                probed_repl.append(a),
+                {"auth_required": True, "gateway_running": True} if a in ("127.0.0.1:18707", "127.0.0.1:18712") else None,
+            )[1],
+        )
+        self.assertEqual((res_repl.addr, res_repl.method), ("127.0.0.1:18707", "gated_local_verified"))
+        self.assertEqual(probed_repl, ["127.0.0.1:18707"])
+
+    # R6-02 (P0): Windows & Darwin process-query failures preserve inspection_error (unavailable) & balanced CloseHandle
+    def test_py_1c_r6_02_win32_and_darwin_process_query_errors_and_handle_cleanup(self) -> None:
+        import ctypes as _ct
+
+        q_win = _require_state_attr(self, "_query_win32_pid_liveness")
+        q_dar = _require_state_attr(self, "_query_darwin_pid_liveness")
+        classify_id = _require_state_attr(self, "_classify_record_identity")
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        insp_cls = _require_state_attr(self, "_DefaultOSInspector")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        rec_cls = _require_state_attr(self, "_TrustedRuntimeRecord")
+        fp_cls = _require_state_attr(self, "ProcessBirthFingerprint")
+
+        # 1. _query_win32_pid_liveness unit matrix with balanced CloseHandle tracking
+        self.assertEqual(q_win(0), ("dead", None))
+        self.assertEqual(q_win(True), ("dead", None))  # type: ignore[arg-type]
+
+        def _make_fake_k32(
+            *,
+            handle_val: int,
+            last_err: int = 0,
+            exit_ok: int = 1,
+            exit_val: int = 259,
+            raise_in_exit: bool = False,
+        ) -> Tuple[Any, Dict[str, List[int]], Callable[[], int]]:
+            tr: Dict[str, List[int]] = {"opened": [], "closed": []}
+
+            def _open_proc(_access: int, _inherit: bool, _pid: int) -> int:
+                if handle_val:
+                    tr["opened"].append(handle_val)
+                return handle_val
+
+            def _get_exit(_h: int, out_ptr: Any) -> int:
+                if raise_in_exit:
+                    raise RuntimeError("boom")
+                if exit_ok:
+                    _ct.cast(out_ptr, _ct.POINTER(_ct.c_ulong)).contents.value = exit_val
+                return exit_ok
+
+            def _close_h(h: int) -> int:
+                tr["closed"].append(h)
+                return 1
+
+            k32 = types.SimpleNamespace(
+                OpenProcess=_open_proc,
+                GetExitCodeProcess=_get_exit,
+                CloseHandle=_close_h,
+            )
+            return k32, tr, (lambda: last_err)
+
+        # (a) Confirmed exit via ERROR_INVALID_PARAMETER (87) -> dead, 0 handles
+        k_inv, tr_inv, err_inv = _make_fake_k32(handle_val=0, last_err=87)
+        self.assertEqual(q_win(502, kernel32=k_inv, get_last_error_fn=err_inv), ("dead", None))
+        self.assertEqual(tr_inv["opened"], tr_inv["closed"])
+
+        # (b) ERROR_ACCESS_DENIED (5) -> error (unavailable!), 0 handles
+        k_acc, tr_acc, err_acc = _make_fake_k32(handle_val=0, last_err=5)
+        self.assertEqual(q_win(502, kernel32=k_acc, get_last_error_fn=err_acc), ("error", "win32_open_process_access_denied"))
+        self.assertEqual(tr_acc["opened"], tr_acc["closed"])
+
+        # (c) Null handle with unexpected error (e.g. 6 / 0) -> error (unavailable!)
+        k_oth, tr_oth, err_oth = _make_fake_k32(handle_val=0, last_err=6)
+        self.assertEqual(q_win(502, kernel32=k_oth, get_last_error_fn=err_oth), ("error", "win32_open_process_failed_6"))
+        self.assertEqual(tr_oth["opened"], tr_oth["closed"])
+
+        # (d) Failed GetExitCodeProcess (0) -> error (unavailable!) & CloseHandle called once
+        k_gfail, tr_gfail, err_gfail = _make_fake_k32(handle_val=77, exit_ok=0)
+        self.assertEqual(q_win(502, kernel32=k_gfail, get_last_error_fn=err_gfail), ("error", "win32_get_exit_code_failed"))
+        self.assertEqual(tr_gfail["opened"], [77])
+        self.assertEqual(tr_gfail["closed"], [77])
+
+        # (e) Actual process exit (exit_code != STILL_ACTIVE 259) -> dead & CloseHandle balanced
+        k_exited, tr_exited, err_exited = _make_fake_k32(handle_val=78, exit_ok=1, exit_val=0)
+        self.assertEqual(q_win(502, kernel32=k_exited, get_last_error_fn=err_exited), ("dead", None))
+        self.assertEqual(tr_exited["opened"], [78])
+        self.assertEqual(tr_exited["closed"], [78])
+
+        # (f) Alive process (STILL_ACTIVE 259) -> alive & CloseHandle balanced
+        k_alive, tr_alive, err_alive = _make_fake_k32(handle_val=79, exit_ok=1, exit_val=259)
+        self.assertEqual(q_win(502, kernel32=k_alive, get_last_error_fn=err_alive), ("alive", None))
+        self.assertEqual(tr_alive["opened"], [79])
+        self.assertEqual(tr_alive["closed"], [79])
+
+        # (g) Exception during GetExitCodeProcess -> error & CloseHandle STILL balanced
+        k_exc, tr_exc, err_exc = _make_fake_k32(handle_val=80, raise_in_exit=True)
+        self.assertEqual(q_win(502, kernel32=k_exc, get_last_error_fn=err_exc), ("error", "win32_liveness_query_exception"))
+        self.assertEqual(tr_exc["opened"], [80])
+        self.assertEqual(tr_exc["closed"], [80])
+
+        # (h) Missing WinDLL / get_last_error -> error
+        with mock.patch.object(_ct, "WinDLL", None, create=True):
+            self.assertEqual(q_win(502), ("error", "win32_api_unavailable"))
+        with mock.patch.object(_ct, "get_last_error", None, create=True):
+            self.assertEqual(q_win(502, kernel32=k_alive), ("error", "win32_last_error_unavailable"))
+
+        # 2. End-to-end Windows discovery with real _DefaultOSInspector(platform_name="win32"):
+        #    denied OpenProcess & failed GetExitCodeProcess keep marker PID blocked (0 probes!),
+        #    while confirmed exit yields to verified live non-isolated replacement!
+        win_home = "C:\\mock_r6_02\\hermes"
+        marker_ct = round(1_700_000_000.0 * 100.0)
+        repl_ct = round(1_700_000_050.0 * 100.0)
+        win_ops_marker, _ = _make_fake_win_ops(
+            {
+                win_home: {"is_dir": True, "identity": (1, 0, 1)},
+                f"{win_home}\\.webapp-isolated-owner.json": {
+                    "is_dir": False,
+                    "identity": (1, 0, 2),
+                    "data": json.dumps({"pid": 502, "ct": marker_ct}).encode("utf-8"),
+                },
+            }
+        )
+        win_marker_rec = rec_cls("webapp-isolated-owner", 502, fp_cls("epoch_centiseconds", marker_ct), "gateway", isolated=True)
+        win_socks = [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 502, None)]
+        for err_label, k_case, err_case, tr_case in (
+            ("denied", k_acc, err_acc, tr_acc),
+            ("exit_code_fail", k_gfail, err_gfail, tr_gfail),
+        ):
+            tr_case["opened"].clear()
+            tr_case["closed"].clear()
+            win_insp = insp_cls(platform_name="win32")
+            probed_w: List[str] = []
+            with (
+                mock.patch.object(_ct, "WinDLL", return_value=k_case, create=True),
+                mock.patch.object(_ct, "get_last_error", side_effect=err_case, create=True),
+                mock.patch.object(_ct, "set_last_error", lambda _v: None, create=True),
+                mock.patch.object(state_mod, "_collect_windows_tcp_listeners", return_value=win_socks),
+                mock.patch.object(state_mod, "_read_win32_process_owner_sid", return_value="S-1-5-21-1000"),
+            ):
+                live_err = win_insp.inspect_process(502)
+                self.assertEqual(classify_id(win_marker_rec, live_err, win_insp, "win32"), "unavailable", err_label)
+                with self.assertRaises(GatewayDiscoveryError, msg=err_label) as ctx_w:
+                    disc_ev(
+                        env={"HERMES_HOME": win_home},
+                        saved_cfg={"gateway_addr": "127.0.0.1:18712"},
+                        platform_name="win32",
+                        win_ops=win_ops_marker,
+                        os_inspector=win_insp,
+                        proc_root=Path("/nonexistent-r6-02"),
+                        probe_status_fn=lambda a, p=probed_w: (p.append(a), {"gateway_running": True})[1],
+                    )
+            self.assertEqual(ctx_w.exception.code, "DISCOVERY_ISOLATED_EXCLUDED", err_label)
+            self.assertEqual(probed_w, [], err_label)
+            self.assertEqual(tr_case["opened"], tr_case["closed"], err_label)
+
+        # Confirmed Windows exit (502 -> ERROR_INVALID_PARAMETER) + verified live replacement (603 -> STILL_ACTIVE)
+        win_ops_repl, _ = _make_fake_win_ops(
+            {
+                win_home: {"is_dir": True, "identity": (1, 0, 1)},
+                f"{win_home}\\.webapp-isolated-owner.json": {
+                    "is_dir": False,
+                    "identity": (1, 0, 2),
+                    "data": json.dumps({"pid": 502, "ct": marker_ct}).encode("utf-8"),
+                },
+                f"{win_home}\\gateway.pid": {
+                    "is_dir": False,
+                    "identity": (1, 0, 3),
+                    "data": json.dumps({"pid": 603, "kind": "hermes-gateway", "hermes_home": win_home, "start_time": repl_ct}).encode("utf-8"),
+                },
+            }
+        )
+        tr_mix: Dict[str, List[int]] = {"opened": [], "closed": []}
+        last_err_box = {"code": 0}
+
+        def _mix_open(_acc: int, _inh: bool, pid_arg: int) -> int:
+            if pid_arg == 502:
+                last_err_box["code"] = 87
+                return 0
+            tr_mix["opened"].append(91)
+            return 91
+
+        def _mix_exit(_h: int, out_ptr: Any) -> int:
+            _ct.cast(out_ptr, _ct.POINTER(_ct.c_ulong)).contents.value = 259
+            return 1
+
+        k_mix = types.SimpleNamespace(
+            OpenProcess=_mix_open,
+            GetExitCodeProcess=_mix_exit,
+            CloseHandle=lambda h: (tr_mix["closed"].append(h), 1)[1],
+        )
+        repl_win_socks = [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 603, None)]
+        win_insp_r = insp_cls(platform_name="win32")
+        with (
+            mock.patch.object(_ct, "WinDLL", return_value=k_mix, create=True),
+            mock.patch.object(_ct, "get_last_error", side_effect=lambda: last_err_box["code"], create=True),
+            mock.patch.object(_ct, "set_last_error", lambda _v: None, create=True),
+            mock.patch.object(state_mod, "_collect_windows_tcp_listeners", return_value=repl_win_socks),
+            mock.patch.object(state_mod, "_read_pid_cmdline", return_value=["hermes", "gateway", "run"]),
+            mock.patch.object(state_mod, "_read_win32_process_owner_sid", return_value="S-1-5-21-1000"),
+            mock.patch.object(state_mod, "_read_win32_process_create_time", return_value=1_700_000_050.0),
+        ):
+            self.assertEqual(classify_id(win_marker_rec, win_insp_r.inspect_process(502), win_insp_r, "win32"), "conclusively_stale")
+            res_win_repl = disc_ev(
+                env={"HERMES_HOME": win_home},
+                platform_name="win32",
+                win_ops=win_ops_repl,
+                os_inspector=win_insp_r,
+                proc_root=Path("/nonexistent-r6-02"),
+                probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18712" else None,
+            )
+        self.assertEqual((res_win_repl.addr, res_win_repl.method), ("127.0.0.1:18712", "gated_local_verified"))
+        self.assertEqual(tr_mix["opened"], tr_mix["closed"])
+
+        # 3. Darwin _query_darwin_pid_liveness unit matrix + discovery error vs confirmed exit control
+        self.assertEqual(q_dar(0), ("dead", None))
+        self.assertEqual(q_dar(777, kill_fn=lambda _p, _s: None), ("alive", None))
+        self.assertEqual(q_dar(777, kill_fn=lambda _p, _s: (_ for _ in ()).throw(ProcessLookupError())), ("dead", None))
+        self.assertEqual(q_dar(777, kill_fn=lambda _p, _s: (_ for _ in ()).throw(PermissionError())), ("alive", None))
+        self.assertEqual(q_dar(777, kill_fn=lambda _p, _s: (_ for _ in ()).throw(OSError(errno.EIO, "io"))), ("error", "darwin_kill_probe_failed"))
+
+        self.assertEqual(q_dar(777, run_fn=lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "777\n", "")), ("alive", None))
+        self.assertEqual(q_dar(777, run_fn=lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "   ", "")), ("error", "darwin_ps_empty_success"))
+        self.assertEqual(q_dar(777, run_fn=lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, "", "")), ("dead", None))
+        self.assertEqual(q_dar(777, run_fn=lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, "", "ps: denied")), ("error", "darwin_ps_failed_1"))
+        self.assertEqual(q_dar(777, run_fn=lambda *a, **kw: subprocess.CompletedProcess(a[0], 2, "", "")), ("error", "darwin_ps_failed_2"))
+        self.assertEqual(q_dar(777, run_fn=lambda *a, **kw: (_ for _ in ()).throw(PermissionError("denied"))), ("error", "darwin_ps_exec_failed"))
+        self.assertEqual(q_dar(777, run_fn=lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("ps", 2.0))), ("error", "darwin_ps_exec_failed"))
+
+        dar_home = "/mock_r6_02/darwin_hermes"
+        ops_dar, _ = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": dar_home},
+                (".webapp-isolated-owner.json",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": json.dumps({"pid": 702, "ct": marker_ct}).encode("utf-8")},
+            },
+            root_path=dar_home,
+        )
+        dar_socks = [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 702, None)]
+        probed_dar: List[str] = []
+        with (
+            mock.patch.object(state_mod, "_query_darwin_pid_liveness", return_value=("error", "darwin_ps_exec_failed")),
+            mock.patch.object(state_mod, "_collect_macos_tcp_listeners", return_value=dar_socks),
+        ):
+            with self.assertRaises(GatewayDiscoveryError) as ctx_dar:
+                disc_ev(
+                    env={"HERMES_HOME": dar_home},
+                    saved_cfg={"gateway_addr": "127.0.0.1:18712"},
+                    platform_name="darwin",
+                    posix_ops=ops_dar,
+                    os_inspector=insp_cls(platform_name="darwin"),
+                    proc_root=Path("/nonexistent-r6-02"),
+                    probe_status_fn=lambda a: (probed_dar.append(a), {"gateway_running": True})[1],
+                )
+        self.assertEqual(ctx_dar.exception.code, "DISCOVERY_ISOLATED_EXCLUDED")
+        self.assertEqual(probed_dar, [])
+
+    # R6-03 (P1): Incomplete supplied env mapping NEVER borrows caller's Path.home() & validates LOCALAPPDATA absolute
+    def test_py_1c_r6_03_incomplete_env_mapping_never_borrows_caller_home(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        try_def = _require_state_attr(self, "_try_platform_default_hermes_home")
+        is_non_def = _require_state_attr(self, "_is_non_default_scoped_home")
+
+        def _forbid_home(*_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("caller Path.home() / _safe_user_home() must not be consulted for explicit env map")
+
+        with (
+            mock.patch.object(state_mod, "_safe_user_home", side_effect=_forbid_home),
+            mock.patch("pathlib.Path.home", side_effect=_forbid_home),
+        ):
+            # 1. POSIX: missing HOME and relative HOME return None default, suppress 9119 with 0 probes & 0 home lookups
+            posix_usual = Path("/home/test/.hermes")
+            ops_posix, _ = _make_fake_posix_ops(
+                {(): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/home/test/.hermes"}},
+                root_path="/home/test/.hermes",
+            )
+            for bad_posix_env in ({}, {"HOME": "relative/home"}):
+                self.assertIsNone(try_def(bad_posix_env, platform_name="linux"))
+                self.assertTrue(is_non_def(posix_usual, bad_posix_env, "linux"))
+                self.assertEqual(
+                    collect_gateway_candidates(
+                        hermes_home=posix_usual,
+                        env=bad_posix_env,
+                        platform_name="linux",
+                        posix_ops=ops_posix,
+                        proc_root=Path("/nonexistent-r6-03"),
+                    ),
+                    [],
+                )
+                probed_p: List[str] = []
+                with self.assertRaises(GatewayDiscoveryError):
+                    disc_ev(
+                        hermes_home=posix_usual,
+                        env=bad_posix_env,
+                        platform_name="linux",
+                        posix_ops=ops_posix,
+                        os_inspector=_MockOSInspector(listeners_seq=[[], []], uid=1000),
+                        proc_root=Path("/nonexistent-r6-03"),
+                        probe_status_fn=lambda a, p=probed_p: (p.append(a), {"gateway_running": True})[1],
+                    )
+                self.assertEqual(probed_p, [])
+
+            # Also when hermes_home=None and env={} (no HERMES_HOME, no HOME) -> 0 home lookups, 0 probes!
+            self.assertEqual(
+                collect_gateway_candidates(
+                    env={},
+                    platform_name="linux",
+                    posix_ops=ops_posix,
+                    proc_root=Path("/nonexistent-r6-03"),
+                ),
+                [],
+            )
+
+            # Valid POSIX supplied map -> 0 caller-home lookups, genuine default 9119 fallback works!
+            self.assertEqual(
+                collect_gateway_candidates(
+                    hermes_home=posix_usual,
+                    env={"HOME": "/home/test"},
+                    platform_name="linux",
+                    posix_ops=ops_posix,
+                    proc_root=Path("/nonexistent-r6-03"),
+                ),
+                ["127.0.0.1:9119"],
+            )
+            res_p_ok = disc_ev(
+                hermes_home=posix_usual,
+                env={"HOME": "/home/test"},
+                platform_name="linux",
+                posix_ops=ops_posix,
+                os_inspector=_MockOSInspector(listeners_seq=[[], []], uid=1000),
+                proc_root=Path("/nonexistent-r6-03"),
+                probe_status_fn=lambda a: {"gateway_running": True} if a == "127.0.0.1:9119" else None,
+            )
+            self.assertEqual(res_p_ok.addr, "127.0.0.1:9119")
+
+            # 2. Windows: missing/relative LOCALAPPDATA & relative USERPROFILE return None default, suppress 9119 (0 home lookups!)
+            win_usual_str = "C:\\Users\\test\\AppData\\Local\\hermes"
+            win_usual = Path(win_usual_str)
+            win_ops_u, _ = _make_fake_win_ops({win_usual_str: {"is_dir": True, "identity": (1, 0, 1)}})
+            for bad_win_env in (
+                {},
+                {"LOCALAPPDATA": "relative\\AppData"},
+                {"USERPROFILE": "relative\\user"},
+                {"LOCALAPPDATA": "relative\\AppData", "USERPROFILE": "relative\\user"},
+            ):
+                self.assertIsNone(try_def(bad_win_env, platform_name="win32"))
+                self.assertTrue(is_non_def(win_usual, bad_win_env, "win32"))
+                self.assertEqual(
+                    collect_gateway_candidates(
+                        hermes_home=win_usual,
+                        env=bad_win_env,
+                        platform_name="win32",
+                        win_ops=win_ops_u,
+                        proc_root=Path("/nonexistent-r6-03"),
+                    ),
+                    [],
+                )
+                probed_w: List[str] = []
+                with self.assertRaises(GatewayDiscoveryError):
+                    disc_ev(
+                        hermes_home=win_usual,
+                        env=bad_win_env,
+                        platform_name="win32",
+                        win_ops=win_ops_u,
+                        os_inspector=_MockOSInspector(listeners_seq=[[], []]),
+                        proc_root=Path("/nonexistent-r6-03"),
+                        probe_status_fn=lambda a, p=probed_w: (p.append(a), {"gateway_running": True})[1],
+                    )
+                self.assertEqual(probed_w, [])
+
+            # Relative LOCALAPPDATA falls through cleanly to valid absolute USERPROFILE (0 caller-home lookups!)
+            self.assertEqual(
+                try_def({"LOCALAPPDATA": "rel\\AppData", "USERPROFILE": "C:\\Users\\test"}, platform_name="win32"),
+                Path("C:\\Users\\test") / "AppData" / "Local" / "hermes",
+            )
+            self.assertEqual(
+                collect_gateway_candidates(
+                    hermes_home=win_usual,
+                    env={"LOCALAPPDATA": "C:\\Users\\test\\AppData\\Local"},
+                    platform_name="win32",
+                    win_ops=win_ops_u,
+                    proc_root=Path("/nonexistent-r6-03"),
+                ),
+                ["127.0.0.1:9119"],
+            )
+
+            # Independently configured 9119 preserved under incomplete env={} (0 caller-home lookups!)
+            res_cfg_9119 = disc_ev(
+                hermes_home=win_usual,
+                saved_cfg={"gateway_addr": "127.0.0.1:9119"},
+                env={},
+                platform_name="win32",
+                win_ops=win_ops_u,
+                os_inspector=_MockOSInspector(listeners_seq=[[], []]),
+                proc_root=Path("/nonexistent-r6-03"),
+                probe_status_fn=lambda a: {"gateway_running": True} if a == "127.0.0.1:9119" else None,
+            )
+            self.assertEqual(res_cfg_9119.addr, "127.0.0.1:9119")
+
+        # 3. Genuine ambient resolution (env=None) still falls back to Path.home() / Path(".") cleanly
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("pathlib.Path.home", return_value=Path("/ambient/user")),
+        ):
+            self.assertEqual(try_def(None, platform_name="linux"), Path("/ambient/user") / ".hermes")
+            self.assertFalse(is_non_def(Path("/ambient/user/.hermes"), None, "linux"))
+            self.assertEqual(
+                state_mod._platform_default_hermes_home(
+                    None,
+                    user_home=lambda: (_ for _ in ()).throw(RuntimeError("no home")),
+                    platform_name="win32",
+                ),
+                Path(".") / "hermes",
+            )
 
 
 if __name__ == "__main__":

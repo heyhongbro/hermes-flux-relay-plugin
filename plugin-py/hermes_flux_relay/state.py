@@ -410,6 +410,42 @@ def _safe_user_home(user_home: Optional[Callable[[], Path]] = None) -> Optional[
         return None
 
 
+def _try_platform_default_hermes_home(
+    environ: Optional[Mapping[str, str]] = None,
+    user_home: Optional[Callable[[], Path]] = None,
+    *,
+    platform_name: Optional[str] = None,
+) -> Optional[Path]:
+    """Derive platform default Hermes root; returns None when an explicit mapping lacks an absolute home (R6-03).
+
+    Ambient calls (``environ is None``) read ``os.environ`` and may fall back to ``user_home`` / ``Path.home()``.
+    Explicitly supplied mappings (``environ is not None``) NEVER consult ``os.environ`` or ``Path.home()``.
+    """
+    plat = sys.platform if platform_name is None else platform_name
+    is_ambient = environ is None
+    env_map = os.environ if is_ambient else environ
+    suffix = str(env_map.get("HERMES_DATA_DIR_SUFFIX") or "")
+    if plat == "win32":
+        local_appdata = _lookup_env_case_insensitive(env_map, "LOCALAPPDATA")
+        if local_appdata and _is_abs_for_platform(local_appdata, plat):
+            return Path(local_appdata) / f"hermes{suffix}"
+        userprofile = _lookup_env_case_insensitive(env_map, "USERPROFILE")
+        if userprofile and _is_abs_for_platform(userprofile, plat):
+            return Path(userprofile) / "AppData" / "Local" / f"hermes{suffix}"
+        if not is_ambient:
+            return None
+        uh = _safe_user_home(user_home)
+        base = (uh / "AppData" / "Local") if uh is not None else Path(".")
+        return base / f"hermes{suffix}"
+    env_home = str(env_map.get("HOME") or "").strip()
+    if env_home and _is_abs_for_platform(env_home, plat):
+        return Path(env_home) / f".hermes{suffix}"
+    if not is_ambient:
+        return None
+    uh = _safe_user_home(user_home)
+    return (uh if uh is not None else Path(".")) / f".hermes{suffix}"
+
+
 def _platform_default_hermes_home(
     environ: Optional[Mapping[str, str]] = None,
     user_home: Optional[Callable[[], Path]] = None,
@@ -418,23 +454,12 @@ def _platform_default_hermes_home(
 ) -> Path:
     """Platform default Hermes root with literal HERMES_DATA_DIR_SUFFIX (no expansion on suffix)."""
     plat = sys.platform if platform_name is None else platform_name
+    resolved = _try_platform_default_hermes_home(environ, user_home, platform_name=plat)
+    if resolved is not None:
+        return resolved
     env_map = os.environ if environ is None else environ
     suffix = str(env_map.get("HERMES_DATA_DIR_SUFFIX") or "")
-    if plat == "win32":
-        local_appdata = _lookup_env_case_insensitive(env_map, "LOCALAPPDATA")
-        if local_appdata:
-            return Path(local_appdata) / f"hermes{suffix}"
-        userprofile = _lookup_env_case_insensitive(env_map, "USERPROFILE")
-        if userprofile and _is_abs_for_platform(userprofile, plat):
-            return Path(userprofile) / "AppData" / "Local" / f"hermes{suffix}"
-        uh = _safe_user_home(user_home)
-        base = (uh / "AppData" / "Local") if uh is not None else Path(".")
-        return base / f"hermes{suffix}"
-    env_home = str(env_map.get("HOME") or "").strip()
-    if env_home and _is_abs_for_platform(env_home, plat):
-        return Path(env_home) / f".hermes{suffix}"
-    uh = _safe_user_home(user_home)
-    return (uh if uh is not None else Path(".")) / f".hermes{suffix}"
+    return Path(".") / (f"hermes{suffix}" if plat == "win32" else f".hermes{suffix}")
 
 
 def _norm_path_key(p: Path) -> str:
@@ -513,7 +538,7 @@ def resolve_bound_hermes_home(
                 return live_home
             return Path(str(override_fn()).strip())
         if live_home is not None:
-            default_plat = _platform_default_hermes_home(os.environ, Path.home, platform_name=plat)
+            default_plat = _platform_default_hermes_home(None, Path.home, platform_name=plat)
             suffix = str(os.environ.get("HERMES_DATA_DIR_SUFFIX") or "")
             uh = _safe_user_home()
             default_dot = (uh / f".hermes{suffix}") if uh is not None else None
@@ -540,7 +565,7 @@ def resolve_bound_hermes_home(
     if active_host_bound:
         if live_home is not None:
             return live_home
-        return _platform_default_hermes_home(os.environ, Path.home, platform_name=plat)
+        return _platform_default_hermes_home(None, Path.home, platform_name=plat)
 
     return None
 
@@ -580,7 +605,8 @@ def resolve_hermes_home_dir(
         live_home = _call_hermes_get_hermes_home()
         if live_home is not None:
             return live_home
-    return _platform_default_hermes_home(os.environ if env is None else env, Path.home, platform_name=plat)
+        return _platform_default_hermes_home(None, Path.home, platform_name=plat)
+    return _platform_default_hermes_home(env, None, platform_name=plat)
 
 
 def default_gateway_addr() -> str:
@@ -1967,8 +1993,11 @@ class _DefaultOSInspector:
             )
 
         if self.platform_name == "win32":
-            if not is_pid_alive(valid_pid):
+            liveness, lerr = _query_win32_pid_liveness(valid_pid)
+            if liveness == "dead":
                 return LiveProcessInfo(pid=valid_pid, alive=False)
+            if liveness == "error":
+                return LiveProcessInfo(pid=valid_pid, alive=False, inspection_error=lerr or "win32_liveness_failed")
             argv_list = _read_pid_cmdline(valid_pid)
             return LiveProcessInfo(
                 pid=valid_pid,
@@ -1979,8 +2008,11 @@ class _DefaultOSInspector:
             )
 
         if self.platform_name == "darwin":
-            if not is_pid_alive(valid_pid):
+            liveness, lerr = _query_darwin_pid_liveness(valid_pid)
+            if liveness == "dead":
                 return LiveProcessInfo(pid=valid_pid, alive=False)
+            if liveness == "error":
+                return LiveProcessInfo(pid=valid_pid, alive=False, inspection_error=lerr or "darwin_liveness_failed")
             argv_list = _read_pid_cmdline(valid_pid)
             uid_val: Optional[int] = None
             uid_str = _run_darwin_ps(valid_pid, "uid")
@@ -2438,6 +2470,7 @@ class _TrustedRuntimeRecord:
     purpose: str
     pidns: Optional[str] = None
     hint_addr: Optional[str] = None
+    extra_hint_addrs: Tuple[str, ...] = ()
     isolated: bool = False
 
 
@@ -2568,6 +2601,7 @@ def _collect_scoped_runtime_records(
     posix_ops: Optional[Mapping[str, Any]] = None,
     win_ops: Optional[Mapping[str, Any]] = None,
     lstat_fn: Optional[Callable[[Path], Any]] = None,
+    hint_pids_out: Optional[Dict[int, Set[str]]] = None,
 ) -> Tuple[List[_TrustedRuntimeRecord], List[Tuple[str, str]], Set[str], List[str]]:
     """Read & validate all 4 scoped runtime sources via shared handle-pinned reader.
 
@@ -2635,6 +2669,8 @@ def _collect_scoped_runtime_records(
                 # liveness-checked against the OS inspector in _build_discovery_candidates (VPS-F1).
                 if is_iso and not has_strong_identity:
                     isolated_addrs.add(hint_addr)
+                if pid is not None and hint_pids_out is not None:
+                    hint_pids_out.setdefault(pid, set()).add(hint_addr)
                 hints.append((hint_addr, "spawn-ledger"))
             if has_strong_identity:
                 assert pid is not None and birth is not None
@@ -2691,13 +2727,19 @@ def _collect_scoped_runtime_records(
 
             url_hint = _parse_url_loopback_candidate(gst_raw.get("listener_base"))
             if url_hint:
+                if pid_val is not None and hint_pids_out is not None:
+                    hint_pids_out.setdefault(pid_val, set()).add(url_hint)
                 hints.append((url_hint, "gateway_state"))
+            platform_urls: List[str] = []
             platforms = gst_raw.get("platforms")
             if isinstance(platforms, dict):
                 for pinfo in platforms.values():
                     if isinstance(pinfo, dict):
                         p_url = _parse_url_loopback_candidate(pinfo.get("listener_base"))
                         if p_url:
+                            if pid_val is not None and hint_pids_out is not None:
+                                hint_pids_out.setdefault(pid_val, set()).add(p_url)
+                            platform_urls.append(p_url)
                             hints.append((p_url, "gateway_state"))
             if (
                 fresh
@@ -2714,6 +2756,7 @@ def _collect_scoped_runtime_records(
                         purpose="gateway",
                         pidns=pidns_val,
                         hint_addr=url_hint,
+                        extra_hint_addrs=tuple(platform_urls),
                     )
                 )
         elif require_served_profile is not None:
@@ -3072,11 +3115,13 @@ def probe_gateway_install_id(gateway_addr: str) -> Optional[str]:
 
 def _is_non_default_scoped_home(
     home: Path,
-    env_map: Mapping[str, str],
+    env: Optional[Mapping[str, str]],
     plat: str,
 ) -> bool:
-    """True when ``home`` does not match the platform default Hermes root."""
-    default_home = _platform_default_hermes_home(env_map, platform_name=plat)
+    """True when ``home`` does not match the provable platform default Hermes root (R5-03, R6-03)."""
+    default_home = _try_platform_default_hermes_home(env, platform_name=plat)
+    if default_home is None:
+        return True
     native_match = (plat == "win32") == (sys.platform == "win32")
     if not native_match:
         if plat == "win32":
@@ -3091,7 +3136,7 @@ def _build_discovery_candidates(
     *,
     home: Path,
     inspector: Any,
-    env_map: Mapping[str, str],
+    env: Optional[Mapping[str, str]],
     plat: str,
     saved_cfg: Optional[Mapping[str, Any]] = None,
     proc_root: Optional[Path] = None,
@@ -3104,7 +3149,9 @@ def _build_discovery_candidates(
     include_default_hint: bool = True,
     collect_listeners_when_empty: bool = True,
 ) -> Tuple[List[str], List[str], List[_TrustedRuntimeRecord], Optional[List[ListenerSocket]], Set[int]]:
-    """Single shared candidate pipeline used by BOTH collect_gateway_candidates and discover_gateway_with_evidence (D05, R5-01..R5-03)."""
+    """Single shared candidate pipeline used by BOTH collect_gateway_candidates and discover_gateway_with_evidence (D05, R5-01..R6-03)."""
+    env_map = os.environ if env is None else env
+    pid_hint_addrs: Dict[int, Set[str]] = {}
     records, scoped_hints, pidless_isolated_addrs, _unsafe_reasons = _collect_scoped_runtime_records(
         home,
         now=now,
@@ -3112,6 +3159,7 @@ def _build_discovery_candidates(
         posix_ops=posix_ops,
         win_ops=win_ops,
         lstat_fn=lstat_fn,
+        hint_pids_out=pid_hint_addrs,
     )
     conflicting_pids = _detect_same_pid_birth_conflicts(records)
     valid_records = [r for r in records if r.pid not in conflicting_pids]
@@ -3172,7 +3220,7 @@ def _build_discovery_candidates(
             ):
                 unique_live_non_isolated_addrs.add(addr)
 
-    home_is_non_default = _is_non_default_scoped_home(home, env_map, plat)
+    home_is_non_default = _is_non_default_scoped_home(home, env, plat)
 
     proc_cands, proc_isolated = _scan_proc_gateway_candidates_with_flags(
         proc_root=proc_root,
@@ -3180,8 +3228,9 @@ def _build_discovery_candidates(
         platform_name=plat,
     )
 
-    # Assemble strict negative isolated_addrs (R5-01, R5-02):
-    # - verified_live / unavailable / conflicting isolated records ALWAYS exclude hint_addr AND all
+    # Assemble strict negative isolated_addrs (R5-01, R5-02, R6-01):
+    # - verified_live / unavailable / conflicting isolated records ALWAYS exclude hint_addr,
+    #   ALL hints associated with that blocked PID (e.g. same-PID gateway_state URLs), AND all
     #   listening sockets on that PID across every hint source (0 probes).
     # - conclusively_stale isolated rows & PID-less isolated hints release an address ONLY when a
     #   unique verified_live non-isolated owner for the selected home holds that listening socket.
@@ -3189,7 +3238,15 @@ def _build_discovery_candidates(
     for addr in pidless_isolated_addrs:
         if addr not in unique_live_non_isolated_addrs:
             isolated_addrs.add(addr)
+    for blocked_pid in isolated_blocked_pids:
+        for addr in pid_hint_addrs.get(blocked_pid, ()):
+            isolated_addrs.add(addr)
     for r in records:
+        if r.pid in isolated_blocked_pids:
+            if r.hint_addr:
+                isolated_addrs.add(r.hint_addr)
+            for extra_a in r.extra_hint_addrs:
+                isolated_addrs.add(extra_a)
         if not r.isolated:
             continue
         st = rec_state[id(r)]
@@ -3231,11 +3288,19 @@ def _build_discovery_candidates(
             except ValueError:
                 pass
 
-    # VPS-F2 & R5-03: Suppress ONLY the synthetic DEFAULT_GATEWAY_ADDR (127.0.0.1:9119) fallback
-    # when the resolved home scope is non-default OR a verified OS join exists.
+    # VPS-F2 & R5-03 & R6-03: Suppress ONLY the synthetic DEFAULT_GATEWAY_ADDR (127.0.0.1:9119) fallback
+    # when the resolved home scope is non-default (or unknown from an incomplete explicit env map)
+    # OR a verified OS join exists.
     suppress_default_9119 = bool(os_joined_addrs) or home_is_non_default
     if include_default_hint and not suppress_default_9119:
         _add_cand(DEFAULT_GATEWAY_ADDR)
+
+    # R6-01: When isolation is active (isolated_blocked_pids non-empty) AND the OS listener table
+    # is unavailable (listeners_s1 is None), withhold all automatic hints whose independence from
+    # the blocked isolated PID cannot be established before constructing eligible (0 probes).
+    if not allow_isolated and isolated_blocked_pids and listeners_s1 is None:
+        for cand in combined:
+            isolated_addrs.add(cand)
 
     excluded_in_combined = [c for c in combined if (not allow_isolated and c in isolated_addrs)]
     eligible = [c for c in combined if (allow_isolated or c not in isolated_addrs)]
@@ -3256,14 +3321,13 @@ def collect_gateway_candidates(
     lstat_fn: Optional[Callable[[Path], Any]] = None,
 ) -> List[str]:
     """Build combined deduplicated candidate endpoint list via shared production pipeline (D05)."""
-    env_map = os.environ if env is None else env
     plat = sys.platform if platform_name is None else platform_name
     home = resolve_hermes_home_dir(hermes_home, env=env, platform_name=plat)
     inspector = os_inspector or _DefaultOSInspector(proc_root=proc_root, platform_name=plat)
     eligible, _, _, _, _ = _build_discovery_candidates(
         home=home,
         inspector=inspector,
-        env_map=env_map,
+        env=env,
         plat=plat,
         saved_cfg=saved_cfg,
         proc_root=proc_root,
@@ -3317,7 +3381,7 @@ def discover_gateway_with_evidence(
     eligible, excluded_in_combined, valid_records, listeners_s1, isolated_blocked_pids = _build_discovery_candidates(
         home=home,
         inspector=inspector,
-        env_map=env_map,
+        env=env,
         plat=plat,
         saved_cfg=saved_cfg,
         proc_root=proc_root,
@@ -3331,10 +3395,11 @@ def discover_gateway_with_evidence(
         collect_listeners_when_empty=True,
     )
 
-    if not eligible and excluded_in_combined:
+    if not eligible and (excluded_in_combined or (not allow_isolated and isolated_blocked_pids)):
+        excluded_desc = ", ".join(excluded_in_combined) if excluded_in_combined else "isolated owner active"
         raise GatewayDiscoveryError(
             "Isolated Hermes endpoint(s) excluded from ordinary discovery "
-            f"({', '.join(excluded_in_combined)}). Pass explicit allow_isolated=True or set "
+            f"({excluded_desc}). Pass explicit allow_isolated=True or set "
             "HERMES_GATEWAY_ADDR=127.0.0.1:<port>.",
             code="DISCOVERY_ISOLATED_EXCLUDED",
         )
@@ -4221,6 +4286,97 @@ def clear_sidecar_pid_record(state_dir: Path, *, expected_pid: Optional[int] = N
         return True
     except OSError:
         return False
+
+
+_WIN_ERROR_ACCESS_DENIED = 5
+_WIN_ERROR_INVALID_PARAMETER = 87
+
+
+def _query_win32_pid_liveness(
+    pid: int,
+    *,
+    kernel32: Any = None,
+    get_last_error_fn: Optional[Callable[[], int]] = None,
+) -> Tuple[Literal["alive", "dead", "error"], Optional[str]]:
+    """Query Windows process liveness distinguishing confirmed exit from query failure (R6-02)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return "dead", None
+    try:
+        if kernel32 is None:
+            win_dll = getattr(ctypes, "WinDLL", None)
+            if win_dll is None:
+                return "error", "win32_api_unavailable"
+            kernel32 = win_dll("kernel32", use_last_error=True)
+            if isinstance(kernel32, ctypes.CDLL):
+                kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+                kernel32.OpenProcess.restype = ctypes.c_void_p
+                kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+                kernel32.GetExitCodeProcess.restype = ctypes.c_int
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                kernel32.CloseHandle.restype = ctypes.c_int
+        err_fn = get_last_error_fn if get_last_error_fn is not None else getattr(ctypes, "get_last_error", None)
+        if not callable(err_fn):
+            return "error", "win32_last_error_unavailable"
+        set_err_fn = getattr(ctypes, "set_last_error", None)
+        if get_last_error_fn is None and callable(set_err_fn):
+            set_err_fn(0)
+
+        process_query_limited_information = 0x1000
+        still_active = 259
+        handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
+        if not handle:
+            err_code = int(err_fn())
+            if err_code == _WIN_ERROR_INVALID_PARAMETER:
+                return "dead", None
+            if err_code == _WIN_ERROR_ACCESS_DENIED:
+                return "error", "win32_open_process_access_denied"
+            return "error", f"win32_open_process_failed_{err_code}"
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) == 0:
+                return "error", "win32_get_exit_code_failed"
+            return ("alive", None) if int(exit_code.value) == still_active else ("dead", None)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001
+        return "error", "win32_liveness_query_exception"
+
+
+def _query_darwin_pid_liveness(
+    pid: int,
+    *,
+    run_fn: Optional[Callable[..., Any]] = None,
+    kill_fn: Optional[Callable[[int, int], None]] = None,
+) -> Tuple[Literal["alive", "dead", "error"], Optional[str]]:
+    """Query macOS process liveness distinguishing confirmed exit from query failure (R6-02)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return "dead", None
+    if kill_fn is not None or (run_fn is None and os.name != "nt"):
+        probe_kill = kill_fn if kill_fn is not None else os.kill
+        try:
+            probe_kill(pid, 0)
+            return "alive", None
+        except ProcessLookupError:
+            return "dead", None
+        except PermissionError:
+            return "alive", None
+        except OSError:
+            return "error", "darwin_kill_probe_failed"
+    try:
+        res = _run_system_command(
+            ["ps", "-p", str(pid), "-o", "pid="],
+            timeout=2.0,
+            run_fn=run_fn,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "error", "darwin_ps_exec_failed"
+    out = (res.stdout or "").strip()
+    err = (res.stderr or "").strip()
+    if res.returncode == 0:
+        return ("alive", None) if out else ("error", "darwin_ps_empty_success")
+    if res.returncode == 1 and not out and not err:
+        return "dead", None
+    return "error", f"darwin_ps_failed_{res.returncode}"
 
 
 def is_pid_alive(pid: int) -> bool:
