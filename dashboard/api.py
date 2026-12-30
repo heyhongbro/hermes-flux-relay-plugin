@@ -34,6 +34,6 @@ sys.modules[_PKG_NAME] = _MOD
 _SPEC.loader.exec_module(_MOD)
 
 _API_MOD = importlib.import_module(f"{_PKG_NAME}.dashboard_api")
-router = _API_MOD.build_dashboard_router()
+router = _API_MOD.build_dashboard_router(active_host_bound=True)
 
 __all__ = ["router"]

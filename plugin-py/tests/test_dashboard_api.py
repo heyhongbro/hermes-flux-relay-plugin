@@ -584,5 +584,608 @@ class DashboardEnrollmentL2Tests(unittest.TestCase):
                 )
 
 
+class _FakeReqHeaders(dict):
+    def get(self, key: str, default: Any = None) -> Any:
+        kl = key.lower()
+        for k, v in self.items():
+            if k.lower() == kl:
+                return v
+        return default
+
+
+class _FakeDashboardRequest:
+    def __init__(
+        self,
+        *,
+        headers: dict[str, str],
+        client_host: str | None = "127.0.0.1",
+        auth_required: bool | None = True,
+        hosted_http_authenticated: bool | None = None,
+        session: object | None = None,
+        body: object = None,
+    ) -> None:
+        import types
+
+        self.headers = _FakeReqHeaders(headers)
+        self.client = types.SimpleNamespace(host=client_host) if client_host is not None else None
+        self.app = types.SimpleNamespace(state=types.SimpleNamespace(auth_required=auth_required))
+        self.state = types.SimpleNamespace(
+            hosted_http_authenticated=hosted_http_authenticated,
+            session=session,
+        )
+        self._body = body
+        self.body_read_calls = 0
+
+    async def json(self) -> object:
+        self.body_read_calls += 1
+        return self._body
+
+
+class Stage1CDashboardSecurityTests(unittest.TestCase):
+    """Stage 1C PY-1C-35..PY-1C-41: absolute dashboard_api.py redlines & both mounted bridges."""
+
+    def _snapshot_dir(self, state_dir: Path) -> dict[str, bytes]:
+        if not state_dir.exists():
+            return {}
+        return {p.name: p.read_bytes() for p in sorted(state_dir.iterdir()) if p.is_file()}
+
+    def _run_enroll_handler(
+        self,
+        req: _FakeDashboardRequest,
+        *,
+        state_dir: Path,
+        hermes_home: object = None,
+        use_hermes_home: bool = False,
+        active_host_bound: bool = False,
+        http_json=None,
+    ) -> tuple[int, dict[str, object]]:
+        import asyncio
+        from hermes_flux_relay import dashboard_api as dapi
+
+        handler = getattr(dapi, "handle_plugin_enroll_request", None)
+        if handler is None:
+            # Fallback to build_dashboard_router oracle on BASE if FastAPI is installed
+            self.fail("handle_plugin_enroll_request missing (Stage 1C extraction required)")
+        kwargs: dict[str, object] = {
+            "state_dir": state_dir,
+            "active_host_bound": active_host_bound,
+            "http_json": http_json,
+        }
+        if use_hermes_home:
+            kwargs["hermes_home"] = hermes_home
+        return asyncio.run(handler(req, **kwargs))
+
+    def _assert_guard_rejection(
+        self,
+        req: _FakeDashboardRequest,
+        *,
+        expected_code: str,
+        expected_detail: str,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            save_config(state_dir, {"hostname": "preexisting-sentinel"})
+            before = self._snapshot_dir(state_dir)
+            enroll_calls: list[object] = []
+
+            status, body = self._run_enroll_handler(
+                req,
+                state_dir=state_dir,
+                http_json=lambda *a, **kw: enroll_calls.append((a, kw)),
+            )
+            self.assertEqual(status, 403)
+            self.assertEqual(body["ok"], False)
+            self.assertEqual(body["code"], expected_code)
+            self.assertEqual(body["detail"], expected_detail)
+            self.assertEqual(len(enroll_calls), 0)
+            self.assertEqual(req.body_read_calls, 0)
+            self.assertEqual(self._snapshot_dir(state_dir), before)
+
+    # PY-1C-35: hosted_http_authenticated=True NEVER bypasses MISSING_ENROLL_HEADER
+    def test_py_1c_35_hosted_auth_never_bypasses_missing_enroll_header(self) -> None:
+        for hdrs in (
+            {"host": "127.0.0.1:9119", "origin": "http://127.0.0.1:9119", "content-type": "application/json"},
+            {
+                "host": "127.0.0.1:9119",
+                "origin": "http://127.0.0.1:9119",
+                "x-hermes-flux-enroll": "0",
+                "content-type": "application/json",
+            },
+        ):
+            req = _FakeDashboardRequest(
+                headers=hdrs,
+                client_host="127.0.0.1",
+                auth_required=True,
+                hosted_http_authenticated=True,
+                body={"pre_auth_key": "hf_pre_should_never_read"},
+            )
+            self._assert_guard_rejection(
+                req,
+                expected_code="MISSING_ENROLL_HEADER",
+                expected_detail="MISSING_ENROLL_HEADER: Missing X-Hermes-Flux-Enroll header.",
+            )
+
+    # PY-1C-36: hosted_http_authenticated=True NEVER bypasses INVALID_HOST (plugin-host & evil.example)
+    def test_py_1c_36_hosted_auth_never_bypasses_invalid_host(self) -> None:
+        for client_ip in ("127.0.0.1", "::1"):
+            for bad_host in ("plugin-host", "evil.example:9119"):
+                for auth_req in (None, True):
+                    req = _FakeDashboardRequest(
+                        headers={
+                            "host": bad_host,
+                            "x-hermes-flux-enroll": "1",
+                            "content-type": "application/json",
+                        },
+                        client_host=client_ip,
+                        auth_required=auth_req,
+                        hosted_http_authenticated=True,
+                        body={"pre_auth_key": "hf_pre_should_never_read"},
+                    )
+                    self._assert_guard_rejection(
+                        req,
+                        expected_code="INVALID_HOST",
+                        expected_detail="INVALID_HOST: Rejected non-loopback Host header on loopback request (DNS rebinding guard).",
+                    )
+
+    # PY-1C-37: hosted_http_authenticated=True NEVER bypasses ORIGIN_MISMATCH
+    def test_py_1c_37_hosted_auth_never_bypasses_origin_mismatch(self) -> None:
+        req = _FakeDashboardRequest(
+            headers={
+                "host": "127.0.0.1:9119",
+                "origin": "http://attacker.example",
+                "x-hermes-flux-enroll": "1",
+                "content-type": "application/json",
+            },
+            client_host="127.0.0.1",
+            auth_required=True,
+            hosted_http_authenticated=True,
+            body={"pre_auth_key": "hf_pre_should_never_read"},
+        )
+        self._assert_guard_rejection(
+            req,
+            expected_code="ORIGIN_MISMATCH",
+            expected_detail="ORIGIN_MISMATCH: Request Origin does not match Host.",
+        )
+
+    # PY-1C-38: hosted_http_authenticated=True NEVER bypasses PASSWORDLESS_REMOTE_FORBIDDEN (remote IP)
+    def test_py_1c_38_hosted_auth_never_bypasses_passwordless_remote_ip(self) -> None:
+        for auth_req in (None, False):
+            req = _FakeDashboardRequest(
+                headers={
+                    "host": "192.168.1.10:9119",
+                    "origin": "http://192.168.1.10:9119",
+                    "x-hermes-flux-enroll": "1",
+                    "content-type": "application/json",
+                },
+                client_host="192.168.1.50",
+                auth_required=auth_req,
+                hosted_http_authenticated=True,
+                body={"pre_auth_key": "hf_pre_should_never_read"},
+            )
+            self._assert_guard_rejection(
+                req,
+                expected_code="PASSWORDLESS_REMOTE_FORBIDDEN",
+                expected_detail="PASSWORDLESS_REMOTE_FORBIDDEN: Enable Gateway password authentication or use host CLI to enroll.",
+            )
+
+    # PY-1C-39: hosted_http_authenticated=True NEVER bypasses PASSWORDLESS_REMOTE_FORBIDDEN (forwarded)
+    def test_py_1c_39_hosted_auth_never_bypasses_passwordless_forwarded_headers(self) -> None:
+        for fwd_k, fwd_v in (("x-forwarded-for", "203.0.113.9"), ("forwarded", "for=203.0.113.9")):
+            for auth_req in (None, False):
+                req = _FakeDashboardRequest(
+                    headers={
+                        "host": "127.0.0.1:9119",
+                        "x-hermes-flux-enroll": "1",
+                        fwd_k: fwd_v,
+                        "content-type": "application/json",
+                    },
+                    client_host="127.0.0.1",
+                    auth_required=auth_req,
+                    hosted_http_authenticated=True,
+                    body={"pre_auth_key": "hf_pre_should_never_read"},
+                )
+                self._assert_guard_rejection(
+                    req,
+                    expected_code="PASSWORDLESS_REMOTE_FORBIDDEN",
+                    expected_detail="PASSWORDLESS_REMOTE_FORBIDDEN: Enable Gateway password authentication or use host CLI to enroll.",
+                )
+
+    # PY-1C-40: Stdlib-only 401 (PY-1C-40a), pure read-only GET /status, & bound-home 200 (PY-1C-40b)
+    def test_py_1c_40_stdlib_401_readonly_status_and_bound_home_200(self) -> None:
+        import types
+        from unittest import mock
+        from hermes_flux_relay import dashboard_api as dapi
+        from hermes_flux_relay import state as state_mod
+
+        # PY-1C-40a: Fallback HTTPException raises status_code=401, detail="Unauthorized" without FastAPI
+        fallback_cls = getattr(dapi, "_FallbackHTTPException", None)
+        self.assertIsNotNone(fallback_cls, "_FallbackHTTPException must exist for stdlib-only 401")
+        unauth_req = _FakeDashboardRequest(
+            headers={"host": "127.0.0.1:9119"},
+            client_host="127.0.0.1",
+            auth_required=True,
+            hosted_http_authenticated=None,
+            session=None,
+        )
+        with mock.patch.object(dapi, "HTTPException", fallback_cls):
+            with self.assertRaises(fallback_cls) as ctx_401:
+                dapi._verify_gateway_auth(unauth_req)
+        self.assertEqual(ctx_401.exception.status_code, 401)
+        self.assertEqual(ctx_401.exception.detail, "Unauthorized")
+
+        # Pure read-only GET /status + PY-1C-40b bound-home 200 with conflicting sentinels
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "user-home"
+            (fake_home / ".hermes").mkdir(parents=True)
+            (fake_home / ".hermes" / "install_id").write_text("decoy_user_home_99999999\n", encoding="utf-8")
+
+            bound_home = root / "bound-hermes"
+            bound_home.mkdir()
+            if os.name != "nt":
+                os.chmod(bound_home, 0o700)
+            (bound_home / "install_id").write_text("real_bound_root_12345678\n", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(bound_home / "install_id", 0o600)
+
+            state_parent = root / "unrelated-parent"
+            state_dir = state_parent / "relay-state"
+            state_dir.mkdir(parents=True)
+            (state_parent / "install_id").write_text("decoy_state_parent_88888888\n", encoding="utf-8")
+
+            # GET /status must be strictly read-only (0 files written, 0 keys generated)
+            before_get = self._snapshot_dir(state_dir)
+            st_req = _FakeDashboardRequest(
+                headers={"host": "127.0.0.1:9119"},
+                client_host="127.0.0.1",
+                auth_required=True,
+                session=object(),
+            )
+            with (
+                mock.patch("pathlib.Path.home", return_value=fake_home),
+                mock.patch.dict(os.environ, {"HERMES_HOME": str(bound_home)}, clear=False),
+            ):
+                os.environ.pop("HERMES_GATEWAY_ADDR", None)
+                st_code, st_body = dapi.handle_plugin_status_request(st_req, state_dir=state_dir)
+            self.assertEqual(st_code, 200)
+            self.assertEqual(st_body.get("installId"), "real_bound_root_12345678")
+            self.assertEqual(self._snapshot_dir(state_dir), before_get)
+
+            # Unbound importable default returns NO decoy installId and writes 0 bytes
+            fake_hc = types.ModuleType("hermes_constants")
+            fake_hc.get_hermes_home = lambda: fake_home / ".hermes"  # type: ignore[attr-defined]
+            with (
+                mock.patch.dict(sys.modules, {"hermes_constants": fake_hc}),
+                mock.patch("pathlib.Path.home", return_value=fake_home),
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("HERMES_HOME", None)
+                os.environ.pop("HERMES_DATA_DIR_SUFFIX", None)
+                st_code_u, st_body_u = dapi.handle_plugin_status_request(st_req, state_dir=state_dir)
+            self.assertEqual(st_code_u, 200)
+            self.assertNotIn("installId", st_body_u)
+            self.assertEqual(self._snapshot_dir(state_dir), before_get)
+
+            # PY-1C-40b: valid authenticated in_process loopback POST /enroll -> 200, 0 local HTTP probes
+            exchanges: list[dict[str, object]] = []
+
+            def fake_exchange(_url: str, *, method: str = "POST", body=None):
+                exchanges.append(dict(body or {}))
+                return {
+                    "ok": True,
+                    "instanceId": "inst_canon_40b",
+                    "popManifestB64": "bWFuaWZlc3Q=",
+                    "rootPubKeyHex": ROOT_VK_A,
+                    "sessionToken": "sess_40b",
+                }
+
+            ok_req = _FakeDashboardRequest(
+                headers={
+                    "host": "127.0.0.1:9119",
+                    "x-hermes-flux-enroll": "1",
+                    "content-type": "application/json",
+                },
+                client_host="127.0.0.1",
+                auth_required=True,
+                session=object(),
+                body={"pre_auth_key": "hf_pre_valid_40b"},
+            )
+            with (
+                mock.patch("pathlib.Path.home", return_value=fake_home),
+                mock.patch.dict(os.environ, {"HERMES_HOME": str(bound_home)}, clear=False),
+                mock.patch.object(state_mod, "probe_gateway_status_typed", side_effect=AssertionError("0 probes allowed")),
+            ):
+                os.environ.pop("HERMES_GATEWAY_ADDR", None)
+                code_ok, body_ok = self._run_enroll_handler(
+                    ok_req,
+                    state_dir=state_dir,
+                    http_json=fake_exchange,
+                )
+            self.assertEqual(code_ok, 200)
+            self.assertEqual(body_ok["instanceId"], "inst_canon_40b")
+            self.assertEqual(len(exchanges), 1)
+            self.assertEqual(exchanges[0].get("install_id"), "real_bound_root_12345678")
+            saved_cfg = load_config(state_dir)
+            self.assertEqual(saved_cfg["root_pub_key_hex"], ROOT_VK_A)
+            if os.name != "nt":
+                self.assertEqual(config_path(state_dir).stat().st_mode & 0o777, 0o600)
+
+            # Error & rebind paths on handle_plugin_enroll_request
+            bad_ct_req = _FakeDashboardRequest(
+                headers={"host": "127.0.0.1:9119", "x-hermes-flux-enroll": "1", "content-type": "text/plain"},
+                client_host="127.0.0.1",
+                auth_required=True,
+                session=object(),
+            )
+            c_ct, b_ct = self._run_enroll_handler(bad_ct_req, state_dir=state_dir)
+            self.assertEqual((c_ct, b_ct["code"]), (400, "INVALID_CONTENT_TYPE"))
+
+            class _BadJsonReq(_FakeDashboardRequest):
+                async def json(self):
+                    raise ValueError("broken json")
+
+            c_bj, b_bj = self._run_enroll_handler(
+                _BadJsonReq(
+                    headers={"host": "127.0.0.1:9119", "x-hermes-flux-enroll": "1", "content-type": "application/json"},
+                    client_host="127.0.0.1",
+                    auth_required=True,
+                    session=object(),
+                ),
+                state_dir=state_dir,
+            )
+            self.assertEqual((c_bj, b_bj["code"]), (400, "INVALID_JSON"))
+
+            c_nd, b_nd = self._run_enroll_handler(
+                _FakeDashboardRequest(
+                    headers={"host": "127.0.0.1:9119", "x-hermes-flux-enroll": "1", "content-type": "application/json"},
+                    client_host="127.0.0.1",
+                    auth_required=True,
+                    session=object(),
+                    body=["not-a-dict"],
+                ),
+                state_dir=state_dir,
+            )
+            self.assertEqual((c_nd, b_nd["code"]), (400, "INVALID_JSON"))
+
+            # Already enrolled without force_rebind -> 409 carrying instanceId
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(bound_home)}, clear=False):
+                c_409, b_409 = self._run_enroll_handler(ok_req, state_dir=state_dir, http_json=fake_exchange)
+            self.assertEqual(c_409, 409)
+            self.assertEqual(b_409.get("instanceId"), "inst_canon_40b")
+
+            # Rebind with force_rebind=True logs warning & returns 200
+            rebind_req = _FakeDashboardRequest(
+                headers={"host": "127.0.0.1:9119", "x-hermes-flux-enroll": "1", "content-type": "application/json"},
+                client_host="127.0.0.1",
+                auth_required=True,
+                session=object(),
+                body={"pre_auth_key": "hf_pre_rebind_40b", "force_rebind": True},
+            )
+            with (
+                mock.patch.dict(os.environ, {"HERMES_HOME": str(bound_home)}, clear=False),
+                self.assertLogs(dapi._logger, level="WARNING"),
+            ):
+                c_rb, b_rb = self._run_enroll_handler(
+                    rebind_req,
+                    state_dir=state_dir,
+                    http_json=lambda _u, *, method="POST", body=None: {
+                        "ok": True,
+                        "instanceId": "inst_canon_40b_rebound",
+                        "popManifestB64": "bWFuaWZlc3Q=",
+                        "rootPubKeyHex": ROOT_VK_A,
+                        "sessionToken": "sess_40b_2",
+                    },
+                )
+            self.assertEqual(c_rb, 200)
+            self.assertTrue(b_rb.get("rebound"))
+
+            # Unexpected internal error returns 500 with secrets redacted
+            with (
+                mock.patch.dict(os.environ, {"HERMES_HOME": str(bound_home)}, clear=False),
+                mock.patch.object(
+                    dapi,
+                    "enroll_with_pre_auth_key",
+                    side_effect=RuntimeError("boom hf_pre_leak_secret_500"),
+                ),
+            ):
+                c_500, b_500 = self._run_enroll_handler(
+                    rebind_req,
+                    state_dir=state_dir,
+                )
+            self.assertEqual(c_500, 500)
+            self.assertEqual(b_500["code"], "ENROLL_INTERNAL_ERROR")
+            self.assertNotIn("hf_pre_leak_secret_500", b_500["detail"])
+
+    # PY-1C-41: Mandatory Real FastAPI/Starlette/httpx ASGI Lane — BOTH Mounted Bridges
+    def test_py_1c_41_mandatory_host_fastapi_asgi_both_bridges(self) -> None:
+        import importlib.util
+        import types
+        from unittest import mock
+
+        require_host = os.environ.get("HERMES_REQUIRE_HOST_TESTS") == "1"
+        try:
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+        except ImportError:
+            if require_host:
+                self.fail("FastAPI/httpx TestClient is mandatory in host CI lanes (HERMES_REQUIRE_HOST_TESTS=1)")
+            self.skipTest("FastAPI/httpx not installed in stdlib-only environment")
+
+        from hermes_flux_relay import dashboard_api as dapi
+
+        def _load_bridge_router(bridge_path: Path):
+            spec = importlib.util.spec_from_file_location(f"bridge_{bridge_path.parent.parent.name}", str(bridge_path))
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod.router
+
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        checkout_bridge = repo_root / "dashboard" / "api.py"
+
+        # 1. Exercise BOTH actual mounted bridges (checkout bridge AND directory-installed bridge)
+        #    with NO HERMES_HOME env, default active host, and unrelated state_dir w/ decoy parent
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            default_host_home = root / "default-host-home"
+            default_host_home.mkdir()
+            if os.name != "nt":
+                os.chmod(default_host_home, 0o700)
+            (default_host_home / "install_id").write_text("host_default_bridge_112233\n", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(default_host_home / "install_id", 0o600)
+
+            inst_res = install_plugin_dir(hermes_home=default_host_home, enable=False, force=True)
+            installed_bridge = Path(inst_res["pluginDir"]) / "dashboard" / "api.py"
+
+            fake_hc = types.ModuleType("hermes_constants")
+            fake_hc.get_hermes_home = lambda: default_host_home  # type: ignore[attr-defined]
+
+            for label, bridge_file in (("checkout", checkout_bridge), ("installed", installed_bridge)):
+                state_parent = root / f"unrelated_{label}"
+                state_dir = state_parent / "state"
+                state_dir.mkdir(parents=True)
+                (state_parent / "install_id").write_text("decoy_parent_bridge_999999\n", encoding="utf-8")
+                before_get = self._snapshot_dir(state_dir)
+
+                exchanges: list[dict[str, object]] = []
+
+                def fake_cp_exchange(_url: str, *, method: str = "POST", body=None, timeout_sec: int = 15):  # noqa: ARG001
+                    exchanges.append(dict(body or {}))
+                    return {
+                        "ok": True,
+                        "instanceId": f"inst_bridge_{label}",
+                        "popManifestB64": "bWFuaWZlc3Q=",
+                        "rootPubKeyHex": ROOT_VK_A,
+                        "sessionToken": "sess_bridge",
+                    }
+
+                with (
+                    mock.patch.dict(sys.modules, {"hermes_constants": fake_hc}),
+                    mock.patch.dict(
+                        os.environ,
+                        {"HERMES_RELAY_STATE_DIR": str(state_dir)},
+                        clear=False,
+                    ),
+                ):
+                    os.environ.pop("HERMES_HOME", None)
+                    os.environ.pop("HERMES_GATEWAY_ADDR", None)
+                    router = _load_bridge_router(bridge_file)
+                    loaded_enr = sys.modules["hermes_flux_relay_dashboard_pkg.enrollment"]
+                    loaded_state = sys.modules["hermes_flux_relay_dashboard_pkg.state"]
+
+                    app = FastAPI()
+                    app.state.auth_required = True
+
+                    @app.middleware("http")
+                    async def _inject_session(request, call_next):
+                        request.state.session = object()
+                        return await call_next(request)
+
+                    app.include_router(router, prefix="/api/plugins/hermes-flux-relay")
+                    client = TestClient(app)
+
+                    with mock.patch.object(loaded_state, "probe_gateway_status_typed", side_effect=AssertionError("0 probes")):
+                        r_get = client.get("/api/plugins/hermes-flux-relay/status")
+                        self.assertEqual(r_get.status_code, 200, f"{label}: {r_get.text}")
+                        self.assertEqual(r_get.json().get("installId"), "host_default_bridge_112233")
+                        self.assertEqual(self._snapshot_dir(state_dir), before_get)
+
+                        with mock.patch.object(loaded_enr, "_default_http_json", side_effect=fake_cp_exchange):
+                            r_post = client.post(
+                                "/api/plugins/hermes-flux-relay/enroll",
+                                headers={"host": "127.0.0.1:9119", "x-hermes-flux-enroll": "1"},
+                                json={"pre_auth_key": "hf_pre_bridge_ok"},
+                            )
+                        self.assertEqual(r_post.status_code, 200, f"{label}: {r_post.text}")
+                        self.assertEqual(len(exchanges), 1)
+                        self.assertEqual(exchanges[0].get("install_id"), "host_default_bridge_112233")
+
+        # 2. Real ASGI hosted-admission matrix replaying PY-1C-35..39 (hosted=True), 40a (401), 40b (200)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "asgi-state"
+            save_config(state_dir, {"hostname": "asgi-sentinel"})
+            before = self._snapshot_dir(state_dir)
+            exchanges_asgi: list[object] = []
+
+            def _make_asgi_app(*, hosted_flag: bool | None, auth_required: bool | None, session_obj: object | None = None):
+                app = FastAPI()
+                app.state.auth_required = auth_required
+                app.include_router(
+                    dapi.build_dashboard_router(
+                        state_dir=state_dir,
+                        http_json=lambda *a, **kw: (
+                            exchanges_asgi.append((a, kw)),
+                            {
+                                "ok": True,
+                                "instanceId": "inst_asgi_200",
+                                "popManifestB64": "bWFuaWZlc3Q=",
+                                "rootPubKeyHex": ROOT_VK_A,
+                            },
+                        )[1],
+                    ),
+                    prefix="/api/plugins/hermes-flux-relay",
+                )
+                receive_count = {"n": 0}
+
+                async def _counting_app(scope, receive, send):
+                    async def _counted_receive():
+                        receive_count["n"] += 1
+                        return await receive()
+
+                    if scope["type"] == "http":
+                        scope.setdefault("state", {})
+                        if hosted_flag is not None:
+                            scope["state"]["hosted_http_authenticated"] = hosted_flag
+                        if session_obj is not None:
+                            scope["state"]["session"] = session_obj
+                    await app(scope, _counted_receive, send)
+
+                return _counting_app, receive_count
+
+            # Replay PY-1C-35..39 with hosted_http_authenticated=True
+            guard_cases = [
+                (True, {"host": "127.0.0.1:9119"}, "127.0.0.1", "MISSING_ENROLL_HEADER", "MISSING_ENROLL_HEADER: Missing X-Hermes-Flux-Enroll header."),
+                (True, {"host": "plugin-host", "x-hermes-flux-enroll": "1"}, "127.0.0.1", "INVALID_HOST", "INVALID_HOST: Rejected non-loopback Host header on loopback request (DNS rebinding guard)."),
+                (True, {"host": "127.0.0.1:9119", "origin": "http://evil.example", "x-hermes-flux-enroll": "1"}, "127.0.0.1", "ORIGIN_MISMATCH", "ORIGIN_MISMATCH: Request Origin does not match Host."),
+                (False, {"host": "192.168.1.10:9119", "origin": "http://192.168.1.10:9119", "x-hermes-flux-enroll": "1"}, "192.168.1.50", "PASSWORDLESS_REMOTE_FORBIDDEN", "PASSWORDLESS_REMOTE_FORBIDDEN: Enable Gateway password authentication or use host CLI to enroll."),
+                (False, {"host": "127.0.0.1:9119", "x-forwarded-for": "203.0.113.9", "x-hermes-flux-enroll": "1"}, "127.0.0.1", "PASSWORDLESS_REMOTE_FORBIDDEN", "PASSWORDLESS_REMOTE_FORBIDDEN: Enable Gateway password authentication or use host CLI to enroll."),
+            ]
+            for auth_req, hdrs, client_ip, exp_code, exp_detail in guard_cases:
+                asgi_app, recv_cnt = _make_asgi_app(hosted_flag=True, auth_required=auth_req)
+                tc = TestClient(asgi_app, client=(client_ip, 50000))
+                r = tc.post(
+                    "/api/plugins/hermes-flux-relay/enroll",
+                    headers=hdrs,
+                    json={"pre_auth_key": "hf_pre_rejected"},
+                )
+                self.assertEqual(r.status_code, 403, f"{exp_code}: {r.text}")
+                self.assertEqual(r.json(), {"ok": False, "code": exp_code, "detail": exp_detail})
+                self.assertEqual(recv_cnt["n"], 0, f"ASGI receive must not be called on {exp_code}")
+                self.assertEqual(len(exchanges_asgi), 0)
+                self.assertEqual(self._snapshot_dir(state_dir), before)
+
+            # Replay PY-1C-40a: unauth (hosted absent/False) -> serialized 401
+            for hosted_val in (None, False):
+                asgi_401, _ = _make_asgi_app(hosted_flag=hosted_val, auth_required=True, session_obj=None)
+                tc_401 = TestClient(asgi_401, client=("127.0.0.1", 50000))
+                r_401 = tc_401.get("/api/plugins/hermes-flux-relay/status")
+                self.assertEqual(r_401.status_code, 401)
+                self.assertEqual(r_401.json(), {"detail": "Unauthorized"})
+
+            # Replay PY-1C-40b: valid authenticated loopback -> serialized 200
+            asgi_200, _ = _make_asgi_app(hosted_flag=None, auth_required=True, session_obj=object())
+            tc_200 = TestClient(asgi_200, client=("127.0.0.1", 50000))
+            r_200 = tc_200.post(
+                "/api/plugins/hermes-flux-relay/enroll",
+                headers={"host": "127.0.0.1:9119", "x-hermes-flux-enroll": "1"},
+                json={"pre_auth_key": "hf_pre_asgi_200"},
+            )
+            self.assertEqual(r_200.status_code, 200, r_200.text)
+            self.assertEqual(r_200.json()["instanceId"], "inst_asgi_200")
+            self.assertEqual(len(exchanges_asgi), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

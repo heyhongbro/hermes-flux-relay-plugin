@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
 
 use bytes::Bytes;
@@ -29,7 +29,11 @@ pub struct GatewayProbeInfo {
 }
 
 pub fn validate_loopback_target(addr: SocketAddr) -> Result<(), GuardError> {
-    if !addr.ip().is_loopback() {
+    let is_canonical_loopback = matches!(
+        addr.ip(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
+    );
+    if !is_canonical_loopback || addr.port() == 0 {
         return Err(GuardError::NonLoopbackTarget(addr));
     }
     Ok(())

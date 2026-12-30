@@ -1745,3 +1745,221 @@ async fn l2_network_hardening_rejects_non_loopback_plaintext_http_ws_redirects_a
         None
     );
 }
+
+#[test]
+fn rs_1c_01_parser_and_validator_canonical_loopback_and_nonzero_port() {
+    // Parser rejects malformed / out-of-range port strings and hostnames
+    for bad_raw in [
+        "127.0.0.1:65536",
+        "[::1]:65536",
+        "127.0.0.1:abc",
+        "localhost:9119",
+        "",
+    ] {
+        assert!(
+            bad_raw.parse::<SocketAddr>().is_err(),
+            "expected SocketAddr parser to reject {bad_raw:?}"
+        );
+    }
+
+    // Validator accepts exact canonical loopback (127.0.0.1 / ::1) with ports 1..=65535
+    for good in [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18712),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 65535),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 65535),
+    ] {
+        assert!(
+            validate_loopback_target(good).is_ok(),
+            "expected canonical loopback target {good} to be accepted"
+        );
+    }
+
+    // Validator rejects port 0, non-canonical 127.x.y.z, wildcards, and non-loopback IPs
+    for bad in [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 9119),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 1, 2, 3)), 9119),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9119),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 9119),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 80),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 80),
+    ] {
+        assert!(
+            validate_loopback_target(bad).is_err(),
+            "expected {bad} to be rejected by validate_loopback_target"
+        );
+    }
+}
+
+#[test]
+fn rs_1c_02_stage_1a_1b_routes_allowed() {
+    for (method, path) in [
+        ("GET", "/api/fs/default-cwd"),
+        ("GET", "/api/fs/list"),
+        ("GET", "/api/fs/read-text"),
+        ("POST", "/api/fs/write-text"),
+        ("POST", "/api/fs/rename"),
+        ("GET", "/api/fs/stat"),
+        ("GET", "/api/fs/read-data-url"),
+        ("GET", "/api/fs/download"),
+        ("GET", "/api/fs/git-root"),
+        ("GET", "/api/memory/pending"),
+        ("POST", "/api/memory/pending/deadbeef/approve"),
+        ("POST", "/api/memory/pending/deadbeef/discard"),
+        ("POST", "/api/memory/pending/all/discard"),
+        ("GET", "/api/learning/graph"),
+        ("GET", "/api/learning/node"),
+        ("PUT", "/api/learning/node"),
+        ("DELETE", "/api/learning/node"),
+        ("GET", "/api/skills"),
+        ("PUT", "/api/skills/toggle"),
+        ("PUT", "/api/skills/lock"),
+        ("GET", "/api/skills/hub/search"),
+        ("GET", "/api/model/options"),
+        ("POST", "/api/model/set"),
+        ("PUT", "/api/cron/jobs/j1"),
+        ("POST", "/api/cron/jobs/j1/trigger"),
+        ("GET", "/api/cron/jobs/paused/550e8400-e29b-41d4-a716-446655440000"),
+        ("POST", "/api/cron/jobs/paused/550e8400-e29b-41d4-a716-446655440000"),
+        ("POST", "/api/gateway/restart"),
+        ("GET", "/api/actions/gateway-restart/status"),
+        ("POST", "/api/chat/file-upload"),
+        ("POST", "/api/files/ticket"),
+        ("GET", "/api/files/stream"),
+    ] {
+        assert!(
+            validate_http_request_path(method, path).is_ok(),
+            "expected {method} {path} to be allowed"
+        );
+    }
+}
+
+#[test]
+fn rs_1c_03_forbidden_paths_and_ws_blocks() {
+    use hermes_flux_relay_sidecar::guard::GuardError;
+
+    for (method, path) in [
+        ("GET", "/api/fs/../secret"),
+        ("GET", "/api/memory/%2e%2e/pending"),
+        ("GET", "/api/skills/%2fetc"),
+        ("POST", "/api/plugins/hermes-flux-relay/enroll"),
+        ("POST", "/api/plugins/hermes-flux-relay/enroll/sub"),
+        ("GET", "/auth/native/authorize"),
+        ("POST", "/auth/native/token"),
+        ("POST", "/auth/logout"),
+    ] {
+        assert!(
+            matches!(
+                validate_http_request_path(method, path),
+                Err(GuardError::ForbiddenPath(_))
+            ),
+            "expected GuardError::ForbiddenPath for {method} {path}"
+        );
+    }
+
+    for ws_path in ["/api/plugins/kanban/events", "/api/audio/voice-live"] {
+        assert!(
+            matches!(validate_ws_path(ws_path), Err(GuardError::ForbiddenPath(_))),
+            "expected GuardError::ForbiddenPath for WS {ws_path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rs_1c_04_probe_hermes_gateway_status_boundaries() {
+    async fn serve_once(raw_response: Vec<u8>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock.write_all(&raw_response).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        addr
+    }
+
+    // 1. v0.22.5 response with install_id
+    let body_a = br#"{"auth_required":false,"version":"0.22.5","install_id":"abcd1234efgh5678"}"#;
+    let addr_a = serve_once(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body_a.len(),
+            std::str::from_utf8(body_a).unwrap()
+        )
+        .into_bytes(),
+    )
+    .await;
+    let info_a = probe_hermes_gateway_status(addr_a).await.unwrap();
+    assert!(!info_a.auth_required);
+    assert_eq!(info_a.version.as_deref(), Some("0.22.5"));
+    assert_eq!(info_a.install_id.as_deref(), Some("abcd1234efgh5678"));
+
+    // 2. Gated v1.0.7/v1.1.2 response omitting install_id
+    let body_bc = br#"{"auth_required":true,"version":"1.1.2"}"#;
+    let addr_bc = serve_once(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body_bc.len(),
+            std::str::from_utf8(body_bc).unwrap()
+        )
+        .into_bytes(),
+    )
+    .await;
+    let info_bc = probe_hermes_gateway_status(addr_bc).await.unwrap();
+    assert!(info_bc.auth_required);
+    assert_eq!(info_bc.install_id, None);
+
+    // 3. Exact 262_143 B & 262_144 B pass; 262_145 B rejected
+    let prefix = r#"{"auth_required":true,"pad":""#;
+    let suffix = r#""}"#;
+    for (target_len, expect_ok) in [(262_143usize, true), (262_144usize, true), (262_145usize, false)] {
+        let pad_len = target_len - prefix.len() - suffix.len();
+        let mut body = Vec::with_capacity(target_len);
+        body.extend_from_slice(prefix.as_bytes());
+        body.resize(prefix.len() + pad_len, b'a');
+        body.extend_from_slice(suffix.as_bytes());
+        assert_eq!(body.len(), target_len);
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&body);
+        let addr = serve_once(resp).await;
+        let res = probe_hermes_gateway_status(addr).await;
+        assert_eq!(
+            res.is_ok(),
+            expect_ok,
+            "unexpected probe result for {target_len} bytes: {res:?}"
+        );
+    }
+
+    // 4. HTML, non-object JSON array, HTTP 302, HTTP 500 rejected
+    for raw in [
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 13\r\n\r\n<html></html>".to_vec(),
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\n[1,2]".to_vec(),
+        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9999/\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+    ] {
+        let addr = serve_once(raw).await;
+        assert!(probe_hermes_gateway_status(addr).await.is_err());
+    }
+
+    // 5. Timeout (server accepts but never writes) -> Err
+    let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let slow_task = tokio::spawn(async move {
+        if let Ok((_sock, _)) = slow_listener.accept().await {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+    });
+    assert!(probe_hermes_gateway_status(slow_addr).await.is_err());
+    slow_task.abort();
+}

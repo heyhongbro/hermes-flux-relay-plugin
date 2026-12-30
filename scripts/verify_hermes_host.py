@@ -879,6 +879,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     dash_mod = _load_plugin_module(dash_api_path)
                     built_router = upstream_dashboard_router(dash_mod, "hermes-flux-relay")
                     assert built_router is not None
+                    dash_api_src = dash_api_path.read_text(encoding="utf-8")
+                    assert "active_host_bound=True" in dash_api_src, "installed dashboard/api.py must pass active_host_bound=True"
 
                     # Also verify our production router builder enforces auth/CSRF/DNS-rebind/409/fast-return
                     pkg_api = importlib.import_module("hermes_flux_relay_dashboard_pkg.dashboard_api")

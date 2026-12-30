@@ -59,13 +59,41 @@ jobs:
           /tmp/wheel-check/bin/pip install --upgrade pip
           /tmp/wheel-check/bin/pip install dist-py/*.whl
           /tmp/wheel-check/bin/python - <<'PY'
-          import importlib.metadata as md
+          import importlib.metadata as md, json, os, subprocess, tempfile
+          from pathlib import Path
           eps = md.entry_points(group="hermes_agent.plugins")
           names = [ep.name for ep in eps]
           assert "hermes-flux-relay" in names, f"Missing entry-point: {names}"
           fn = next(ep for ep in eps if ep.name == "hermes-flux-relay").load()
           assert callable(fn)
           print("Verified entry-point hermes_agent.plugins:", names)
+
+          # PY-1C-28: Verify real installed console script `hermes-flux-relay doctor` & `status` under host isolation
+          with tempfile.TemporaryDirectory(prefix="relay-wheel-doc-") as td:
+              home = Path(td) / "hermes-home"
+              home.mkdir(mode=0o700)
+              (home / "config.yaml").write_text("plugins:\n  isolation: host\n", encoding="utf-8")
+              os.chmod(home / "config.yaml", 0o600)
+              env = dict(os.environ)
+              env["HERMES_HOME"] = str(home)
+              env["HERMES_RELAY_STATE_DIR"] = str(Path(td) / "state")
+              env.pop("HERMES_GATEWAY_ADDR", None)
+              cli_bin = "/tmp/wheel-check/bin/hermes-flux-relay"
+              doc = subprocess.run([cli_bin, "doctor", "--hermes-home", str(home)], env=env, capture_output=True, text=True, check=False)
+              assert doc.returncode == 1, f"expected doctor exit 1 in host mode, got {doc.returncode}: {doc.stdout} {doc.stderr}"
+              doc_json = json.loads(doc.stdout)
+              assert doc_json["ok"] is False
+              assert doc_json["pluginsIsolation"] == "host"
+              assert doc_json["checks"]["plugins_isolation"]["ok"] is False
+              assert doc_json["checks"]["plugins_isolation"]["blocking"] is True
+              assert "wheel-check" in doc_json["packagePath"]
+              st = subprocess.run([cli_bin, "status", "--hermes-home", str(home)], env=env, capture_output=True, text=True, check=False)
+              assert st.returncode == 0, f"expected status exit 0, got {st.returncode}: {st.stdout} {st.stderr}"
+              st_json = json.loads(st.stdout)
+              assert st_json["pluginsIsolation"] == "host"
+              assert st_json["pluginsIsolationSupported"] is False
+              assert "wheel-check" in st_json["packagePath"]
+              print("Verified console script hermes-flux-relay doctor & status OK")
           PY
       - name: Verify crash symbolizer CLI entrypoint
         if: runner.os == 'Linux' && matrix.python-version == '3.12'
@@ -161,7 +189,7 @@ jobs:
                 HERMES_PY="${SHEBANG%% *}"
               fi
               echo "hermes_py=$HERMES_PY"
-              CMD="\"$HERMES_PY\" /plugin/scripts/verify_hermes_host.py --plugin-dir /plugin --sidecar-bin /sidecar/hermes-flux-relay-sidecar --require-hermes-host"
+              CMD="\"$HERMES_PY\" /plugin/scripts/verify_hermes_host.py --plugin-dir /plugin --sidecar-bin /sidecar/hermes-flux-relay-sidecar --require-hermes-host && HERMES_REQUIRE_HOST_TESTS=1 PYTHONPATH=/plugin/plugin-py \"$HERMES_PY\" -c \"import sys, unittest; loader = unittest.TestLoader(); suite = unittest.TestSuite([loader.loadTestsFromName('tests.test_dashboard_api.Stage1CDashboardSecurityTests.test_py_1c_41_mandatory_host_fastapi_asgi_both_bridges'), loader.loadTestsFromName('tests.test_plugin_isolation_compat.Stage1CPluginIsolationTests.test_py_1c_27a_real_pyyaml_pre_collapse_safe_loader')]); res = unittest.TextTestRunner(verbosity=2).run(suite); assert res.wasSuccessful() and res.testsRun == 2 and not res.skipped, (res.testsRun, res.skipped, res.failures, res.errors)\""
               if [ "$(id -u)" = "0" ] && id -u hermes >/dev/null 2>&1; then
                 exec su -s /bin/bash hermes -c "$CMD"
               else
@@ -208,3 +236,8 @@ jobs:
             --plugin-dir "$PWD" `
             --sidecar-bin (Join-Path $env:RUNNER_TEMP "sidecar-target\debug\hermes-flux-relay-sidecar.exe") `
             --require-hermes-host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:HERMES_REQUIRE_HOST_TESTS = "1"
+          $env:PYTHONPATH = (Join-Path $PWD "plugin-py")
+          & (Join-Path $venv "Scripts\python.exe") -c "import unittest; loader = unittest.TestLoader(); suite = unittest.TestSuite([loader.loadTestsFromName('tests.test_dashboard_api.Stage1CDashboardSecurityTests.test_py_1c_41_mandatory_host_fastapi_asgi_both_bridges'), loader.loadTestsFromName('tests.test_plugin_isolation_compat.Stage1CPluginIsolationTests.test_py_1c_27a_real_pyyaml_pre_collapse_safe_loader')]); res = unittest.TextTestRunner(verbosity=2).run(suite); assert res.wasSuccessful() and res.testsRun == 2 and not res.skipped, (res.testsRun, res.skipped, res.failures, res.errors)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

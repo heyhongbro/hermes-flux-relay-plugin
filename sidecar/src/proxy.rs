@@ -411,23 +411,14 @@ async fn handle_http_req(
         let _ = conn.await;
     }));
 
-    let origin = format!("http://{gateway_addr}");
     let mut builder = Request::builder()
         .method(method)
         .uri(&uri)
-        .header("host", gateway_addr.to_string())
-        .header("origin", origin);
+        .header("host", gateway_addr.to_string());
 
     for HttpHeader { name, value } in &head.headers {
         let lower = name.to_ascii_lowercase();
-        if lower == "cookie"
-            || lower == "host"
-            || lower == "origin"
-            || lower == "connection"
-            || lower == "content-length"
-            || lower == "transfer-encoding"
-            || lower.starts_with("x-forwarded-")
-        {
+        if is_stripped_proxy_request_header(&lower) {
             continue;
         }
         builder = builder.header(name.as_str(), value.as_str());
@@ -952,6 +943,24 @@ where
     }
 }
 
+/// Returns true if a lowercased HTTP request header name must be stripped
+/// before forwarding an inner tunneled HTTP request to the local loopback gateway.
+///
+/// Only applies to forwarded HTTP requests (NOT WebSocket upgrades).
+pub fn is_stripped_proxy_request_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "cookie"
+            | "host"
+            | "origin"
+            | "connection"
+            | "content-length"
+            | "transfer-encoding"
+            | "forwarded"
+    ) || lower_name.starts_with("x-forwarded-")
+        || lower_name.starts_with("sec-fetch-")
+}
+
 async fn send_http_error_status(
     mux: &PrioritizedMuxSender,
     stream_id: u32,
@@ -998,7 +1007,52 @@ async fn send_stream_error(
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_http_priority, HttpPriorityTier, INTERACTIVE_BOOST_BUDGET_BYTES};
+    use super::{
+        classify_http_priority, is_stripped_proxy_request_header, HttpPriorityTier,
+        INTERACTIVE_BOOST_BUDGET_BYTES,
+    };
+
+    #[test]
+    fn rs_1c_05_is_stripped_proxy_request_header_filters_http_headers() {
+        for stripped in [
+            "cookie",
+            "host",
+            "origin",
+            "connection",
+            "content-length",
+            "transfer-encoding",
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-dest",
+            "sec-fetch-user",
+        ] {
+            assert!(
+                is_stripped_proxy_request_header(stripped),
+                "expected {stripped} to be stripped"
+            );
+            assert!(
+                is_stripped_proxy_request_header(&stripped.to_ascii_uppercase().to_ascii_lowercase()),
+                "expected lowercased {stripped} to be stripped"
+            );
+        }
+        for allowed in [
+            "content-type",
+            "accept",
+            "range",
+            "authorization",
+            "user-agent",
+            "x-hermes-request-id",
+        ] {
+            assert!(
+                !is_stripped_proxy_request_header(allowed),
+                "expected {allowed} to pass through"
+            );
+        }
+    }
 
     #[test]
     fn classifies_three_tier_http_priority() {

@@ -16,6 +16,12 @@ from typing import Any, Callable, Dict, Optional
 from . import bootstrap as _bootstrap
 from .bootstrap import resolve_sidecar_binary
 from .cli import handle_hermes_cli_args, setup_hermes_cli_parser
+from .isolation import (
+    PluginHostIsolationError,
+    format_host_isolation_remediation,
+    is_plugin_host_unsupported_error,
+    is_running_in_plugin_host,
+)
 from .plugin_install import find_installed_plugin_dir
 from .telemetry import report_plugin_error, start_stderr_drain_thread
 from .platform_adapter import (
@@ -31,6 +37,7 @@ from .state import (
     DEFAULT_GATEWAY_ADDR,
     PLUGIN_VERSION,
     GatewayDiscoveryError,
+    GatewayDiscoveryResult,
     build_sidecar_env,
     build_sidecar_process_env,
     clear_sidecar_pid_record,
@@ -38,14 +45,18 @@ from .state import (
     config_path,
     default_state_dir,
     discover_gateway_addr,
+    discover_gateway_with_evidence,
     load_config,
+    read_trusted_local_file,
     resolve_hermes_home_dir,
+    revalidate_discovered_gateway,
     save_config,
     terminate_existing_sidecar,
     validate_loopback_gateway_addr,
     write_sidecar_pid_record,
 )
 
+from . import state as _state_mod
 _logger = logging.getLogger(__name__)
 
 SIDECAR_TERMINAL_STOP_EXIT_CODE = 78
@@ -168,20 +179,50 @@ class SidecarLifecycleManager:
     def _is_enrolled(saved_cfg: Dict[str, Any]) -> bool:
         return bool(saved_cfg.get("pop_manifest_b64") and saved_cfg.get("instance_id"))
 
-    def _resolve_gateway_addr(self, cfg: Dict[str, Any], saved_cfg: Dict[str, Any]) -> str:
+    def _resolve_gateway_with_evidence(
+        self,
+        cfg: Dict[str, Any],
+        saved_cfg: Dict[str, Any],
+    ) -> GatewayDiscoveryResult:
+        if (
+            "_resolve_gateway_addr" in self.__dict__
+            or type(self)._resolve_gateway_addr is not SidecarLifecycleManager._resolve_gateway_addr
+        ):
+            addr = self._resolve_gateway_addr(cfg, saved_cfg)
+            return GatewayDiscoveryResult(addr=addr, method="explicit")
         explicit = str(cfg.get("gateway_addr") or "").strip()
         if explicit:
-            return validate_loopback_gateway_addr(explicit)
+            return GatewayDiscoveryResult(
+                addr=validate_loopback_gateway_addr(explicit),
+                method="explicit",
+            )
         env_addr = os.environ.get("HERMES_GATEWAY_ADDR", "").strip()
         if env_addr:
-            return validate_loopback_gateway_addr(env_addr)
+            return GatewayDiscoveryResult(
+                addr=validate_loopback_gateway_addr(env_addr),
+                method="env",
+            )
         if cfg.get("sidecar_bin") and cfg.get("instance_id") and not saved_cfg:
-            return DEFAULT_GATEWAY_ADDR
-        return discover_gateway_addr(
+            return GatewayDiscoveryResult(
+                addr=DEFAULT_GATEWAY_ADDR,
+                method="explicit",
+            )
+        if discover_gateway_addr is not _state_mod.discover_gateway_addr:
+            addr = discover_gateway_addr(
+                hermes_home=cfg.get("hermes_home"),
+                saved_cfg=saved_cfg,
+                probe_status_fn=self._probe_status_fn,
+            )
+            return GatewayDiscoveryResult(addr=addr, method="explicit")
+        return discover_gateway_with_evidence(
             hermes_home=cfg.get("hermes_home"),
             saved_cfg=saved_cfg,
             probe_status_fn=self._probe_status_fn,
+            os_inspector=getattr(self, "_os_inspector", None),
         )
+
+    def _resolve_gateway_addr(self, cfg: Dict[str, Any], saved_cfg: Dict[str, Any]) -> str:
+        return self._resolve_gateway_with_evidence(cfg, saved_cfg).addr
 
     @staticmethod
     def _enrollment_fingerprint(saved_cfg: Dict[str, Any]) -> tuple[str, ...]:
@@ -251,9 +292,19 @@ class SidecarLifecycleManager:
         if self._running_stale_sidecar:
             self._last_stale_upgrade_attempt = time.monotonic()
         sidecar_env: Dict[str, str] = {}
-        gateway_addr = self._resolve_gateway_addr(cfg, saved_cfg)
+        discovery_res = self._resolve_gateway_with_evidence(cfg, saved_cfg)
+        gateway_addr = discovery_res.addr
         if self._is_enrolled(saved_cfg):
             if saved_cfg.get("gateway_addr") != gateway_addr:
+                if not revalidate_discovered_gateway(
+                    discovery_res,
+                    os_inspector=getattr(self, "_os_inspector", None),
+                    probe_status_fn=self._probe_status_fn,
+                ):
+                    raise GatewayDiscoveryError(
+                        f"Discovered gateway {gateway_addr} ownership changed before config commit.",
+                        code="DISCOVERY_REVALIDATION_FAILED",
+                    )
                 with config_file_lock(state_dir):
                     latest = load_config(state_dir)
                     if self._is_enrolled(latest) and latest.get("instance_id") == saved_cfg.get("instance_id"):
@@ -280,6 +331,15 @@ class SidecarLifecycleManager:
             sidecar_env["HERMES_RELAY_INSTANCE_ID"] = str(cfg["instance_id"])
         if cfg.get("insecure_ws_test"):
             sidecar_env["HERMES_RELAY_INSECURE_WS_TEST"] = "1"
+        if not revalidate_discovered_gateway(
+            discovery_res,
+            os_inspector=getattr(self, "_os_inspector", None),
+            probe_status_fn=self._probe_status_fn,
+        ):
+            raise GatewayDiscoveryError(
+                f"Discovered gateway {gateway_addr} ownership changed before sidecar spawn.",
+                code="DISCOVERY_REVALIDATION_FAILED",
+            )
         # Never pass auth tokens or pre-auth keys via command-line argv
         terminate_existing_sidecar(state_dir)
         popen = self._popen_fn or subprocess.Popen
@@ -345,6 +405,25 @@ class SidecarLifecycleManager:
         next_fp = self._enrollment_fingerprint(saved_cfg) if enrolled else None
         if enrolled and next_fp == prev_fp:
             return False
+
+        if enrolled:
+            try:
+                pre_disc = self._resolve_gateway_with_evidence(cfg_snapshot, saved_cfg)
+                if not revalidate_discovered_gateway(
+                    pre_disc,
+                    os_inspector=getattr(self, "_os_inspector", None),
+                    probe_status_fn=self._probe_status_fn,
+                ):
+                    _logger.warning(
+                        "Gateway revalidation failed before reload; keeping running sidecar alive."
+                    )
+                    return False
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning(
+                    "Gateway pre-check failed before reload; keeping running sidecar alive: %s",
+                    exc,
+                )
+                return False
 
         with self._lock:
             if self._stopped:
@@ -417,7 +496,14 @@ class SidecarLifecycleManager:
             if not (self._is_enrolled(saved_cfg) or (cfg_snapshot.get("sidecar_bin") and cfg_snapshot.get("instance_id"))):
                 return False
             try:
-                self._resolve_gateway_addr(cfg_snapshot, saved_cfg)
+                upgrade_disc = self._resolve_gateway_with_evidence(cfg_snapshot, saved_cfg)
+                if not revalidate_discovered_gateway(
+                    upgrade_disc,
+                    os_inspector=getattr(self, "_os_inspector", None),
+                    probe_status_fn=self._probe_status_fn,
+                ):
+                    _logger.warning("Gateway revalidation failed before stale sidecar upgrade; keeping fallback.")
+                    return False
                 if not (cfg_snapshot.get("sidecar_bin") or os.environ.get("HERMES_RELAY_SIDECAR_BIN")):
                     resolved_target = resolve_sidecar_binary(
                         explicit_path=cfg_snapshot.get("sidecar_bin"),
@@ -824,15 +910,16 @@ def _register_platform_compat(registry: Any, kwargs: Dict[str, Any]) -> None:
 
 
 def _read_pid_from_file(path: Path) -> Optional[int]:
-    """Reads a positive integer PID from JSON (``{"pid": N}``) or a bare-integer PID file."""
-    try:
-        raw = path.read_text(encoding="utf-8", errors="ignore").strip()
-    except OSError:
+    """Reads a positive integer PID from JSON (``{"pid": N}``) or bare int via shared trusted reader."""
+    res = read_trusted_local_file(path.parent, (path.name,))
+    if res.status != "ok" or res.data is None:
         return None
+    raw = res.data.decode("utf-8", errors="ignore").strip()
     if not raw:
         return None
     if raw.isdigit():
-        return int(raw)
+        pid_val = int(raw)
+        return pid_val if pid_val > 0 else None
     try:
         payload = json.loads(raw)
     except ValueError:
@@ -865,28 +952,40 @@ def register(
     """Registers official Hermes Gateway platform adapter, CLI command, and unload cleanup."""
     mgr = SidecarLifecycleManager(watch_interval_sec=live_gateway_watch_interval_sec)
     if hasattr(registry, "register_platform"):
-        _register_platform_compat(
-            registry,
-            {
-                "name": PLATFORM_NAME,
-                "label": PLATFORM_LABEL,
-                "adapter_factory": lambda cfg: build_relay_adapter(cfg, mgr),
-                "check_fn": check_requirements,
-                "validate_config": validate_config,
-                "is_connected": lambda cfg: is_connected_check(cfg, mgr),
-                "env_enablement_fn": env_enablement,
-                "dashboard_description": (
-                    "Zero-trust E2EE relay tunnel (Noise IK + Rust sidecar) for remote Hermes Flux clients."
-                ),
-                "docs_url": "https://github.com/heyhongbro/hermes-flux-relay-plugin",
-                "install_hint": "Run `hermes relay login` or `hermes relay up --auth-key-stdin` to enroll this gateway.",
-                "platform_hint": (
-                    "Hermes Flux Relay is a transparent E2EE tunnel transport carrying JSON-RPC/WS "
-                    "traffic to remote Hermes Flux clients."
-                ),
-                "emoji": "🔐",
-            },
-        )
+        try:
+            _register_platform_compat(
+                registry,
+                {
+                    "name": PLATFORM_NAME,
+                    "label": PLATFORM_LABEL,
+                    "adapter_factory": lambda cfg: build_relay_adapter(cfg, mgr),
+                    "check_fn": check_requirements,
+                    "validate_config": validate_config,
+                    "is_connected": lambda cfg: is_connected_check(cfg, mgr),
+                    "env_enablement_fn": env_enablement,
+                    "dashboard_description": (
+                        "Zero-trust E2EE relay tunnel (Noise IK + Rust sidecar) for remote Hermes Flux clients."
+                    ),
+                    "docs_url": "https://github.com/heyhongbro/hermes-flux-relay-plugin",
+                    "install_hint": "Run `hermes relay login` or `hermes relay up --auth-key-stdin` to enroll this gateway.",
+                    "platform_hint": (
+                        "Hermes Flux Relay is a transparent E2EE tunnel transport carrying JSON-RPC/WS "
+                        "traffic to remote Hermes Flux clients."
+                    ),
+                    "emoji": "🔐",
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            if is_plugin_host_unsupported_error(exc):
+                msg = format_host_isolation_remediation()
+                _logger.error("Refusing plugin registration in host isolation mode: %s", msg)
+                raise PluginHostIsolationError(msg) from exc
+            raise
+    elif is_running_in_plugin_host():
+        msg = format_host_isolation_remediation()
+        _logger.error("Refusing plugin registration in host isolation mode (env preflight): %s", msg)
+        raise PluginHostIsolationError(msg)
+
     if hasattr(registry, "register_cli_command"):
         registry.register_cli_command(
             name="relay",

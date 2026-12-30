@@ -1,0 +1,3071 @@
+"""Stage 1C tests (PY-1C-01..PY-1C-23): gated local trusted discovery, file trust, OS sockets & DT-ID."""
+
+from __future__ import annotations
+
+import errno
+import io
+import json
+import math
+import os
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import hermes_flux_relay
+from hermes_flux_relay import SidecarLifecycleManager, _read_pid_from_file
+from hermes_flux_relay.cli import run_cli
+from hermes_flux_relay.enrollment import (
+    EnrollmentError,
+    enroll_with_pre_auth_key,
+    get_enrollment_status,
+)
+from hermes_flux_relay import state as state_mod
+from hermes_flux_relay.state import (
+    GatewayDiscoveryError,
+    collect_gateway_candidates,
+    config_path,
+    derive_stable_instance_id,
+    discover_gateway_addr,
+    ensure_gateway_identity,
+    load_config,
+    save_config,
+    validate_loopback_gateway_addr,
+)
+
+
+def _require_state_attr(tc: unittest.TestCase, name: str) -> Any:
+    val = getattr(state_mod, name, None)
+    if val is None:
+        tc.fail(f"hermes_flux_relay.state.{name} missing (Stage 1C required)")
+    return val
+
+
+class _MockOSInspector:
+    """Deterministic OS inspector for unit-testing birth, pidns, UID/SID & socket snapshots."""
+
+    def __init__(
+        self,
+        *,
+        listeners_seq: Optional[List[Optional[List[Any]]]] = None,
+        processes: Optional[Dict[int, Any]] = None,
+        uid: Optional[int] = 1000,
+        owner_sid: Optional[str] = "S-1-5-21-1000",
+    ) -> None:
+        self._listeners_seq = list(listeners_seq) if listeners_seq is not None else [[]]
+        self._idx = 0
+        self.processes = dict(processes or {})
+        self._uid = uid
+        self._owner_sid = owner_sid
+        self.collect_calls = 0
+
+    def current_uid(self) -> Optional[int]:
+        return self._uid
+
+    def current_owner_sid(self) -> Optional[str]:
+        return self._owner_sid
+
+    def collect_listeners(self) -> Optional[List[Any]]:
+        self.collect_calls += 1
+        if not self._listeners_seq:
+            return []
+        cur = self._listeners_seq[min(self._idx, len(self._listeners_seq) - 1)]
+        if self._idx + 1 < len(self._listeners_seq):
+            self._idx += 1
+        return list(cur) if cur is not None else None
+
+    def inspect_process(self, pid: int) -> Any:
+        live_cls = state_mod.LiveProcessInfo
+        return self.processes.get(pid, live_cls(pid=pid, alive=False))
+
+
+def _make_fake_posix_ops(
+    files: Dict[Tuple[str, ...], Dict[str, Any]],
+    *,
+    root_path: str = "/real/hermes",
+    euid: int = 1000,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Build deterministic POSIX open/fstat/read/close ops with fd-leak tracking."""
+    tracker: Dict[str, Any] = {"opened": [], "closed": []}
+    next_fd = {"n": 100}
+    fd_map: Dict[int, Tuple[str, ...]] = {}
+    fd_pos: Dict[int, int] = {}
+
+    def _stat_obj(meta: Dict[str, Any]) -> Any:
+        return types.SimpleNamespace(
+            st_mode=meta["mode"],
+            st_uid=meta.get("uid", euid),
+            st_dev=meta.get("dev", 1),
+            st_ino=meta.get("ino", 1),
+            st_size=len(meta.get("data", b"")),
+        )
+
+    def _open(path: str, flags: int, dir_fd: Optional[int] = None) -> int:
+        if dir_fd is None:
+            key: Tuple[str, ...] = ()
+        else:
+            key = fd_map[dir_fd] + (str(path),)
+        if key not in files:
+            raise FileNotFoundError(errno.ENOENT, "No such file", path)
+        meta = files[key]
+        if meta.get("raise_errno") is not None:
+            raise OSError(meta["raise_errno"], "injected error", path)
+        if meta.get("is_symlink") and (flags & 0x20000):
+            raise OSError(errno.ELOOP, "symlink", path)
+        next_fd["n"] += 1
+        fd = next_fd["n"]
+        fd_map[fd] = key
+        fd_pos[fd] = 0
+        tracker["opened"].append(fd)
+        return fd
+
+    def _fstat(fd: int) -> Any:
+        return _stat_obj(files[fd_map[fd]])
+
+    def _stat(p: Path) -> Any:
+        s = str(p).replace("\\", "/")
+        for key, meta in files.items():
+            if meta.get("logical_match") == s:
+                return _stat_obj(meta)
+        # Default match last dir entry
+        for key, meta in sorted(files.items(), key=lambda kv: len(kv[0]), reverse=True):
+            if stat.S_ISDIR(meta["mode"]):
+                return _stat_obj(meta)
+        raise FileNotFoundError(s)
+
+    def _read(fd: int, n: int) -> bytes:
+        data = files[fd_map[fd]].get("data", b"")
+        pos = fd_pos[fd]
+        chunk = data[pos : pos + n]
+        fd_pos[fd] = pos + len(chunk)
+        return chunk
+
+    def _close(fd: int) -> None:
+        tracker["closed"].append(fd)
+        fd_map.pop(fd, None)
+
+    ops = {
+        "open": _open,
+        "fstat": _fstat,
+        "stat": _stat,
+        "read": _read,
+        "close": _close,
+        "geteuid": lambda: euid,
+        "resolve": lambda _p: Path(root_path),
+        "O_DIRECTORY": 0x10000,
+        "O_NOFOLLOW": 0x20000,
+        "O_NONBLOCK": 0x40000,
+    }
+    return ops, tracker
+
+
+def _make_fake_win_ops(
+    entries: Dict[str, Dict[str, Any]],
+    *,
+    user_sid: str = "S-1-5-21-1000",
+    root_resolve: Optional[Callable[[Path], Path]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Build deterministic Win32 handle/ACL ops tracking exact CloseHandle & LocalFree calls."""
+    invalid_h = int(state_mod._WIN_INVALID_HANDLE_VALUE)
+    tracker: Dict[str, Any] = {
+        "valid_handles_opened": [],
+        "closed_handles": [],
+        "sd_allocated": [],
+        "sd_freed": [],
+        "parent_id_checks": 0,
+    }
+    next_h = {"n": 500}
+    next_sd = {"n": 9000}
+    handle_map: Dict[int, Dict[str, Any]] = {}
+    open_counts: Dict[str, int] = {}
+
+    def _norm(p: str) -> str:
+        return str(p).replace("/", "\\").rstrip("\\").lower()
+
+    norm_entries = {_norm(k): v for k, v in entries.items()}
+
+    def _create_file(path: str, is_dir: bool, open_reparse: bool) -> Tuple[int, int]:  # noqa: ARG001
+        nk = _norm(path)
+        open_counts[nk] = open_counts.get(nk, 0) + 1
+        call_idx = open_counts[nk]
+        if nk not in norm_entries:
+            return (invalid_h, 2)
+        meta = norm_entries[nk]
+        if meta.get("fail_open_err") is not None:
+            return (invalid_h, int(meta["fail_open_err"]))
+        next_h["n"] += 1
+        h = next_h["n"]
+        # Support mutating parent identity on second open (swap attack simulation)
+        inst_meta = dict(meta)
+        if call_idx >= 2 and "identity_on_recheck" in meta:
+            inst_meta["identity"] = meta["identity_on_recheck"]
+            tracker["parent_id_checks"] += 1
+        elif call_idx >= 2:
+            tracker["parent_id_checks"] += 1
+        handle_map[h] = inst_meta
+        tracker["valid_handles_opened"].append(h)
+        return (h, 0)
+
+    def _get_file_info(h: int) -> Optional[Dict[str, Any]]:
+        meta = handle_map.get(h)
+        if not meta or meta.get("fail_info"):
+            return None
+        return {
+            "attributes": int(meta.get("attributes", 0x10 if meta.get("is_dir") else 0x80)),
+            "identity": tuple(meta["identity"]),
+            "size": len(meta.get("data", b"")),
+        }
+
+    def _get_security_info(h: int) -> Tuple[int, Optional[str], Optional[List[Tuple[int, str, int]]], int]:
+        meta = handle_map[h]
+        if meta.get("fail_sec_rc") is not None:
+            return (int(meta["fail_sec_rc"]), None, None, 0)
+        next_sd["n"] += 1
+        sd_ptr = next_sd["n"]
+        tracker["sd_allocated"].append(sd_ptr)
+        owner = meta.get("owner_sid", user_sid)
+        dacl = meta.get(
+            "dacl",
+            [
+                (0, user_sid, 0x001F01FF),
+                (0, "S-1-5-18", 0x001F01FF),
+                (0, "S-1-5-32-544", 0x001F01FF),
+            ],
+        )
+        return (0, owner, dacl, sd_ptr)
+
+    def _read_handle(h: int, max_read: int) -> bytes:
+        meta = handle_map[h]
+        if meta.get("fail_read"):
+            raise OSError("injected read failure")
+        return bytes(meta.get("data", b""))[:max_read]
+
+    def _close_handle(h: int) -> bool:
+        tracker["closed_handles"].append(h)
+        handle_map.pop(h, None)
+        return True
+
+    def _local_free(ptr: int) -> None:
+        tracker["sd_freed"].append(ptr)
+
+    ops = {
+        "create_file": _create_file,
+        "get_file_info": _get_file_info,
+        "get_security_info": _get_security_info,
+        "read_handle": _read_handle,
+        "close_handle": _close_handle,
+        "local_free": _local_free,
+        "current_user_sid": lambda: user_sid,
+        "resolve_root": root_resolve or (lambda p: p),
+    }
+    return ops, tracker
+
+
+class Stage1CGatedGatewayDiscoveryTests(unittest.TestCase):
+    # PY-1C-01: Explicit/env override & exact canonical loopback
+    def test_py_1c_01_explicit_env_override_and_exact_canonical_loopback(self) -> None:
+        probes: List[str] = []
+
+        def _fail_probe(addr: str) -> None:
+            probes.append(addr)
+            return None
+
+        for valid in ("127.0.0.1:1", "127.0.0.1:18712", "127.0.0.1:65535", "[::1]:1", "[::1]:65535"):
+            self.assertEqual(validate_loopback_gateway_addr(valid), valid)
+            self.assertEqual(
+                discover_gateway_addr(
+                    explicit_addr=valid,
+                    env={"HERMES_GATEWAY_ADDR": "127.0.0.1:9999"},
+                    probe_status_fn=_fail_probe,
+                ),
+                valid,
+            )
+        self.assertEqual(probes, [])
+
+        # Env override wins when explicit_addr is None
+        self.assertEqual(
+            discover_gateway_addr(
+                explicit_addr=None,
+                env={"HERMES_GATEWAY_ADDR": "127.0.0.1:18707"},
+                probe_status_fn=_fail_probe,
+            ),
+            "127.0.0.1:18707",
+        )
+        self.assertEqual(probes, [])
+
+        # Invalid addresses MUST raise ValueError (including 127.0.0.2, :0, :65536, wildcards, blank)
+        for bad in (
+            "127.0.0.1:0",
+            "[::1]:0",
+            "127.0.0.1:65536",
+            "127.0.0.2:9119",
+            "0.0.0.0:9119",
+            "[::]:9119",
+            "localhost:9119",
+            "10.0.0.1:9119",
+            "",
+            "   ",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
+                validate_loopback_gateway_addr(bad)
+
+        # Blank non-None explicit_addr must raise ValueError instead of falling through to discovery
+        with self.assertRaises(ValueError):
+            discover_gateway_addr(explicit_addr="   ", env={}, probe_status_fn=_fail_probe)
+
+    # PY-1C-02: Status validation, gated & ungated standalone serve/dashboard, isolated exclusion vs matching_id_stopped
+    def test_py_1c_02_status_validation_standalone_webapp_and_diagnostics(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "hermes"
+            home.mkdir()
+            if os.name != "nt":
+                os.chmod(home, 0o700)
+            (home / "install_id").write_text("install_standalone_0001\n", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(home / "install_id", 0o600)
+
+            # (a) PID-less IPv4 wildcard 0.0.0.0:18789 ledger hint regression
+            (home / "spawn-ledger.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "purpose": "serve",
+                            "host": "0.0.0.0",
+                            "port": 18789,
+                            "hermes_home": str(home),
+                            "registered_at": 200.0,
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            cands = collect_gateway_candidates(hermes_home=home, env={}, proc_root=Path(td) / "noproc")
+            self.assertEqual(cands[0], "127.0.0.1:18789")
+            res_match = disc_ev(
+                hermes_home=home,
+                env={},
+                proc_root=Path(td) / "noproc",
+                probe_status_fn=lambda a: {"install_id": "install_standalone_0001", "gateway_running": True}
+                if a == "127.0.0.1:18789"
+                else None,
+            )
+            self.assertEqual(res_match.addr, "127.0.0.1:18789")
+
+            # (b) Standalone serve/dashboard Webapp with gateway_running: false + matching install_id (NO messaging daemon)
+            live_pid = 4242
+            boot_id = "boot-uuid-1"
+            (home / "spawn-ledger.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "pid": live_pid,
+                            "purpose": "serve",
+                            "host": "127.0.0.1",
+                            "port": 18725,
+                            "hermes_home": str(home),
+                            "boot_start": 123.45,
+                            "boot_id": boot_id,
+                            "create_time": 1700000000.0,
+                            "isolated": False,
+                            "registered_at": 300.0,
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            inspector = _MockOSInspector(
+                listeners_seq=[
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18725", 18725, live_pid, "socket:[1001]")],
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18725", 18725, live_pid, "socket:[1001]")],
+                ],
+                processes={
+                    live_pid: lp_cls(
+                        pid=live_pid,
+                        alive=True,
+                        state="S",
+                        argv=("python3", "-m", "hermes_cli", "serve"),
+                        uid=1000,
+                        pidns="4026532534",
+                        self_pidns="4026532534",
+                        boot_id=boot_id,
+                        start_ticks=12345,
+                        clk_tck=100,
+                        create_time=1700000000.0,
+                    )
+                },
+            )
+            # (b1) Ordinary gated A (gateway_running=False) AND (b2) Ungated standalone Webapp (auth_required=False, gateway_running=False)
+            for auth_flag in (True, False):
+                inspector._idx = 0
+                res_sa = disc_ev(
+                    hermes_home=home,
+                    env={},
+                    proc_root=Path(td) / "noproc",
+                    os_inspector=inspector,
+                    platform_name="linux",
+                    posix_ops=None,
+                    probe_status_fn=lambda a, af=auth_flag: {
+                        "install_id": "install_standalone_0001",
+                        "auth_required": af,
+                        "gateway_running": False,
+                    }
+                    if a == "127.0.0.1:18725"
+                    else None,
+                    win_ops=None,
+                ) if sys.platform.startswith("linux") else disc_ev(
+                    hermes_home=home,
+                    env={},
+                    proc_root=Path(td) / "noproc",
+                    os_inspector=_MockOSInspector(
+                        listeners_seq=[
+                            [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18725", 18725, live_pid, "socket:[1001]")],
+                            [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18725", 18725, live_pid, "socket:[1001]")],
+                        ],
+                        processes={
+                            live_pid: lp_cls(
+                                pid=live_pid,
+                                alive=True,
+                                argv=("hermes", "serve"),
+                                owner_sid=state_mod._read_win32_process_owner_sid(os.getpid()) if os.name == "nt" else "S-1-5-21-1000",
+                                boot_id=boot_id,
+                                start_ticks=12345,
+                                clk_tck=100,
+                                create_time=1700000000.0,
+                            )
+                        },
+                        owner_sid=state_mod._read_win32_process_owner_sid(os.getpid()) if os.name == "nt" else "S-1-5-21-1000",
+                    ),
+                    probe_status_fn=lambda a, af=auth_flag: {
+                        "install_id": "install_standalone_0001",
+                        "auth_required": af,
+                        "gateway_running": False,
+                    }
+                    if a == "127.0.0.1:18725"
+                    else None,
+                )
+                self.assertEqual(res_sa.addr, "127.0.0.1:18725")
+                self.assertEqual(res_sa.method, "standalone_webapp_verified")
+
+            # (b3) Isolated standalone A: excluded when allow_isolated=False (exact 0 probes, DISCOVERY_ISOLATED_EXCLUDED, NEVER matching_id_stopped!),
+            #      succeeds when allow_isolated=True!
+            (home / "spawn-ledger.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "pid": live_pid,
+                            "purpose": "serve",
+                            "host": "127.0.0.1",
+                            "port": 18725,
+                            "hermes_home": str(home),
+                            "boot_start": 123.45,
+                            "boot_id": boot_id,
+                            "create_time": 1700000000.0,
+                            "isolated": True,
+                            "registered_at": 300.0,
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            probed_iso: List[str] = []
+            with self.assertRaises(GatewayDiscoveryError) as iso_ctx:
+                disc_ev(
+                    hermes_home=home,
+                    env={},
+                    proc_root=Path(td) / "noproc",
+                    include_default_hint=False,
+                    probe_status_fn=lambda a: (probed_iso.append(a), None)[1],
+                )
+            self.assertEqual(iso_ctx.exception.code, "DISCOVERY_ISOLATED_EXCLUDED")
+            self.assertNotEqual(iso_ctx.exception.code, "matching_id_stopped")
+            self.assertEqual(probed_iso, [])
+
+            # Opted-in allow_isolated=True succeeds
+            cur_sid = state_mod._read_win32_process_owner_sid(os.getpid()) if os.name == "nt" else "S-1-5-21-1000"
+            cur_uid = os.geteuid() if hasattr(os, "geteuid") else 1000
+            iso_insp = _MockOSInspector(
+                listeners_seq=[
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18725", 18725, live_pid, "socket:[1001]")],
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18725", 18725, live_pid, "socket:[1001]")],
+                ],
+                processes={
+                    live_pid: lp_cls(
+                        pid=live_pid,
+                        alive=True,
+                        state="S",
+                        argv=("hermes", "serve", "--isolated"),
+                        uid=cur_uid,
+                        owner_sid=cur_sid,
+                        pidns="4026532534",
+                        self_pidns="4026532534",
+                        boot_id=boot_id,
+                        start_ticks=12345,
+                        clk_tck=100,
+                        create_time=1700000000.0,
+                    )
+                },
+                uid=cur_uid,
+                owner_sid=cur_sid,
+            )
+            res_iso_ok = disc_ev(
+                hermes_home=home,
+                env={},
+                allow_isolated=True,
+                proc_root=Path(td) / "noproc",
+                os_inspector=iso_insp,
+                probe_status_fn=lambda a: {
+                    "install_id": "install_standalone_0001",
+                    "auth_required": True,
+                    "gateway_running": False,
+                }
+                if a == "127.0.0.1:18725"
+                else None,
+            )
+            self.assertEqual(res_iso_ok.addr, "127.0.0.1:18725")
+            self.assertEqual(res_iso_ok.method, "standalone_webapp_verified")
+
+            # (c) Eligible probed endpoint with matching ID + gateway_running=False and NO standalone proof -> matching_id_stopped
+            (home / "spawn-ledger.json").unlink()
+            with self.assertRaises(GatewayDiscoveryError) as stop_ctx:
+                disc_ev(
+                    hermes_home=home,
+                    env={},
+                    proc_root=Path(td) / "noproc",
+                    extra_hints=["127.0.0.1:18725"],
+                    os_inspector=_MockOSInspector(listeners_seq=[[], []]),
+                    probe_status_fn=lambda a: {
+                        "install_id": "install_standalone_0001",
+                        "gateway_running": False,
+                    }
+                    if a == "127.0.0.1:18725"
+                    else ({"gateway_running": True} if a == "127.0.0.1:9119" else None),
+                )
+            self.assertEqual(stop_ctx.exception.code, "matching_id_stopped")
+
+            # (d) Duplicate matching expected_id across 2 endpoints fails closed
+            with self.assertRaises(GatewayDiscoveryError) as dup_ctx:
+                disc_ev(
+                    hermes_home=home,
+                    env={},
+                    proc_root=Path(td) / "noproc",
+                    extra_hints=["127.0.0.1:18725", "127.0.0.1:18726"],
+                    probe_status_fn=lambda a: {"install_id": "install_standalone_0001", "gateway_running": True}
+                    if a in ("127.0.0.1:18725", "127.0.0.1:18726")
+                    else None,
+                )
+            self.assertEqual(dup_ctx.exception.code, "DISCOVERY_DUPLICATE_MATCH")
+
+            # (e) Rejected payloads (version-only, {}, malformed install_id, wrong types, ungated false w/o expected_id)
+            (home / "install_id").unlink()
+            for bad_payload in (
+                {"version": "1.0"},
+                {},
+                {"install_id": "short"},
+                {"auth_required": "yes"},
+                {"gateway_running": "true"},
+                {"gateway_running": False},
+            ):
+                with self.assertRaises(GatewayDiscoveryError, msg=f"expected rejection for {bad_payload!r}"):
+                    disc_ev(
+                        hermes_home=home,
+                        env={},
+                        proc_root=Path(td) / "noproc",
+                        probe_status_fn=lambda a, bp=bad_payload: bp if a == "127.0.0.1:9119" else None,
+                    )
+
+            # (e2) Exact 262_143 / 262_144 ok vs 262_145 B oversized status rejection via real HTTP socket
+            def _serve_status_bytes(status_line: str, body: bytes) -> str:
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(1)
+                port = srv.getsockname()[1]
+
+                def _run() -> None:
+                    try:
+                        conn, _ = srv.accept()
+                        conn.recv(4096)
+                        raw_resp = (
+                            f"HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n"
+                            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+                        ).encode("utf-8") + body
+                        conn.sendall(raw_resp)
+                        conn.close()
+                    finally:
+                        srv.close()
+
+                threading.Thread(target=_run, daemon=True).start()
+                return f"127.0.0.1:{port}"
+
+            prefix = b'{"auth_required":true,"pad":"'
+            suffix = b'"}'
+            for sz, exp_status in ((262_143, "ok"), (262_144, "ok"), (262_145, "malformed")):
+                body_b = prefix + (b"x" * (sz - len(prefix) - len(suffix))) + suffix
+                self.assertEqual(len(body_b), sz)
+                addr_b = _serve_status_bytes("200 OK", body_b)
+                self.assertEqual(state_mod.probe_gateway_status_typed(addr_b).status, exp_status)
+            self.assertEqual(state_mod.probe_gateway_status_typed(_serve_status_bytes("302 Found", b"")).status, "malformed")
+            self.assertEqual(state_mod.probe_gateway_status_typed(_serve_status_bytes("500 Error", b"{}")).status, "malformed")
+
+            # (f) Stopped gated-omission suppresses legacy fallback
+            with self.assertRaises(GatewayDiscoveryError) as gstop_ctx:
+                disc_ev(
+                    hermes_home=home,
+                    env={},
+                    proc_root=Path(td) / "noproc",
+                    extra_hints=["127.0.0.1:18712"],
+                    probe_status_fn=lambda a: {"auth_required": True, "gateway_running": False}
+                    if a == "127.0.0.1:18712"
+                    else ({"gateway_running": True} if a == "127.0.0.1:9119" else None),
+                )
+            self.assertEqual(gstop_ctx.exception.code, "DISCOVERY_UNVERIFIED_GATED")
+
+            # (g) Bounded <=1 reread of install_root/install_id when minted during /api/status
+            def _mint_on_probe(addr: str) -> Optional[Dict[str, Any]]:
+                if addr == "127.0.0.1:9119":
+                    (home / "install_id").write_text("minted_on_status_123456\n", encoding="utf-8")
+                    if os.name != "nt":
+                        os.chmod(home / "install_id", 0o600)
+                    return {"install_id": "minted_on_status_123456", "gateway_running": True}
+                return None
+
+            res_mint = disc_ev(hermes_home=home, env={}, proc_root=Path(td) / "noproc", probe_status_fn=_mint_on_probe)
+            self.assertEqual(res_mint.addr, "127.0.0.1:9119")
+            self.assertEqual(res_mint.method, "install_id_match")
+
+    # PY-1C-03: Independent source 1 (spawn-ledger.json alone: Linux boot & B/C serialized null non-Linux row)
+    def test_py_1c_03_spawn_ledger_linux_boot_and_bc_null_boot_rows(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "hermes"
+            home.mkdir()
+            pid = 5150
+            # (a) Linux boot_id + exact boot_start = ticks / CLK_TCK
+            ledger_linux = json.dumps(
+                [
+                    {
+                        "pid": pid,
+                        "purpose": "serve",
+                        "host": "127.0.0.1",
+                        "port": 18712,
+                        "hermes_home": str(home),
+                        "boot_start": 456.78,
+                        "boot_id": "boot-abc-123",
+                        "create_time": 1700000000.0,
+                        "registered_at": 1700000010.0,
+                    }
+                ]
+            ).encode("utf-8")
+            posix_ops, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": str(home).replace("\\", "/")},
+                    ("spawn-ledger.json",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": ledger_linux},
+                },
+                root_path=str(home),
+            )
+            insp_linux = _MockOSInspector(
+                listeners_seq=[
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, pid, "socket:[777]")],
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, pid, "socket:[777]")],
+                ],
+                processes={
+                    pid: lp_cls(
+                        pid=pid,
+                        alive=True,
+                        state="S",
+                        argv=("hermes", "serve"),
+                        uid=1000,
+                        pidns="4026532534",
+                        self_pidns="4026532534",
+                        boot_id="boot-abc-123",
+                        start_ticks=45678,
+                        clk_tck=100,
+                        create_time=1700000000.0,
+                    )
+                },
+            )
+            res_l = disc_ev(
+                hermes_home=home,
+                env={},
+                platform_name="linux",
+                posix_ops=posix_ops,
+                os_inspector=insp_linux,
+                proc_root=Path(td) / "noproc",
+                probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18712" else None,
+            )
+            self.assertEqual(res_l.addr, "127.0.0.1:18712")
+            self.assertEqual(res_l.method, "gated_local_verified")
+            self.assertEqual(res_l.proof_source, "spawn-ledger")
+
+            # (b) Literal B/C serialized non-Linux row (boot_start=None, boot_id=None -> epoch path)
+            ledger_bc_null = json.dumps(
+                [
+                    {
+                        "pid": pid,
+                        "purpose": "serve",
+                        "host": "127.0.0.1",
+                        "port": 18712,
+                        "hermes_home": str(home),
+                        "boot_start": None,
+                        "boot_id": None,
+                        "create_time": 1700000000.5,
+                        "registered_at": 1700000010.0,
+                    }
+                ]
+            ).encode("utf-8")
+            win_ops, _ = _make_fake_win_ops(
+                {
+                    str(home): {"is_dir": True, "identity": (1, 0, 1)},
+                    str(home / "spawn-ledger.json"): {"is_dir": False, "identity": (1, 0, 2), "data": ledger_bc_null},
+                },
+                user_sid="S-1-5-21-1000",
+            )
+            insp_win = _MockOSInspector(
+                listeners_seq=[
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, pid, None)],
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, pid, None)],
+                ],
+                processes={
+                    pid: lp_cls(
+                        pid=pid,
+                        alive=True,
+                        argv=("hermes.exe", "serve"),
+                        owner_sid="S-1-5-21-1000",
+                        create_time=1700000001.0,
+                    )
+                },
+                owner_sid="S-1-5-21-1000",
+            )
+            res_w = disc_ev(
+                hermes_home=home,
+                env={},
+                platform_name="win32",
+                win_ops=win_ops,
+                os_inspector=insp_win,
+                proc_root=Path(td) / "noproc",
+                probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18712" else None,
+            )
+            self.assertEqual(res_w.addr, "127.0.0.1:18712")
+            self.assertEqual(res_w.method, "gated_local_verified")
+            self.assertEqual(res_w.proof_source, "spawn-ledger")
+
+    # PY-1C-04: Independent PID-only source 2 (gateway.pid alone & port-less gateway ledger — Phase A OS port join)
+    def test_py_1c_04_gateway_pid_and_portless_ledger_phase_a_os_join(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "hermes"
+            home.mkdir()
+            pid = 6160
+            gpid_bytes = json.dumps(
+                {
+                    "pid": pid,
+                    "kind": "hermes-gateway",
+                    "hermes_home": str(home),
+                    "pidns": "4026532534",
+                    "start_time": 98765,
+                }
+            ).encode("utf-8")
+            posix_ops, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": str(home).replace("\\", "/")},
+                    ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": gpid_bytes},
+                },
+                root_path=str(home),
+            )
+            for fam, bind, canon in (
+                ("ipv4", "127.0.0.1", "127.0.0.1:24707"),
+                ("ipv4", "0.0.0.0", "127.0.0.1:24707"),
+                ("ipv6", "::1", "[::1]:24707"),
+            ):
+                insp = _MockOSInspector(
+                    listeners_seq=[
+                        [ls_cls(fam, bind, canon, 24707, pid, "socket:[9001]")],
+                        [ls_cls(fam, bind, canon, 24707, pid, "socket:[9001]")],
+                    ],
+                    processes={
+                        pid: lp_cls(
+                            pid=pid,
+                            alive=True,
+                            state="S",
+                            argv=("hermes", "gateway", "run"),
+                            uid=1000,
+                            pidns="4026532534",
+                            self_pidns="4026532534",
+                            start_ticks=98765,
+                            clk_tck=100,
+                        )
+                    },
+                )
+                res = disc_ev(
+                    hermes_home=home,
+                    env={},
+                    platform_name="linux",
+                    posix_ops=posix_ops,
+                    os_inspector=insp,
+                    proc_root=Path(td) / "noproc",
+                    probe_status_fn=lambda a, c=canon: {"auth_required": True, "gateway_running": True} if a == c else None,
+                )
+                self.assertEqual(res.addr, canon)
+                self.assertEqual(res.method, "gated_local_verified")
+                self.assertEqual(res.proof_source, "gateway.pid")
+
+            # Also port-less spawn-ledger purpose="gateway" via Phase A OS join
+            ledger_gw = json.dumps(
+                [
+                    {
+                        "pid": pid,
+                        "purpose": "gateway",
+                        "hermes_home": str(home),
+                        "create_time": 1700000000.0,
+                        "boot_start": None,
+                        "boot_id": None,
+                    }
+                ]
+            ).encode("utf-8")
+            win_ops, _ = _make_fake_win_ops(
+                {
+                    str(home): {"is_dir": True, "identity": (1, 0, 1)},
+                    str(home / "spawn-ledger.json"): {"is_dir": False, "identity": (1, 0, 2), "data": ledger_gw},
+                },
+            )
+            insp_w = _MockOSInspector(
+                listeners_seq=[
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:24708", 24708, pid, None)],
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:24708", 24708, pid, None)],
+                ],
+                processes={
+                    pid: lp_cls(pid=pid, alive=True, argv=("hermes.exe", "gateway", "run"), owner_sid="S-1-5-21-1000", create_time=1700000000.2)
+                },
+            )
+            res_gw = disc_ev(
+                hermes_home=home,
+                env={},
+                platform_name="win32",
+                win_ops=win_ops,
+                os_inspector=insp_w,
+                proc_root=Path(td) / "noproc",
+                probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:24708" else None,
+            )
+            self.assertEqual(res_gw.addr, "127.0.0.1:24708")
+            self.assertEqual(res_gw.proof_source, "spawn-ledger")
+
+    # PY-1C-05: Independent source 3 (gateway_state.json fresh <=120s), raw .., multi-profile/alias/multiplexer
+    def test_py_1c_05_gateway_state_pardir_profiles_alias_and_multiplexer(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        decomp_fn = _require_state_attr(self, "decompose_hermes_home_layout")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        # (a) Layout decomposition: native & custom named home, permitted root alias, ordinary POSIX .., Windows lexical .., unsupported nested
+        d1, e1 = decomp_fn(Path("/custom/profiles/work"), platform_name="linux")
+        self.assertIsNone(e1)
+        self.assertEqual((d1.anchor_root, d1.profile_rel_parts, d1.profile_name), (Path("/custom"), ("profiles", "work"), "work"))
+
+        # Ordinary non-symlink POSIX '..' succeeds
+        d2, e2 = decomp_fn(
+            Path("/custom/profiles/real_dir/../work"),
+            platform_name="linux",
+            lstat_fn=lambda _p: types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o700),
+        )
+        self.assertIsNone(e2)
+        self.assertEqual(d2.profile_rel_parts, ("profiles", "work"))
+
+        # Windows lexical '..' collapses cleanly
+        d3, e3 = decomp_fn("C:\\Users\\me\\.hermes\\profiles\\sub\\..\\work", platform_name="win32")
+        self.assertIsNone(e3)
+        self.assertEqual(d3.profile_rel_parts, ("profiles", "work"))
+
+        # Unsupported nested layout <root>/profiles/a/b rejected explicitly
+        d_bad, e_bad = decomp_fn(Path("/custom/profiles/a/b"), platform_name="linux")
+        self.assertIsNone(d_bad)
+        self.assertEqual(e_bad, "unsupported_profile_layout")
+
+        # (b) Permitted root alias + URL-less fresh gateway_state.json + multiplexer served_profiles
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "real_hermes"
+            prof = root / "profiles" / "work"
+            prof.mkdir(parents=True)
+            pid = 7070
+            now_ts = 1700000100.0
+            gst_bytes = json.dumps(
+                {
+                    "pid": pid,
+                    "start_time": 55555,
+                    "pidns": "4026532534",
+                    "updated_at": now_ts - 30.0,
+                    "served_profiles": ["work"],
+                }
+            ).encode("utf-8")
+            # Default launch home serves named profile 'work' via multiplexer gateway_state.json
+            posix_ops, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": str(root).replace("\\", "/")},
+                    ("profiles",): {"mode": stat.S_IFDIR | 0o700, "ino": 2},
+                    ("profiles", "work"): {"mode": stat.S_IFDIR | 0o700, "ino": 3, "logical_match": str(prof).replace("\\", "/")},
+                    ("gateway_state.json",): {"mode": stat.S_IFREG | 0o600, "ino": 4, "data": gst_bytes},
+                },
+                root_path=str(root),
+            )
+            insp = _MockOSInspector(
+                listeners_seq=[
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:25100", 25100, pid, "socket:[555]")],
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:25100", 25100, pid, "socket:[555]")],
+                ],
+                processes={
+                    pid: lp_cls(
+                        pid=pid,
+                        alive=True,
+                        state="S",
+                        argv=("hermes", "gateway", "run"),
+                        uid=1000,
+                        pidns="4026532534",
+                        self_pidns="4026532534",
+                        start_ticks=55555,
+                        clk_tck=100,
+                    )
+                },
+            )
+            res = disc_ev(
+                hermes_home=prof,
+                env={},
+                now=now_ts,
+                platform_name="linux",
+                posix_ops=posix_ops,
+                os_inspector=insp,
+                proc_root=Path(td) / "noproc",
+                probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:25100" else None,
+            )
+            self.assertEqual(res.addr, "127.0.0.1:25100")
+            self.assertEqual(res.proof_source, "gateway_state")
+
+    # PY-1C-06: Independent PID-only source 4 (.webapp-isolated-owner.json alone) + webapp config hint-only
+    def test_py_1c_06_webapp_isolated_owner_phase_a_join_and_config_hint_only(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "hermes"
+            home.mkdir()
+            pid = 8080
+            iso_bytes = json.dumps({"pid": pid, "ct": 77777}).encode("utf-8")
+            posix_ops, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": str(home).replace("\\", "/")},
+                    (".webapp-isolated-owner.json",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": iso_bytes},
+                },
+                root_path=str(home),
+            )
+            insp = _MockOSInspector(
+                listeners_seq=[
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:24812", 24812, pid, "socket:[8812]")],
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:24812", 24812, pid, "socket:[8812]")],
+                ],
+                processes={
+                    pid: lp_cls(
+                        pid=pid,
+                        alive=True,
+                        state="S",
+                        argv=("hermes", "gateway", "run"),
+                        uid=1000,
+                        pidns="4026532534",
+                        self_pidns="4026532534",
+                        start_ticks=77777,
+                        clk_tck=100,
+                    )
+                },
+            )
+            res = disc_ev(
+                hermes_home=home,
+                env={},
+                platform_name="linux",
+                posix_ops=posix_ops,
+                os_inspector=insp,
+                proc_root=Path(td) / "noproc",
+                probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:24812" else None,
+            )
+            self.assertEqual(res.addr, "127.0.0.1:24812")
+            self.assertEqual(res.proof_source, "webapp-isolated-owner")
+
+            # webapp config.yaml hint alone is NEVER ownership proof for gated gateway
+            cfg_yaml = b"webapp:\n  enabled: true\n  host: 127.0.0.1\n  port: 24813\n"
+            posix_hint, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": str(home).replace("\\", "/")},
+                    ("config.yaml",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": cfg_yaml},
+                },
+                root_path=str(home),
+            )
+            cands = collect_gateway_candidates(
+                hermes_home=home, env={}, platform_name="linux", posix_ops=posix_hint, proc_root=Path(td) / "noproc"
+            )
+            self.assertIn("127.0.0.1:24813", cands)
+            with self.assertRaises(GatewayDiscoveryError):
+                disc_ev(
+                    hermes_home=home,
+                    env={},
+                    platform_name="linux",
+                    posix_ops=posix_hint,
+                    os_inspector=_MockOSInspector(listeners_seq=[[], []]),
+                    proc_root=Path(td) / "noproc",
+                    probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:24813" else None,
+                )
+
+    # PY-1C-07: Cross-hint isolated propagation & same-PID birth conflicts
+    def test_py_1c_07_cross_hint_isolated_propagation_and_same_pid_conflicts(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "hermes"
+            home.mkdir()
+            # Isolated endpoint duplicated in spawn-ledger, saved_cfg, gateway_state, HERMES_DASHBOARD_PORT, webapp config, AND default 9119!
+            (home / "spawn-ledger.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "pid": 9001,
+                            "purpose": "serve",
+                            "host": "127.0.0.1",
+                            "port": 9119,
+                            "hermes_home": str(home),
+                            "isolated": True,
+                            "create_time": 1700000000.0,
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (home / "gateway_state.json").write_text(
+                json.dumps({"listener_base": "http://127.0.0.1:9119"}),
+                encoding="utf-8",
+            )
+            (home / "config.yaml").write_text("webapp:\n  enabled: true\n  port: 9119\n", encoding="utf-8")
+            proc_root = root / "proc"
+            (proc_root / "9001").mkdir(parents=True)
+            (proc_root / "9001" / "cmdline").write_bytes(b"hermes\x00serve\x00--port\x009119\x00--isolated\x00")
+
+            probed: List[str] = []
+            with self.assertRaises(GatewayDiscoveryError) as ctx:
+                disc_ev(
+                    hermes_home=home,
+                    saved_cfg={"gateway_addr": "127.0.0.1:9119"},
+                    env={"HERMES_DASHBOARD_PORT": "9119"},
+                    proc_root=proc_root,
+                    probe_status_fn=lambda a: (probed.append(a), {"gateway_running": True})[1],
+                )
+            self.assertEqual(ctx.exception.code, "DISCOVERY_ISOLATED_EXCLUDED")
+            self.assertEqual(probed, [])
+
+            # Same-PID conflicting birth records fail closed
+            posix_conf, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": str(home).replace("\\", "/")},
+                    ("gateway.pid",): {
+                        "mode": stat.S_IFREG | 0o600,
+                        "ino": 2,
+                        "data": json.dumps({"pid": 9002, "start_time": 11111}).encode("utf-8"),
+                    },
+                    (".webapp-isolated-owner.json",): {
+                        "mode": stat.S_IFREG | 0o600,
+                        "ino": 3,
+                        "data": json.dumps({"pid": 9002, "ct": 22222}).encode("utf-8"),
+                    },
+                },
+                root_path=str(home),
+            )
+            insp_conf = _MockOSInspector(
+                listeners_seq=[
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 9002, "socket:[1]")],
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 9002, "socket:[1]")],
+                ],
+                processes={
+                    9002: lp_cls(pid=9002, alive=True, state="S", argv=("hermes", "gateway", "run"), uid=1000, pidns="1", self_pidns="1", start_ticks=11111)
+                },
+            )
+            with self.assertRaises(GatewayDiscoveryError):
+                disc_ev(
+                    hermes_home=home,
+                    env={},
+                    platform_name="linux",
+                    posix_ops=posix_conf,
+                    os_inspector=insp_conf,
+                    proc_root=root / "noproc",
+                    probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18712" else None,
+                )
+
+    # PY-1C-08: Symlink/junction/divergent-.. attacks, Windows parent identity check & exact resource tracking
+    def test_py_1c_08_symlink_junction_pardir_identity_and_handle_cleanup(self) -> None:
+        read_trusted = _require_state_attr(self, "read_trusted_local_file")
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+
+        # 1. Divergent POSIX symlink + '..' rejected BEFORE collapse
+        res_div = read_trusted(
+            Path("/root/profiles/link_x/../work"),
+            ("gateway.pid",),
+            platform_name="linux",
+            lstat_fn=lambda p: types.SimpleNamespace(
+                st_mode=(stat.S_IFLNK | 0o777) if p.name == "link_x" else (stat.S_IFDIR | 0o700)
+            ),
+        )
+        self.assertEqual(res_div.status, "unsafe")
+        self.assertEqual(res_div.reason, "ambiguous_pardir_traversal")
+
+        # 2. POSIX linked intermediate `profiles` dir & symlinked leaf rejected + all fds closed
+        posix_sym_dir, tr_dir = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1},
+                ("profiles",): {"mode": stat.S_IFDIR | 0o700, "ino": 2, "is_symlink": True},
+            }
+        )
+        r_sd = read_trusted(Path("/root/profiles/work"), ("gateway.pid",), platform_name="linux", posix_ops=posix_sym_dir)
+        self.assertEqual(r_sd.status, "unsafe")
+        self.assertEqual(sorted(tr_dir["opened"]), sorted(tr_dir["closed"]))
+
+        posix_sym_leaf, tr_leaf = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "is_symlink": True},
+            }
+        )
+        r_sl = read_trusted(Path("/root"), ("gateway.pid",), platform_name="linux", posix_ops=posix_sym_leaf)
+        self.assertEqual(r_sl.status, "unsafe")
+        self.assertEqual(sorted(tr_leaf["opened"]), sorted(tr_leaf["closed"]))
+
+        # 3. Windows named-home junction (reparse point), same-path mutated parent identity, and failed CreateFileW resource tracking
+        # (a) Reparse point on named-home dir -> unsafe + exact 1:1 CloseHandle & LocalFree
+        win_junc, tr_j = _make_fake_win_ops(
+            {
+                "C:\\hermes": {"is_dir": True, "identity": (1, 0, 1)},
+                "C:\\hermes\\profiles": {"is_dir": True, "identity": (1, 0, 2)},
+                "C:\\hermes\\profiles\\work": {"is_dir": True, "attributes": 0x410, "identity": (1, 0, 3)},
+            }
+        )
+        r_wj = read_trusted(Path("C:\\hermes\\profiles\\work"), ("gateway.pid",), platform_name="win32", win_ops=win_junc)
+        self.assertEqual(r_wj.status, "unsafe")
+        self.assertIn("reparse_point", r_wj.reason or "")
+        self.assertEqual(sorted(tr_j["valid_handles_opened"]), sorted(tr_j["closed_handles"]))
+        self.assertEqual(sorted(tr_j["sd_allocated"]), sorted(tr_j["sd_freed"]))
+
+        # (b) Same-path parent identity replacement (mutated volume/file index on recheck) -> unsafe
+        win_swap, tr_sw = _make_fake_win_ops(
+            {
+                "C:\\hermes": {"is_dir": True, "identity": (1, 0, 1), "identity_on_recheck": (1, 0, 999)},
+                "C:\\hermes\\gateway.pid": {"is_dir": False, "identity": (1, 0, 2), "data": b'{"pid":1}'},
+            }
+        )
+        r_sw = read_trusted(Path("C:\\hermes"), ("gateway.pid",), platform_name="win32", win_ops=win_swap)
+        self.assertEqual(r_sw.status, "unsafe")
+        self.assertIn("parent_identity_changed", r_sw.reason or "")
+        self.assertGreaterEqual(tr_sw["parent_id_checks"], 1)
+        self.assertEqual(sorted(tr_sw["valid_handles_opened"]), sorted(tr_sw["closed_handles"]))
+        self.assertEqual(sorted(tr_sw["sd_allocated"]), sorted(tr_sw["sd_freed"]))
+
+        # (c) Failed CreateFileW returning INVALID_HANDLE_VALUE after earlier handles succeeded -> 0 invalid-handle closes!
+        win_fail, tr_f = _make_fake_win_ops(
+            {
+                "C:\\hermes": {"is_dir": True, "identity": (1, 0, 1)},
+                "C:\\hermes\\gateway.pid": {"fail_open_err": 5},  # ERROR_ACCESS_DENIED
+            }
+        )
+        r_wf = read_trusted(Path("C:\\hermes"), ("gateway.pid",), platform_name="win32", win_ops=win_fail)
+        self.assertEqual(r_wf.status, "unsafe")
+        self.assertEqual(sorted(tr_f["valid_handles_opened"]), sorted(tr_f["closed_handles"]))
+        self.assertNotIn(int(state_mod._WIN_INVALID_HANDLE_VALUE), tr_f["closed_handles"])
+        self.assertEqual(sorted(tr_f["sd_allocated"]), sorted(tr_f["sd_freed"]))
+
+        # 4. Shared __init__._read_pid_from_file rejects unsafe source
+        with mock.patch.object(
+            hermes_flux_relay,
+            "read_trusted_local_file",
+            return_value=state_mod.TrustedReadResult("unsafe", reason="leaf_symlink"),
+        ):
+            self.assertIsNone(_read_pid_from_file(Path("/fake/gateway.pid")))
+
+        # 5. Discovery fails closed when only source is unsafe
+        with self.assertRaises(GatewayDiscoveryError):
+            disc_ev(
+                hermes_home=Path("C:\\hermes"),
+                env={},
+                platform_name="win32",
+                win_ops=win_swap,
+                os_inspector=_MockOSInspector(listeners_seq=[[], []]),
+                probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:9119" else None,
+            )
+
+    # PY-1C-09: POSIX/Windows ROOT & parent permissions, FILE_DELETE_CHILD & failed GetSecurityInfo resource tracking
+    def test_py_1c_09_permissions_root_file_delete_child_and_get_security_info_cleanup(self) -> None:
+        read_trusted = _require_state_attr(self, "read_trusted_local_file")
+
+        # (a) POSIX modes: 0o600/0o640/0o644 pass; 0o620/0o602/0o666, unsafe root/parent 0o770/0o777, foreign UID fail
+        for ok_mode in (0o600, 0o640, 0o644):
+            ops, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                    ("install_id",): {"mode": stat.S_IFREG | ok_mode, "ino": 2, "data": b"abcd1234"},
+                }
+            )
+            self.assertEqual(read_trusted(Path("/root"), ("install_id",), platform_name="linux", posix_ops=ops).status, "ok")
+
+        for bad_mode in (0o620, 0o602, 0o666):
+            ops, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                    ("install_id",): {"mode": stat.S_IFREG | bad_mode, "ino": 2, "data": b"abcd1234"},
+                }
+            )
+            self.assertEqual(read_trusted(Path("/root"), ("install_id",), platform_name="linux", posix_ops=ops).status, "unsafe")
+
+        for bad_root_mode in (0o770, 0o777):
+            ops, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | bad_root_mode, "ino": 1, "logical_match": "/root"},
+                    ("install_id",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": b"abcd1234"},
+                }
+            )
+            self.assertEqual(read_trusted(Path("/root"), ("install_id",), platform_name="linux", posix_ops=ops).status, "unsafe")
+
+        # Foreign UID rejected (including privileged uid==0 vs owner)
+        ops_uid, _ = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "uid": 2000, "logical_match": "/root"},
+                ("install_id",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "uid": 2000, "data": b"abcd1234"},
+            },
+            euid=0,
+        )
+        self.assertEqual(read_trusted(Path("/root"), ("install_id",), platform_name="linux", posix_ops=ops_uid).status, "unsafe")
+
+        # (b1) Windows normal inherited {user, SYSTEM, Administrators} profile passes
+        win_ok, tr_ok = _make_fake_win_ops(
+            {
+                "C:\\hermes": {"is_dir": True, "identity": (1, 0, 1)},
+                "C:\\hermes\\profiles": {"is_dir": True, "identity": (1, 0, 2)},
+                "C:\\hermes\\profiles\\work": {"is_dir": True, "identity": (1, 0, 3)},
+                "C:\\hermes\\profiles\\work\\gateway.pid": {"is_dir": False, "identity": (1, 0, 4), "data": b'{"pid":1}'},
+            }
+        )
+        r_ok = read_trusted(Path("C:\\hermes\\profiles\\work"), ("gateway.pid",), platform_name="win32", win_ops=win_ok)
+        self.assertEqual(r_ok.status, "ok")
+        self.assertEqual(sorted(tr_ok["valid_handles_opened"]), sorted(tr_ok["closed_handles"]))
+        self.assertEqual(sorted(tr_ok["sd_allocated"]), sorted(tr_ok["sd_freed"]))
+
+        # (b2) Windows unsafe ROOT directly containing leaf (FILE_DELETE_CHILD alone for BUILTIN\Users) rejected BEFORE opening children
+        win_bad_root, tr_br = _make_fake_win_ops(
+            {
+                "C:\\hermes": {
+                    "is_dir": True,
+                    "identity": (1, 0, 1),
+                    "dacl": [(0, "S-1-5-21-1000", 0x001F01FF), (0, "S-1-5-32-545", 0x0040)],  # FILE_DELETE_CHILD alone
+                },
+                "C:\\hermes\\install_id": {"is_dir": False, "identity": (1, 0, 2), "data": b"abcd1234"},
+            }
+        )
+        r_br = read_trusted(Path("C:\\hermes"), ("install_id",), platform_name="win32", win_ops=win_bad_root)
+        self.assertEqual(r_br.status, "unsafe")
+        self.assertIn("file_delete_child", r_br.reason or "")
+        # Only 1 handle (ROOT) was ever opened -> rejected BEFORE opening child leaf!
+        self.assertEqual(len(tr_br["valid_handles_opened"]), 1)
+        self.assertEqual(sorted(tr_br["valid_handles_opened"]), sorted(tr_br["closed_handles"]))
+        self.assertEqual(sorted(tr_br["sd_allocated"]), sorted(tr_br["sd_freed"]))
+
+        # (b3) Windows intermediate parent with FILE_DELETE_CHILD alone rejected
+        win_bad_par, tr_bp = _make_fake_win_ops(
+            {
+                "C:\\hermes": {"is_dir": True, "identity": (1, 0, 1)},
+                "C:\\hermes\\profiles": {
+                    "is_dir": True,
+                    "identity": (1, 0, 2),
+                    "dacl": [(0, "S-1-5-21-1000", 0x001F01FF), (0, "S-1-1-0", 0x0040)],
+                },
+                "C:\\hermes\\profiles\\work": {"is_dir": True, "identity": (1, 0, 3)},
+                "C:\\hermes\\profiles\\work\\gateway.pid": {"is_dir": False, "identity": (1, 0, 4), "data": b"{}"},
+            }
+        )
+        r_bp = read_trusted(Path("C:\\hermes\\profiles\\work"), ("gateway.pid",), platform_name="win32", win_ops=win_bad_par)
+        self.assertEqual(r_bp.status, "unsafe")
+        self.assertIn("file_delete_child", r_bp.reason or "")
+        self.assertEqual(sorted(tr_bp["valid_handles_opened"]), sorted(tr_bp["closed_handles"]))
+        self.assertEqual(sorted(tr_bp["sd_allocated"]), sorted(tr_bp["sd_freed"]))
+
+        # (b4) Injected failed GetSecurityInfo (rc=5, sd_ptr=0) -> 0 LocalFree(0) & 100% earlier resource cleanup!
+        win_sec_fail, tr_sf = _make_fake_win_ops(
+            {
+                "C:\\hermes": {"is_dir": True, "identity": (1, 0, 1)},
+                "C:\\hermes\\gateway.pid": {"is_dir": False, "identity": (1, 0, 2), "fail_sec_rc": 5, "data": b"{}"},
+            }
+        )
+        r_sf = read_trusted(Path("C:\\hermes"), ("gateway.pid",), platform_name="win32", win_ops=win_sec_fail)
+        self.assertEqual(r_sf.status, "unsafe")
+        self.assertNotIn(0, tr_sf["sd_freed"])
+        self.assertEqual(sorted(tr_sf["sd_allocated"]), sorted(tr_sf["sd_freed"]))
+        self.assertEqual(sorted(tr_sf["valid_handles_opened"]), sorted(tr_sf["closed_handles"]))
+
+    # PY-1C-10: Exact file-size 5-point bounds & non-regular files
+    def test_py_1c_10_file_size_five_point_bounds_and_non_regular_files(self) -> None:
+        read_trusted = _require_state_attr(self, "read_trusted_local_file")
+
+        for sz, exp_st in ((0, "ok"), (1, "ok"), (512, "ok"), (1_048_576, "ok"), (1_048_577, "unsafe")):
+            ops, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                    ("f.json",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": b"1" * sz},
+                }
+            )
+            res = read_trusted(Path("/root"), ("f.json",), platform_name="linux", posix_ops=ops)
+            self.assertEqual(res.status, exp_st, f"size={sz}")
+            if exp_st == "unsafe":
+                self.assertEqual(res.reason, "oversized")
+
+        # Directory & FIFO at leaf path rejected cleanly (non-blocking)
+        for non_reg_mode in (stat.S_IFDIR | 0o700, stat.S_IFIFO | 0o600):
+            ops, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                    ("leaf",): {"mode": non_reg_mode, "ino": 2},
+                }
+            )
+            res = read_trusted(Path("/root"), ("leaf",), platform_name="linux", posix_ops=ops)
+            self.assertEqual(res.status, "unsafe")
+            self.assertEqual(res.reason, "leaf_not_regular")
+
+    # PY-1C-11: PID recycling, zombie, bare PID, None birth & oversized PID
+    def test_py_1c_11_pid_recycling_zombie_bare_pid_none_birth_and_oversized_pid(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        valid_pid_fn = _require_state_attr(self, "_is_valid_pid_value")
+        is_hermes_fn = _require_state_attr(self, "_pid_is_hermes_process")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        for bad_pid in (-1, 0, True, False, None, 2**31, 2**63, "123"):
+            self.assertIsNone(valid_pid_fn(bad_pid))
+
+        for bad_argv in (
+            ("nginx", "-g", "daemon off;"),
+            ("python3", "-m", "http.server", "18712"),
+            ("hermes-flux-relay-sidecar",),
+            ("python3", "-m", "unittest", "discover"),
+        ):
+            self.assertFalse(is_hermes_fn(bad_argv))
+
+        # Zombie, dead, bare int gateway.pid, start_time=None, wrong-birth Hermes PID all fail closed
+        for label, gpid_data, live_proc in (
+            ("bare_pid", b"5000\n", lp_cls(pid=5000, alive=True, state="S", argv=("hermes", "gateway", "run"), uid=1000, pidns="1", self_pidns="1", start_ticks=100)),
+            ("none_birth", json.dumps({"pid": 5000, "start_time": None}).encode(), lp_cls(pid=5000, alive=True, state="S", argv=("hermes", "gateway", "run"), uid=1000, pidns="1", self_pidns="1", start_ticks=100)),
+            ("zombie", json.dumps({"pid": 5000, "start_time": 100}).encode(), lp_cls(pid=5000, alive=False, state="Z", argv=("hermes", "gateway", "run"), uid=1000, pidns="1", self_pidns="1", start_ticks=100)),
+            ("recycled_birth", json.dumps({"pid": 5000, "start_time": 100}).encode(), lp_cls(pid=5000, alive=True, state="S", argv=("hermes", "gateway", "run"), uid=1000, pidns="1", self_pidns="1", start_ticks=999)),
+        ):
+            ops, _ = _make_fake_posix_ops(
+                {
+                    (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                    ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": gpid_data},
+                }
+            )
+            insp = _MockOSInspector(
+                listeners_seq=[
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 5000, "socket:[1]")],
+                    [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 5000, "socket:[1]")],
+                ],
+                processes={5000: live_proc},
+            )
+            with self.assertRaises(GatewayDiscoveryError, msg=label):
+                disc_ev(
+                    hermes_home=Path("/root"),
+                    env={},
+                    platform_name="linux",
+                    posix_ops=ops,
+                    os_inspector=insp,
+                    extra_hints=["127.0.0.1:18712"],
+                    probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18712" else None,
+                )
+
+    # PY-1C-12: Typed birth boundaries (skew vs absolute invalid), partial/foreign boot, pidns & unified 0<=age<=120 TTL
+    def test_py_1c_12_typed_birth_boundaries_boot_precedence_pidns_and_ttl(self) -> None:
+        fp_cls = _require_state_attr(self, "ProcessBirthFingerprint")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+        verify_birth = _require_state_attr(self, "verify_process_birth")
+        parse_ledger_birth = _require_state_attr(self, "_parse_ledger_birth")
+        parse_pidns = _require_state_attr(self, "_parse_linux_pidns_link")
+        is_fresh = _require_state_attr(self, "is_gateway_state_fresh")
+
+        base_t = 1_700_000_000.0
+        live = lp_cls(
+            pid=100,
+            alive=True,
+            state="S",
+            boot_id="boot-current",
+            start_ticks=12345,
+            clk_tck=100,
+            create_time=base_t,
+        )
+
+        # (a) Signed ledger_epoch_seconds skew around positive baseline
+        for delta in (0.0, -1.0, 1.0, -1.99, 1.99):
+            self.assertTrue(verify_birth(fp_cls("ledger_epoch_seconds", base_t + delta), live), f"delta={delta}")
+        for delta in (-2.0, 2.0, -2.01, 2.01):
+            self.assertFalse(verify_birth(fp_cls("ledger_epoch_seconds", base_t + delta), live), f"delta={delta}")
+
+        # (b) Absolute invalid recorded births (separate!)
+        for bad_val in (None, 0, 0.0, -1, -1.0, float("nan"), float("inf"), float("-inf"), True, False, "1700000000"):
+            self.assertFalse(verify_birth(fp_cls("ledger_epoch_seconds", bad_val), live), f"bad_val={bad_val!r}")  # type: ignore[arg-type]
+
+        # (c) Exact neighbors for linux_ticks, epoch_centiseconds, ledger_boot_seconds
+        self.assertTrue(verify_birth(fp_cls("linux_ticks", 12345), live))
+        self.assertFalse(verify_birth(fp_cls("linux_ticks", 12344), live))
+        self.assertFalse(verify_birth(fp_cls("linux_ticks", 12346), live))
+
+        cs = round(base_t * 100)
+        self.assertTrue(verify_birth(fp_cls("epoch_centiseconds", cs), live))
+        self.assertFalse(verify_birth(fp_cls("epoch_centiseconds", cs - 1), live))
+        self.assertFalse(verify_birth(fp_cls("epoch_centiseconds", cs + 1), live))
+
+        self.assertTrue(verify_birth(fp_cls("ledger_boot_seconds", 123.45, boot_id="boot-current"), live))
+        self.assertFalse(verify_birth(fp_cls("ledger_boot_seconds", 123.44, boot_id="boot-current"), live))
+        self.assertFalse(verify_birth(fp_cls("ledger_boot_seconds", 123.46, boot_id="boot-current"), live))
+
+        # (d) Foreign boot_id rejected BEFORE epoch fallback; partial/malformed boot claim rejected even with populated create_time
+        self.assertFalse(verify_birth(fp_cls("ledger_epoch_seconds", base_t, boot_id="boot-foreign"), live))
+        b_part1, bad1 = parse_ledger_birth({"boot_id": "boot-current", "boot_start": None, "create_time": base_t})
+        self.assertTrue(bad1 and b_part1 is None)
+        b_part2, bad2 = parse_ledger_birth({"boot_id": None, "boot_start": 123.45, "create_time": base_t})
+        self.assertTrue(bad2 and b_part2 is None)
+        b_both_none, bad_none = parse_ledger_birth({"boot_id": None, "boot_start": None, "create_time": base_t})
+        self.assertFalse(bad_none)
+        self.assertEqual(b_both_none.kind, "ledger_epoch_seconds")
+
+        # (e) Literal pidns parsing
+        self.assertEqual(parse_pidns("pid:[4026532534]"), "4026532534")
+        self.assertIsNone(parse_pidns("pid:[not-a-num]"))
+        self.assertIsNone(parse_pidns(""))
+
+        # (f) Unified relay TTL 0.0 <= age <= 120.0
+        now = 1_700_000_200.0
+        for age in (0.0, 1.0, 60.0, 120.0):
+            self.assertTrue(is_fresh(now - age, now=now), f"age={age}")
+        for age in (-1.0, 120.01, 121.0):
+            self.assertFalse(is_fresh(now - age, now=now), f"age={age}")
+        self.assertFalse(is_fresh(None, now=now))
+        self.assertFalse(is_fresh("not-an-iso-timestamp", now=now))
+        self.assertTrue(is_fresh("2023-11-14T22:15:40Z", now=1_700_000_200.0))
+
+    # PY-1C-13: Owner UID / Windows SID & unprovable OS socket table fail closed
+    def test_py_1c_13_owner_uid_sid_and_unprovable_socket_table_fail_closed(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        ops, _ = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": json.dumps({"pid": 444, "start_time": 100}).encode()},
+            }
+        )
+        # Foreign POSIX UID
+        insp_uid = _MockOSInspector(
+            listeners_seq=[
+                [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 444, "socket:[1]")],
+                [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 444, "socket:[1]")],
+            ],
+            processes={444: lp_cls(pid=444, alive=True, state="S", argv=("hermes", "gateway", "run"), uid=2000, pidns="1", self_pidns="1", start_ticks=100)},
+            uid=1000,
+        )
+        with self.assertRaises(GatewayDiscoveryError):
+            disc_ev(
+                hermes_home=Path("/root"),
+                env={},
+                platform_name="linux",
+                posix_ops=ops,
+                os_inspector=insp_uid,
+                extra_hints=["127.0.0.1:18712"],
+                probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18712" else None,
+            )
+
+        # Unprovable OS listener lookup (returns None)
+        insp_none = _MockOSInspector(listeners_seq=[None, None])
+        with self.assertRaises(GatewayDiscoveryError):
+            disc_ev(
+                hermes_home=Path("/root"),
+                env={},
+                platform_name="linux",
+                posix_ops=ops,
+                os_inspector=insp_none,
+                extra_hints=["127.0.0.1:18712"],
+                probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18712" else None,
+            )
+
+        # Windows mismatched SID
+        win_ops, _ = _make_fake_win_ops(
+            {
+                "C:\\h": {"is_dir": True, "identity": (1, 0, 1)},
+                "C:\\h\\gateway.pid": {"is_dir": False, "identity": (1, 0, 2), "data": json.dumps({"pid": 444, "start_time": 170000000000}).encode()},
+            }
+        )
+        insp_sid = _MockOSInspector(
+            listeners_seq=[
+                [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 444, None)],
+                [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 444, None)],
+            ],
+            processes={444: lp_cls(pid=444, alive=True, argv=("hermes.exe", "gateway", "run"), owner_sid="S-1-5-21-OTHER", create_time=1700000000.0)},
+            owner_sid="S-1-5-21-1000",
+        )
+        with self.assertRaises(GatewayDiscoveryError):
+            disc_ev(
+                hermes_home=Path("C:\\h"),
+                env={},
+                platform_name="win32",
+                win_ops=win_ops,
+                os_inspector=insp_sid,
+                extra_hints=["127.0.0.1:18712"],
+                probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18712" else None,
+            )
+
+    # PY-1C-14: Rogue decoy, competing owner, no IPv6 wildcard promotion & gated-stopped legacy suppression
+    def test_py_1c_14_rogue_decoy_competing_owner_no_ipv6_promotion_and_legacy_suppression(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        ops, _ = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": json.dumps({"pid": 700, "start_time": 100}).encode()},
+            }
+        )
+        live_700 = lp_cls(pid=700, alive=True, state="S", argv=("hermes", "gateway", "run"), uid=1000, pidns="1", self_pidns="1", start_ticks=100)
+
+        # 1. Rogue gated 9119 skipped while verified 18712 wins
+        insp_win = _MockOSInspector(
+            listeners_seq=[
+                [
+                    ls_cls("ipv4", "127.0.0.1", "127.0.0.1:9119", 9119, 999, "socket:[9]"),
+                    ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 700, "socket:[7]"),
+                ],
+                [
+                    ls_cls("ipv4", "127.0.0.1", "127.0.0.1:9119", 9119, 999, "socket:[9]"),
+                    ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 700, "socket:[7]"),
+                ],
+            ],
+            processes={700: live_700},
+        )
+        res = disc_ev(
+            hermes_home=Path("/root"),
+            env={},
+            platform_name="linux",
+            posix_ops=ops,
+            os_inspector=insp_win,
+            probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a in ("127.0.0.1:9119", "127.0.0.1:18712") else None,
+        )
+        self.assertEqual(res.addr, "127.0.0.1:18712")
+
+        # 2. Competing PID holding 127.0.0.1:18712 beside our PID holding 0.0.0.0:18712 fails closed
+        insp_comp = _MockOSInspector(
+            listeners_seq=[
+                [
+                    ls_cls("ipv4", "0.0.0.0", "127.0.0.1:18712", 18712, 700, "socket:[7]"),
+                    ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 888, "socket:[8]"),
+                ],
+                [
+                    ls_cls("ipv4", "0.0.0.0", "127.0.0.1:18712", 18712, 700, "socket:[7]"),
+                    ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 888, "socket:[8]"),
+                ],
+            ],
+            processes={700: live_700},
+        )
+        with self.assertRaises(GatewayDiscoveryError):
+            disc_ev(
+                hermes_home=Path("/root"),
+                env={},
+                platform_name="linux",
+                posix_ops=ops,
+                os_inspector=insp_comp,
+                probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18712" else None,
+            )
+
+        # 3. IPv6 :: listener is NEVER promoted to IPv4 127.0.0.1
+        insp_v6 = _MockOSInspector(
+            listeners_seq=[
+                [ls_cls("ipv6", "::", "[::1]:18712", 18712, 700, "socket:[6]")],
+                [ls_cls("ipv6", "::", "[::1]:18712", 18712, 700, "socket:[6]")],
+            ],
+            processes={700: live_700},
+        )
+        with self.assertRaises(GatewayDiscoveryError):
+            disc_ev(
+                hermes_home=Path("/root"),
+                env={},
+                platform_name="linux",
+                posix_ops=ops,
+                os_inspector=insp_v6,
+                extra_hints=["127.0.0.1:18712"],
+                probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a == "127.0.0.1:18712" else None,
+            )
+
+    # PY-1C-15: Deduplication, OS-joined competitor, reducible flood vs zero-probe cap overflow (31/32/33)
+    def test_py_1c_15_dedup_reducible_flood_and_zero_probe_cap_overflow_31_32_33(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        # (a) Reducible flood of 50 hints with duplicates collapsing to <= 32 succeeds in forward & reversed order
+        unique_31 = [f"127.0.0.1:{20000 + i}" for i in range(31)]
+        flood_50 = unique_31 + unique_31[:19]
+        for order in (flood_50, list(reversed(flood_50))):
+            probed: List[str] = []
+            res = disc_ev(
+                hermes_home=Path("/nonexistent-1c-15"),
+                env={},
+                extra_hints=order,
+                include_default_hint=False,
+                probe_status_fn=lambda a, p=probed: (p.append(a), {"gateway_running": True} if a == unique_31[0] else None)[1],
+            )
+            self.assertEqual(res.addr, unique_31[0])
+            self.assertLessEqual(len(probed), 32)
+
+        # (b) Exact 31 and 32 unique eligible endpoints succeed
+        unique_32 = [f"127.0.0.1:{20000 + i}" for i in range(32)]
+        res32 = disc_ev(
+            hermes_home=Path("/nonexistent-1c-15"),
+            env={},
+            extra_hints=unique_32,
+            include_default_hint=False,
+            probe_status_fn=lambda a: {"gateway_running": True} if a == unique_32[-1] else None,
+        )
+        self.assertEqual(res32.addr, unique_32[-1])
+
+        # (c) 33 unique eligible endpoints (incl. competing match supplied ONLY via Phase A OS PID-join) -> FAIL CLOSED w/ 0 probes!
+        ops, _ = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": json.dumps({"pid": 333, "start_time": 100}).encode()},
+            }
+        )
+        insp33 = _MockOSInspector(
+            listeners_seq=[[ls_cls("ipv4", "127.0.0.1", "127.0.0.1:20999", 20999, 333, "socket:[33]")]],
+            processes={333: lp_cls(pid=333, alive=True, state="S", argv=("hermes", "gateway", "run"), uid=1000, pidns="1", self_pidns="1", start_ticks=100)},
+        )
+        for hints32 in (unique_32, list(reversed(unique_32))):
+            probed_ov: List[str] = []
+            with self.assertRaises(GatewayDiscoveryError) as ov_ctx:
+                disc_ev(
+                    hermes_home=Path("/root"),
+                    env={},
+                    platform_name="linux",
+                    posix_ops=ops,
+                    os_inspector=insp33,
+                    extra_hints=hints32,
+                    include_default_hint=False,
+                    probe_status_fn=lambda a, p=probed_ov: (p.append(a), {"gateway_running": True})[1],
+                )
+            self.assertEqual(ov_ctx.exception.code, "DISCOVERY_CANDIDATE_OVERFLOW")
+            self.assertIn("HERMES_GATEWAY_ADDR", str(ov_ctx.exception))
+            self.assertEqual(probed_ov, [])
+
+    # PY-1C-16: Multi-instance ambiguity & SidecarLifecycleManager default
+    def test_py_1c_16_multi_instance_ambiguity_and_lifecycle_default(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+
+        ops, _ = _make_fake_posix_ops(
+            {
+                (): {"mode": stat.S_IFDIR | 0o700, "ino": 1, "logical_match": "/root"},
+                ("gateway.pid",): {"mode": stat.S_IFREG | 0o600, "ino": 2, "data": json.dumps({"pid": 111, "start_time": 100}).encode()},
+                (".webapp-isolated-owner.json",): {"mode": stat.S_IFREG | 0o600, "ino": 3, "data": json.dumps({"pid": 222, "ct": 200}).encode()},
+            }
+        )
+        insp = _MockOSInspector(
+            listeners_seq=[
+                [
+                    ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18707", 18707, 111, "socket:[1]"),
+                    ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 222, "socket:[2]"),
+                ],
+                [
+                    ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18707", 18707, 111, "socket:[1]"),
+                    ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 222, "socket:[2]"),
+                ],
+            ],
+            processes={
+                111: lp_cls(pid=111, alive=True, state="S", argv=("hermes", "gateway", "run"), uid=1000, pidns="1", self_pidns="1", start_ticks=100),
+                222: lp_cls(pid=222, alive=True, state="S", argv=("hermes", "gateway", "run"), uid=1000, pidns="1", self_pidns="1", start_ticks=200),
+            },
+        )
+        with self.assertRaises(GatewayDiscoveryError) as amb_ctx:
+            disc_ev(
+                hermes_home=Path("/root"),
+                env={},
+                platform_name="linux",
+                posix_ops=ops,
+                os_inspector=insp,
+                probe_status_fn=lambda a: {"auth_required": True, "gateway_running": True} if a in ("127.0.0.1:18707", "127.0.0.1:18712") else None,
+            )
+        self.assertEqual(amb_ctx.exception.code, "DISCOVERY_AMBIGUOUS_GATED")
+        self.assertIn("127.0.0.1:18707", str(amb_ctx.exception))
+        self.assertIn("127.0.0.1:18712", str(amb_ctx.exception))
+        self.assertIn("HERMES_GATEWAY_ADDR", str(amb_ctx.exception))
+
+        # SidecarLifecycleManager preserves L178-179 default when sidecar_bin+instance_id without saved_cfg
+        mgr = SidecarLifecycleManager(watch_interval_sec=0)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_GATEWAY_ADDR", None)
+            self.assertEqual(
+                mgr._resolve_gateway_addr({"sidecar_bin": "/bin/sidecar", "instance_id": "inst_1"}, {}),
+                "127.0.0.1:9119",
+            )
+
+    # PY-1C-17: Linux pure /proc/net/tcp{,6} parser + socket inode identity + same-pidns FD join
+    def test_py_1c_17_linux_proc_net_tcp_parser_and_pidns_fd_join(self) -> None:
+        parse_tcp = _require_state_attr(self, "_parse_proc_net_tcp_text")
+        parse_stat = _require_state_attr(self, "_parse_linux_proc_stat")
+        collect_linux = _require_state_attr(self, "_collect_linux_tcp_listeners")
+
+        # Native little-endian IPv4: 127.0.0.1 = 0100007F, 0.0.0.0 = 00000000, 127.0.0.2 = 0200007F (excluded!)
+        tcp4_sample = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   0: 0100007F:4918 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 10001 1 0\n"
+            "   1: 00000000:4919 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 10002 1 0\n"
+            "   2: 0200007F:491A 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 10003 1 0\n"
+            "   3: 0100007F:491B 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1000        0 10004 1 0\n"
+        )
+        v4 = parse_tcp(tcp4_sample, is_ipv6=False, byteorder="little")
+        self.assertEqual(
+            v4,
+            [
+                ("ipv4", "127.0.0.1", 0x4918, "socket:[10001]"),
+                ("ipv4", "0.0.0.0", 0x4919, "socket:[10002]"),
+            ],
+        )
+
+        # IPv6: ::1 = 00000000000000000000000001000000 (little-endian words), :: = 32 zeros
+        tcp6_sample = (
+            "  sl  local_address                         remote_address                        st tx rx tr tm retrnsmt uid timeout inode\n"
+            "   0: 00000000000000000000000001000000:4918 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 20001\n"
+            "   1: 00000000000000000000000000000000:4919 00000000000000000000000000000000:0000 0A 0:0 0:0 0 1000 0 20002\n"
+        )
+        v6 = parse_tcp(tcp6_sample, is_ipv6=True, byteorder="little")
+        self.assertEqual(
+            v6,
+            [
+                ("ipv6", "::1", 0x4918, "socket:[20001]"),
+                ("ipv6", "::", 0x4919, "socket:[20002]"),
+            ],
+        )
+
+        # /proc/<pid>/stat parser handles spaces & parens inside comm
+        stat_line = "1234 (hermes (gw) v1) S " + " ".join(["0"] * 18) + " 987654 0 0"
+        self.assertEqual(parse_stat(stat_line), ("S", 987654))
+        self.assertIsNone(parse_stat("malformed"))
+
+        # Same-pidns FD join skips foreign pidns
+        with tempfile.TemporaryDirectory() as td:
+            proc_root = Path(td) / "proc"
+            (proc_root / "net").mkdir(parents=True)
+            (proc_root / "net" / "tcp").write_text(tcp4_sample, encoding="utf-8")
+            (proc_root / "net" / "tcp6").write_text("", encoding="utf-8")
+            (proc_root / "100" / "fd").mkdir(parents=True)
+            (proc_root / "100" / "fd" / "3").write_text("", encoding="utf-8")
+            (proc_root / "200" / "fd").mkdir(parents=True)
+            (proc_root / "200" / "fd" / "3").write_text("", encoding="utf-8")
+
+            def _fake_readlink(p: Path) -> str:
+                s = str(p).replace("\\", "/")
+                if s.endswith("/self/ns/pid") or s.endswith("/100/ns/pid"):
+                    return "pid:[4026532534]"
+                if s.endswith("/200/ns/pid"):
+                    return "pid:[4026539999]"
+                if s.endswith("/100/fd/3"):
+                    return "socket:[10001]"
+                if s.endswith("/200/fd/3"):
+                    return "socket:[10002]"
+                raise OSError("no link")
+
+            with mock.patch("os.readlink", side_effect=_fake_readlink):
+                found = collect_linux(proc_root=proc_root)
+            self.assertEqual(len(found), 1)
+            self.assertEqual((found[0].pid, found[0].port, found[0].socket_identity), (100, 0x4918, "socket:[10001]"))
+
+    # PY-1C-18: Windows & macOS pure parsers + unified 3 total attempts + zero psutil import
+    def test_py_1c_18_windows_and_macos_pure_parsers_and_no_psutil(self) -> None:
+        parse_win = _require_state_attr(self, "_parse_windows_tcp_table_buffer")
+        collect_win = _require_state_attr(self, "_collect_windows_tcp_listeners")
+        parse_lsof = _require_state_attr(self, "_parse_lsof_listen_output")
+        collect_mac = _require_state_attr(self, "_collect_macos_tcp_listeners")
+        ft_to_unix = _require_state_attr(self, "_filetime_to_unix_seconds")
+        parse_kinfo = _require_state_attr(self, "_parse_darwin_kinfo_proc_create_time")
+
+        # 1. Windows MIB_TCPTABLE_OWNER_PID (IPv4) & MIB_TCP6TABLE_OWNER_PID (IPv6) + exact 3 attempts
+        ip4_le = int.from_bytes(bytes([127, 0, 0, 1]), "little")
+        ip4_bad = int.from_bytes(bytes([127, 0, 0, 2]), "little")
+        port_net = socket.htons(18712)
+        buf4 = struct.pack("<I", 2) + struct.pack("<IIIIII", 2, ip4_le, port_net, 0, 0, 4242) + struct.pack("<IIIIII", 2, ip4_bad, port_net, 0, 0, 4243)
+        rows4 = parse_win(buf4, is_ipv6=False)
+        self.assertEqual(len(rows4), 1)
+        self.assertEqual((rows4[0].canonical_addr, rows4[0].pid, rows4[0].socket_identity), ("127.0.0.1:18712", 4242, None))
+
+        v6_loop = bytes([0] * 15 + [1])
+        buf6 = struct.pack("<I", 1) + v6_loop + struct.pack("<II", 0, port_net) + (b"\x00" * 24) + struct.pack("<II", 2, 4244)
+        rows6 = parse_win(buf6, is_ipv6=True)
+        self.assertEqual(len(rows6), 1)
+        self.assertEqual((rows6[0].canonical_addr, rows6[0].pid), ("[::1]:18712", 4244))
+
+        # Unified max 3 total attempts on ERROR_INSUFFICIENT_BUFFER (122)
+        attempts: List[int] = []
+
+        def _grow_then_succeed(af: int, sz: int) -> Tuple[int, bytes, int]:
+            attempts.append(af)
+            if attempts.count(af) < 3:
+                return (122, b"", sz * 2)
+            return (0, buf4 if af == 2 else buf6, len(buf4 if af == 2 else buf6))
+
+        got_win = collect_win(get_table_fn=_grow_then_succeed)
+        self.assertEqual(len(got_win), 2)
+        self.assertEqual(attempts.count(2), 3)
+        self.assertEqual(attempts.count(23), 3)
+
+        # Exceeding 3 attempts fails closed (None)
+        self.assertIsNone(collect_win(get_table_fn=lambda _af, sz: (122, b"", sz * 2)))
+
+        # FILETIME -> unix seconds -> exact centiseconds
+        self.assertAlmostEqual(ft_to_unix(0xD53E8000, 0x01D985C1) or 0.0, 1684000000.0, delta=20000000.0)
+        self.assertIsNone(ft_to_unix(0, 0))
+
+        # 2. macOS lsof -Fptnf family-strict parser + timeout fail-closed + kinfo_proc microsecond birth
+        lsof_txt = "p505\nf12\ntIPv4\nn*:18712\nf13\ntIPv6\nn[::1]:18713\nf14\ntIPv4\nn127.0.0.2:18714\n"
+        mac_rows = parse_lsof(lsof_txt)
+        self.assertEqual(len(mac_rows), 2)
+        self.assertEqual((mac_rows[0].family, mac_rows[0].bind_addr, mac_rows[0].canonical_addr), ("ipv4", "0.0.0.0", "127.0.0.1:18712"))
+        self.assertEqual((mac_rows[1].family, mac_rows[1].bind_addr, mac_rows[1].canonical_addr), ("ipv6", "::1", "[::1]:18713"))
+
+        self.assertIsNone(
+            collect_mac(run_fn=lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("lsof", 2.0)))
+        )
+        self.assertAlmostEqual(parse_kinfo(struct.pack("<qq", 1700000000, 250000)), 1700000000.25)
+        self.assertIsNone(parse_kinfo(b"short"))
+        self.assertNotIn("psutil", sys.modules)
+
+    # PY-1C-19: Real OS socket L3 test with readiness-pipe PID-only Hermes subprocess
+    def test_py_1c_19_real_os_socket_readiness_pipe_pid_only_hermes_subprocess(self) -> None:
+        disc_ev = _require_state_attr(self, "discover_gateway_with_evidence")
+        is_hermes_fn = _require_state_attr(self, "_pid_is_hermes_process")
+
+        # Ordinary unittest runner PID fails Hermes cmdline check
+        self.assertFalse(is_hermes_fn(["python3", "-m", "unittest", "discover"]))
+
+        helper_code = (
+            "import http.server, json, os, sys, threading\n"
+            "req_log = sys.argv[1]\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        with open(req_log, 'a', encoding='utf-8') as f: f.write(self.path + '\\n')\n"
+            "        if self.path == '/api/status':\n"
+            "            body = json.dumps({'auth_required': True, 'gateway_running': True, 'version': '1.1.2'}).encode()\n"
+            "            self.send_response(200); self.send_header('Content-Type','application/json')\n"
+            "            self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)\n"
+            "        else:\n"
+            "            self.send_response(404); self.end_headers()\n"
+            "    def log_message(self, *a): pass\n"
+            "srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n"
+            "sys.stdout.write(json.dumps({'pid': os.getpid(), 'port': srv.server_address[1]}) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "srv.serve_forever()\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "hermes"
+            home.mkdir()
+            if os.name != "nt":
+                os.chmod(home, 0o700)
+            script = root / "hermes_cli" / "web_server.py"
+            script.parent.mkdir(parents=True)
+            script.write_text(helper_code, encoding="utf-8")
+            req_log = root / "requests.log"
+
+            # Spawn real Hermes-shaped subprocess with --port 0 (NO usable argv port!)
+            proc = subprocess.Popen(
+                [sys.executable, str(script), str(req_log), "serve", "--port", "0"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None
+                ready_line = proc.stdout.readline()
+                if not ready_line.strip():
+                    err_txt = proc.stderr.read() if proc.stderr else ""
+                    self.fail(f"subprocess failed: {err_txt}")
+                ready = json.loads(ready_line)
+                child_pid = int(ready["pid"])
+                child_port = int(ready["port"])
+
+                # Inspect real OS birth & pidns of child to write authentic trusted gateway.pid ONLY (NO port!)
+                inspector = state_mod._DefaultOSInspector()
+                live_child = inspector.inspect_process(child_pid)
+                self.assertTrue(live_child.alive)
+                if sys.platform.startswith("linux"):
+                    start_val = int(live_child.start_ticks or 0)
+                else:
+                    start_val = round(float(live_child.create_time or 0.0) * 100.0)
+                self.assertGreater(start_val, 0)
+                gpid_payload: Dict[str, Any] = {
+                    "pid": child_pid,
+                    "kind": "hermes-gateway",
+                    "hermes_home": str(home),
+                    "start_time": start_val,
+                }
+                if live_child.pidns:
+                    gpid_payload["pidns"] = live_child.pidns
+                (home / "gateway.pid").write_text(json.dumps(gpid_payload), encoding="utf-8")
+                if os.name != "nt":
+                    os.chmod(home / "gateway.pid", 0o600)
+
+                res = disc_ev(hermes_home=home, env={})
+                self.assertEqual(res.addr, f"127.0.0.1:{child_port}")
+                self.assertEqual(res.method, "gated_local_verified")
+                self.assertEqual(res.proof_source, "gateway.pid")
+
+                seen_paths = [l.strip() for l in req_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+                self.assertIn("/api/status", seen_paths)
+                self.assertNotIn("/api/host/identity", seen_paths)
+                self.assertTrue(all(p == "/api/status" for p in seen_paths))
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+    # PY-1C-20: Deterministic barriers across ALL 6 commit/replacement/spawn sites
+    def test_py_1c_20_deterministic_barriers_across_all_six_adoption_sites(self) -> None:
+        reval_fn = _require_state_attr(self, "revalidate_discovered_gateway")
+        disc_cls = _require_state_attr(self, "GatewayDiscoveryResult")
+        snap_cls = _require_state_attr(self, "ListenerOwnerSnapshot")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+        fp_cls = _require_state_attr(self, "ProcessBirthFingerprint")
+
+        from hermes_flux_relay import cli as cli_mod
+
+        snap1 = snap_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, frozenset({500}), frozenset({"socket:[1]"}), ((500, 100, None),))
+        disc = disc_cls(
+            addr="127.0.0.1:18712",
+            method="gated_local_verified",
+            proof_source="gateway.pid",
+            owner_snapshot=snap1,
+            verified_pid=500,
+            verified_birth=fp_cls("linux_ticks", 100),
+        )
+
+        # Linux same-PID close+reopen (new socket inode) & competing owner rejected by revalidate_discovered_gateway
+        insp_rebind = _MockOSInspector(
+            listeners_seq=[[ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 500, "socket:[999]")]],
+            processes={500: lp_cls(pid=500, alive=True, state="S", start_ticks=100)},
+        )
+        self.assertFalse(reval_fn(disc, os_inspector=insp_rebind, platform_name="linux"))
+
+        insp_comp = _MockOSInspector(
+            listeners_seq=[
+                [
+                    ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 500, "socket:[1]"),
+                    ls_cls("ipv4", "0.0.0.0", "127.0.0.1:18712", 18712, 501, "socket:[2]"),
+                ]
+            ],
+            processes={500: lp_cls(pid=500, alive=True, state="S", start_ticks=100)},
+        )
+        self.assertFalse(reval_fn(disc, os_inspector=insp_comp, platform_name="linux"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            save_config(state_dir, {"hostname": "initial"})
+            initial_bytes = config_path(state_dir).read_bytes()
+            fake_bin = root / "sidecar"
+            fake_bin.write_bytes(b"bin")
+
+            # (a) Non-starting `up` listener change during CP exchange -> aborts with 0 stale gateway_addr written
+            cp_entered = threading.Event()
+            cp_release = threading.Event()
+            reval_ok = {"v": True}
+
+            def _blocking_cp(_url: str, **_kw: Any) -> Dict[str, Any]:
+                cp_entered.set()
+                cp_release.wait(timeout=3.0)
+                return {
+                    "ok": True,
+                    "instanceId": "inst_bar_1",
+                    "popManifestB64": "AQID",
+                    "rootPubKeyHex": "aa" * 32,
+                }
+
+            def _flip_during_cp() -> None:
+                cp_entered.wait(timeout=3.0)
+                reval_ok["v"] = False
+                cp_release.set()
+
+            t = threading.Thread(target=_flip_during_cp, daemon=True)
+            t.start()
+            with (
+                mock.patch.object(cli_mod, "_cli_discover_gateway", return_value=disc),
+                mock.patch.object(cli_mod, "revalidate_discovered_gateway", side_effect=lambda _d: reval_ok["v"]),
+            ):
+                with self.assertRaises(GatewayDiscoveryError) as up_ctx:
+                    run_cli(
+                        ["--state-dir", str(state_dir), "up", "--auth-key-stdin", "--no-install-plugin"],
+                        stdin=io.StringIO("hf_pre_bar\n"),
+                        stdout=io.StringIO(),
+                        http_json=_blocking_cp,
+                    )
+            t.join(timeout=3.0)
+            self.assertEqual(up_ctx.exception.code, "DISCOVERY_REVALIDATION_FAILED")
+            self.assertNotIn("127.0.0.1:18712", config_path(state_dir).read_text(encoding="utf-8"))
+
+            # (b) `serve` & `up --start` listener change before launch -> 0 terminate & 0 spawn
+            enrolled_cfg = {
+                "instance_id": "inst_srv_1",
+                "control_plane_url": "https://broker.hermesflux.com",
+                "pop_manifest_b64": "AQID",
+                "root_pub_key_hex": "aa" * 32,
+                "ed25519_seed_hex": "11" * 32,
+                "x25519_seed_hex": "22" * 32,
+                "gateway_addr": "127.0.0.1:18707",
+            }
+            save_config(state_dir, enrolled_cfg)
+            term_calls: List[Any] = []
+            spawn_calls: List[Any] = []
+            with (
+                mock.patch.object(cli_mod, "_cli_discover_gateway", return_value=disc),
+                mock.patch.object(cli_mod, "revalidate_discovered_gateway", return_value=False),
+                mock.patch.object(cli_mod, "terminate_existing_sidecar", side_effect=lambda *a, **kw: term_calls.append(1)),
+            ):
+                with self.assertRaises(GatewayDiscoveryError):
+                    run_cli(
+                        ["--state-dir", str(state_dir), "serve", "--sidecar-bin", str(fake_bin)],
+                        popen_fn=lambda *a, **kw: spawn_calls.append(1),
+                    )
+            self.assertEqual(term_calls, [])
+            self.assertEqual(spawn_calls, [])
+
+            # (c) SidecarLifecycleManager: reload_on_config_change keeps running child alive on revalidation failure,
+            #     while intentional de-enrollment STILL stops the child cleanly!
+            class _FakeChild:
+                pid = 7777
+
+                def __init__(self) -> None:
+                    self.terminated = False
+
+                def poll(self) -> Optional[int]:
+                    return 0 if self.terminated else None
+
+                def terminate(self) -> None:
+                    self.terminated = True
+
+                def wait(self, timeout: Optional[float] = None) -> int:  # noqa: ARG002
+                    return 0
+
+            child = _FakeChild()
+            mgr = SidecarLifecycleManager(popen_fn=lambda *a, **kw: child, watch_interval_sec=0)
+            mgr.on_gateway_startup({"state_dir": str(state_dir), "sidecar_bin": str(fake_bin), "gateway_addr": "127.0.0.1:18707", "watch_interval_sec": 0})
+            mgr._startup_ctx.pop("gateway_addr", None)
+            time.sleep(0.02)
+            save_config(state_dir, dict(enrolled_cfg, instance_id="inst_srv_2"))
+            with (
+                mock.patch.object(mgr, "_resolve_gateway_with_evidence", return_value=disc),
+                mock.patch.object(hermes_flux_relay, "revalidate_discovered_gateway", return_value=False),
+            ):
+                self.assertFalse(mgr.reload_on_config_change())
+            self.assertFalse(child.terminated, "running child must stay alive when revalidation fails before reload")
+
+            # Intentional de-enrollment (clearing enrollment) MUST still stop the child
+            save_config(state_dir, {"hostname": "unbound-now"})
+            self.assertFalse(mgr.reload_on_config_change())
+            self.assertTrue(child.terminated, "intentional de-enrollment must still stop child")
+            mgr.on_gateway_shutdown()
+            self.assertIsNotNone(initial_bytes)
+
+    # PY-1C-21: install_id & IPv6 normalization boundaries (Regression)
+    def test_py_1c_21_install_id_and_ipv6_boundaries(self) -> None:
+        norm = state_mod._normalize_valid_install_id
+        self.assertIsNone(norm("a" * 7))
+        self.assertEqual(norm("a" * 8), "a" * 8)
+        self.assertEqual(norm("a" * 32), "a" * 32)
+        self.assertEqual(norm("a" * 128), "a" * 128)
+        self.assertIsNone(norm("a" * 129))
+        self.assertEqual(norm("  abcd1234  "), "abcd1234")
+        for bad in ("unknown", "default", "none", "null", "UNKNOWN", 123, True, None):
+            self.assertIsNone(norm(bad))
+
+        self.assertEqual(validate_loopback_gateway_addr("[::1]:1"), "[::1]:1")
+        self.assertEqual(validate_loopback_gateway_addr("[::1]:65535"), "[::1]:65535")
+        with self.assertRaises(ValueError):
+            validate_loopback_gateway_addr("[::1:9119")
+
+    # PY-1C-22: Map-only env expansion, A vs B/C ambient override, install-root ID, Order 0 DT-ID & frozen literal hash
+    def test_py_1c_22_map_only_env_override_install_root_and_order0_dt_id(self) -> None:
+        expand_fn = _require_state_attr(self, "_expand_hermes_home_from_env")
+        bound_fn = _require_state_attr(self, "resolve_bound_hermes_home")
+        id_err_cls = _require_state_attr(self, "GatewayIdentityError")
+
+        # Frozen literal hash verification (state.py:537-539)
+        fixed_pubs = state_mod.derive_public_keys("22" * 32, "11" * 32)
+        self.assertEqual(
+            fixed_pubs["gw_pub_key_hex"],
+            "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13",
+        )
+        self.assertEqual(
+            derive_stable_instance_id("a1b2c3d4e5f60718293a4b5c6d7e8f90", fixed_pubs["gw_pub_key_hex"]),
+            "inst_e86f417ac30b",
+        )
+
+        # (a) Map-only expansion: distinct ambient vs supplied HOME/USERPROFILE, ~/work, ${VAR}, %VAR%, unresolved & relative -> None
+        with mock.patch.dict(os.environ, {"HOME": "/ambient/home", "USERPROFILE": "C:\\Ambient", "CUSTOM_ROOT": "/ambient/root"}, clear=False):
+            self.assertEqual(
+                expand_fn("~/work", {"HOME": "/supplied/home"}, platform_name="linux"),
+                Path("/supplied/home/work"),
+            )
+            self.assertEqual(
+                expand_fn("${CUSTOM_ROOT}/h", {"CUSTOM_ROOT": "/supplied/root"}, platform_name="linux"),
+                Path("/supplied/root/h"),
+            )
+            self.assertEqual(
+                expand_fn("%CUSTOM_ROOT%\\h", {"CUSTOM_ROOT": "C:\\Supplied"}, platform_name="win32"),
+                Path("C:\\Supplied\\h"),
+            )
+            self.assertIsNone(expand_fn("${MISSING_VAR}/h", {"HOME": "/supplied"}, platform_name="linux"))
+            self.assertIsNone(expand_fn("rel/home", {"HOME": "/supplied"}, platform_name="linux"))
+            self.assertIsNone(bound_fn(env={"HERMES_HOME": "${MISSING_VAR}/h"}, platform_name="linux"))
+            self.assertIsNone(bound_fn(env={"HERMES_HOME": "rel/home"}, platform_name="linux"))
+            self.assertIsNone(bound_fn(env={}, platform_name="linux"))
+
+        # (b) A vs B/C ambient override precedence (override beats HERMES_HOME; takes authoritative get_hermes_home())
+        hc_a = types.ModuleType("hermes_constants")
+        hc_a.get_hermes_home_override = lambda: "~/a-override"  # type: ignore[attr-defined]
+        hc_a.get_hermes_home = lambda: Path("/expanded/a-override")  # type: ignore[attr-defined]
+        with (
+            mock.patch.dict(sys.modules, {"hermes_constants": hc_a}),
+            mock.patch.dict(os.environ, {"HERMES_HOME": "/env/loser"}, clear=False),
+        ):
+            self.assertEqual(bound_fn(platform_name="linux"), Path("/expanded/a-override"))
+
+        hc_bc = types.ModuleType("hermes_constants")
+        hc_bc.get_hermes_home_override = lambda: "/literal/bc-override"  # type: ignore[attr-defined]
+        hc_bc.get_hermes_home = lambda: Path("/literal/bc-override")  # type: ignore[attr-defined]
+        with (
+            mock.patch.dict(sys.modules, {"hermes_constants": hc_bc}),
+            mock.patch.dict(os.environ, {"HERMES_HOME": "/env/loser"}, clear=False),
+        ):
+            self.assertEqual(bound_fn(platform_name="linux"), Path("/literal/bc-override"))
+
+        # (c) Unbound Windows LOCALAPPDATA & literal HERMES_DATA_DIR_SUFFIX defaults vs bound default host
+        hc_win_def = types.ModuleType("hermes_constants")
+        hc_win_def.get_hermes_home = lambda: Path("C:\\Users\\u\\AppData\\Local\\hermes-dev")  # type: ignore[attr-defined]
+        with (
+            mock.patch.dict(sys.modules, {"hermes_constants": hc_win_def}),
+            mock.patch.dict(
+                os.environ,
+                {"LOCALAPPDATA": "C:\\Users\\u\\AppData\\Local", "HERMES_DATA_DIR_SUFFIX": "-dev"},
+                clear=False,
+            ),
+        ):
+            os.environ.pop("HERMES_HOME", None)
+            self.assertIsNone(bound_fn(active_host_bound=False, platform_name="win32"))
+            self.assertEqual(
+                bound_fn(active_host_bound=True, platform_name="win32"),
+                Path("C:\\Users\\u\\AppData\\Local\\hermes-dev"),
+            )
+
+        # (d) Distinct <install_root>/install_id vs <install_root>/profiles/work/install_id + Order 0a/0b prechecks
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            inst_root = root / "hermes-root"
+            prof_home = inst_root / "profiles" / "work"
+            prof_home.mkdir(parents=True)
+            if os.name != "nt":
+                os.chmod(inst_root, 0o700)
+                os.chmod(inst_root / "profiles", 0o700)
+                os.chmod(prof_home, 0o700)
+            (inst_root / "install_id").write_text("a1b2c3d4e5f60718293a4b5c6d7e8f90\n", encoding="utf-8")
+            (prof_home / "install_id").write_text("decoy_profile_level_999999999999\n", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(inst_root / "install_id", 0o600)
+                os.chmod(prof_home / "install_id", 0o600)
+
+            state_dir = root / "state"
+            save_config(state_dir, {"ed25519_seed_hex": "22" * 32, "x25519_seed_hex": "11" * 32})
+            ident = ensure_gateway_identity(
+                state_dir,
+                gateway_addr="127.0.0.1:18712",
+                allow_loopback_http_probe=False,
+                discovery_method="explicit",
+                hermes_home=prof_home,
+            )
+            self.assertEqual(ident["gateway_install_id"], "a1b2c3d4e5f60718293a4b5c6d7e8f90")
+            self.assertEqual(ident["instance_id"], "inst_e86f417ac30b")
+
+            # Order 0a: Live mismatch refuses unconditionally (overriding saved ID, 0 writes!)
+            before_0a = config_path(state_dir).read_bytes()
+            with self.assertRaises(id_err_cls) as m_ctx:
+                ensure_gateway_identity(
+                    state_dir,
+                    gateway_addr="127.0.0.1:18712",
+                    allow_loopback_http_probe=True,
+                    discovery_method="explicit",
+                    hermes_home=prof_home,
+                    probe_status_fn=lambda _a: {"install_id": "different_live_id_999999", "gateway_running": True},
+                )
+            self.assertEqual(m_ctx.exception.code, "GATEWAY_INSTALL_ID_MISMATCH")
+            self.assertEqual(config_path(state_dir).read_bytes(), before_0a)
+
+            # Order 0b: Malformed explicit live response refuses across bound, unbound, saved instance_id & explicit --instance-id (0 writes!)
+            for label, s_dir, h_arg, inst_arg in (
+                ("saved_id", state_dir, prof_home, None),
+                ("explicit_id", state_dir, prof_home, "inst_explicit_999"),
+                ("unbound", root / "fresh_unbound", None, None),
+            ):
+                existed = config_path(s_dir).exists()
+                before = config_path(s_dir).read_bytes() if existed else None
+                with self.assertRaises(id_err_cls, msg=label) as mal_ctx:
+                    ensure_gateway_identity(
+                        s_dir,
+                        instance_id=inst_arg,
+                        gateway_addr="127.0.0.1:18712",
+                        allow_loopback_http_probe=True,
+                        discovery_method="explicit",
+                        hermes_home=h_arg,
+                        probe_status_fn=lambda _a: {"install_id": "bad"},  # malformed install_id
+                    )
+                self.assertEqual(mal_ctx.exception.code, "GATEWAY_STATUS_MALFORMED")
+                self.assertEqual(config_path(s_dir).exists(), existed)
+                if existed:
+                    self.assertEqual(config_path(s_dir).read_bytes(), before)
+
+    # PY-1C-23: Pure read-only GET status + enrollment.py Order 0a/0b code= keyword & zero state_dir.parent fallback
+    def test_py_1c_23_pure_readonly_status_and_enrollment_order0_code_keyword(self) -> None:
+        _require_state_attr(self, "resolve_readonly_local_install_id")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            parent = root / "unrelated_parent"
+            state_dir = parent / "state"
+            state_dir.mkdir(parents=True)
+            (parent / "install_id").write_text("decoy_state_parent_11111111\n", encoding="utf-8")
+
+            # (a) Pure read-only GET /status does NOT write files and NEVER falls back to state_dir.parent
+            st_unbound = get_enrollment_status(state_dir, hermes_home=None)
+            self.assertNotIn("installId", st_unbound)
+            self.assertFalse(config_path(state_dir).exists())
+
+            # (b) Bound profile reads trusted install_root/install_id (0 probes)
+            inst_root = root / "hermes-inst"
+            prof = inst_root / "profiles" / "alpha"
+            prof.mkdir(parents=True)
+            if os.name != "nt":
+                os.chmod(inst_root, 0o700)
+                os.chmod(inst_root / "profiles", 0o700)
+                os.chmod(prof, 0o700)
+            (inst_root / "install_id").write_text("root_install_id_23232323\n", encoding="utf-8")
+            (prof / "install_id").write_text("wrong_profile_id_99999999\n", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(inst_root / "install_id", 0o600)
+
+            st_bound = get_enrollment_status(state_dir, hermes_home=prof)
+            self.assertEqual(st_bound.get("installId"), "root_install_id_23232323")
+            self.assertFalse(config_path(state_dir).exists())
+
+            # (c) Order 0b malformed explicit response -> EnrollmentError(code="GATEWAY_STATUS_MALFORMED"), 0 exchanges, 0 writes
+            exchanges: List[Any] = []
+            with self.assertRaises(EnrollmentError) as mal_err:
+                enroll_with_pre_auth_key(
+                    "hf_pre_23_mal",
+                    state_dir=state_dir,
+                    gateway_addr="127.0.0.1:18712",
+                    hermes_home=prof,
+                    allow_loopback_http_probe=True,
+                    probe_status_fn=lambda _a: {"version": "1.0"},  # version-only malformed
+                    http_json=lambda *a, **kw: exchanges.append(1),
+                )
+            self.assertEqual(mal_err.exception.code, "GATEWAY_STATUS_MALFORMED")
+            self.assertEqual(len(exchanges), 0)
+            self.assertFalse(config_path(state_dir).exists())
+
+            # (d) Order 0a live mismatch -> EnrollmentError(code="GATEWAY_INSTALL_ID_MISMATCH"), 0 exchanges, 0 writes
+            with self.assertRaises(EnrollmentError) as mis_err:
+                enroll_with_pre_auth_key(
+                    "hf_pre_23_mis",
+                    state_dir=state_dir,
+                    gateway_addr="127.0.0.1:18712",
+                    hermes_home=prof,
+                    allow_loopback_http_probe=True,
+                    probe_status_fn=lambda _a: {"install_id": "other_live_id_88888888", "gateway_running": True},
+                    http_json=lambda *a, **kw: exchanges.append(1),
+                )
+            self.assertEqual(mis_err.exception.code, "GATEWAY_INSTALL_ID_MISMATCH")
+            self.assertEqual(len(exchanges), 0)
+            self.assertFalse(config_path(state_dir).exists())
+
+            # (e) Bound offline enrollment sends exact install_root install_id, 0 HTTP probes, adopts canonical CP ID & pins root
+            seen_bodies: List[Dict[str, Any]] = []
+            with mock.patch.object(state_mod, "probe_gateway_status_typed", side_effect=AssertionError("0 probes")):
+                res = enroll_with_pre_auth_key(
+                    "hf_pre_23_ok",
+                    state_dir=state_dir,
+                    hermes_home=prof,
+                    allow_loopback_http_probe=False,
+                    http_json=lambda _u, *, method="POST", body=None: (
+                        seen_bodies.append(dict(body or {})),
+                        {
+                            "ok": True,
+                            "instanceId": "inst_canon_23",
+                            "popManifestB64": "bWFuaWZlc3Q=",
+                            "rootPubKeyHex": "cc" * 32,
+                        },
+                    )[1],
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["instanceId"], "inst_canon_23")
+            self.assertEqual(seen_bodies[0].get("install_id"), "root_install_id_23232323")
+            self.assertEqual(load_config(state_dir)["root_pub_key_hex"], "cc" * 32)
+
+    def test_py_1c_cross_os_ffi_and_inspector_branches(self) -> None:
+        """Cross-platform unit coverage of OS parsers, DefaultOSInspector & mocked WinDLL/CDLL FFI."""
+        import ctypes as _ct
+
+        inspector_cls = _require_state_attr(self, "_DefaultOSInspector")
+        parse_tcp = _require_state_attr(self, "_parse_proc_net_tcp_text")
+        parse_stat = _require_state_attr(self, "_parse_linux_proc_stat")
+        parse_lsof = _require_state_attr(self, "_parse_lsof_listen_output")
+        parse_win = _require_state_attr(self, "_parse_windows_tcp_table_buffer")
+        collect_linux = _require_state_attr(self, "_collect_linux_tcp_listeners")
+        collect_mac = _require_state_attr(self, "_collect_macos_tcp_listeners")
+        collect_win = _require_state_attr(self, "_collect_windows_tcp_listeners")
+        make_win_ops = _require_state_attr(self, "_make_default_win32_trust_ops")
+        win_sid_fn = _require_state_attr(self, "_read_win32_process_owner_sid")
+        win_ct_fn = _require_state_attr(self, "_read_win32_process_create_time")
+        darwin_ct_fn = _require_state_attr(self, "_read_darwin_process_create_time")
+
+        # 1. Parser edge cases (proc/net/tcp, stat, lsof, Windows TCP buffers)
+        bad_tcp = (
+            "sl local_address rem_address st tx rx tr tm retrnsmt uid timeout inode\n"
+            "short line\n"
+            "0: 0100007F:4918 00000000:0000 01 0:0 0:0 0 1000 0 111\n"
+            "1: NO_COLON 00000000:0000 0A 0:0 0:0 0 1000 0 112\n"
+            "2: 0100007F:ZZZZ 00000000:0000 0A 0:0 0:0 0 1000 0 113\n"
+            "3: 0100007F:0000 00000000:0000 0A 0:0 0:0 0 1000 0 114\n"
+            "4: 0200007F:4918 00000000:0000 0A 0:0 0:0 0 1000 0 115\n"
+            "5: ZZZZ007F:4918 00000000:0000 0A 0:0 0:0 0 1000 0 116\n"
+            "6: 00000000:4918 00000000:0000 0A 0:0 0:0 0 1000 0 notnum\n"
+            "7: 0100007F:4918 00000000:0000 0A 0:0 0:0 0 1000 0 999\n"
+        )
+        self.assertEqual(len(parse_tcp(bad_tcp, is_ipv6=False, byteorder="big")), 0)
+        self.assertEqual(len(parse_tcp(bad_tcp, is_ipv6=False, byteorder="little")), 1)
+        bad_tcp6 = (
+            "sl local_address rem_address st tx rx tr tm retrnsmt uid timeout inode\n"
+            "0: 00000000000000000000000000000002:4918 0:0 0A 0:0 0:0 0 1000 0 500\n"
+            "1: SHORT:4918 0:0 0A 0:0 0:0 0 1000 0 501\n"
+            "2: 00000000000000000000000001000000:4918 0:0 0A 0:0 0:0 0 1000 0 502\n"
+        )
+        self.assertEqual(len(parse_tcp(bad_tcp6, is_ipv6=True, byteorder="little")), 1)
+        self.assertEqual(len(parse_tcp(bad_tcp6, is_ipv6=True, byteorder="big")), 0)
+
+        self.assertIsNone(parse_stat("123 (a) S 1 2"))
+        self.assertIsNone(parse_stat("123 (a) S " + " ".join(["0"] * 18) + " notint"))
+        self.assertIsNone(parse_stat("123 (a) S " + " ".join(["0"] * 18) + " 0"))
+
+        lsof_edges = (
+            "\n"
+            "pbad\n"
+            "p500\n"
+            "f3\n"
+            "tUNIX\n"
+            "n/tmp/sock\n"
+            "f4\n"
+            "tIPv4\n"
+            "n127.0.0.1:18712->127.0.0.1:50000\n"
+            "f5\n"
+            "tIPv4\n"
+            "nnocolon\n"
+            "f6\n"
+            "tIPv4\n"
+            "n127.0.0.1:badport\n"
+            "f7\n"
+            "tIPv4\n"
+            "n127.0.0.1:0\n"
+            "f8\n"
+            "tIPv6\n"
+            "n*:18715\n"
+            "f9\n"
+            "tIPv6\n"
+            "n[fe80::1]:18716\n"
+            "f10\n"
+            "tIPv4\n"
+            "n127.0.0.1:18717\n"
+        )
+        lsof_parsed = parse_lsof(lsof_edges)
+        self.assertEqual([(r.family, r.bind_addr, r.port) for r in lsof_parsed], [("ipv6", "::", 18715), ("ipv4", "127.0.0.1", 18717)])
+
+        self.assertEqual(parse_win(b"12", is_ipv6=False), [])
+        self.assertEqual(parse_win(struct.pack("<I", 5) + b"\x00" * 10, is_ipv6=False), [])
+        # Non-listen state + zero port + IPv4 wildcard + IPv6 wildcard + bad IPv6
+        pnet = socket.htons(18720)
+        buf4_mix = (
+            struct.pack("<I", 3)
+            + struct.pack("<IIIIII", 5, 0, pnet, 0, 0, 100)  # not LISTEN
+            + struct.pack("<IIIIII", 2, 0, 0, 0, 0, 101)  # port 0
+            + struct.pack("<IIIIII", 2, 0, pnet, 0, 0, 102)  # 0.0.0.0 LISTEN
+        )
+        self.assertEqual([r.pid for r in parse_win(buf4_mix, is_ipv6=False)], [102])
+        buf6_mix = (
+            struct.pack("<I", 3)
+            + (b"\x00" * 16) + struct.pack("<II", 0, pnet) + (b"\x00" * 24) + struct.pack("<II", 2, 201)
+            + (b"\xfe\x80" + b"\x00" * 14) + struct.pack("<II", 0, pnet) + (b"\x00" * 24) + struct.pack("<II", 2, 202)
+            + (b"\x00" * 16) + struct.pack("<II", 0, pnet) + (b"\x00" * 24) + struct.pack("<II", 5, 203)
+        )
+        self.assertEqual([r.pid for r in parse_win(buf6_mix, is_ipv6=True)], [201])
+        self.assertEqual(parse_win(struct.pack("<I", 2) + b"\x00" * 10, is_ipv6=True), [])
+
+        # _collect_linux_tcp_listeners edge cases + _collect_macos_tcp_listeners success & rc!=0
+        self.assertIsNone(collect_linux(proc_root=Path("/definitely/nonexistent/proc_1c")))
+        with tempfile.TemporaryDirectory() as td:
+            pr = Path(td) / "proc"
+            pr.mkdir()
+            self.assertIsNone(collect_linux(proc_root=pr))  # missing /proc/net/tcp
+            (pr / "net").mkdir()
+            (pr / "net" / "tcp").write_text("sl local rem st\n", encoding="utf-8")
+            self.assertEqual(collect_linux(proc_root=pr), [])  # empty listeners
+            (pr / "net" / "tcp").write_text(
+                "sl local_address rem_address st tx rx tr tm retrnsmt uid timeout inode\n"
+                "0: 0100007F:4918 00000000:0000 0A 0:0 0:0 0 1000 0 10001\n",
+                encoding="utf-8",
+            )
+            with mock.patch("os.readlink", side_effect=OSError("no self ns")):
+                self.assertIsNone(collect_linux(proc_root=pr))
+
+        self.assertIsNone(collect_mac(run_fn=lambda *a, **kw: types.SimpleNamespace(returncode=1, stdout="")))
+        self.assertEqual(
+            len(collect_mac(run_fn=lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout="p99\nf3\ntIPv4\nn127.0.0.1:18712\n")) or []),
+            1,
+        )
+
+        # 2. _DefaultOSInspector across linux (fake proc_root), darwin (mocked), and unknown OS
+        with tempfile.TemporaryDirectory() as td:
+            pr = Path(td) / "proc"
+            (pr / "net").mkdir(parents=True)
+            (pr / "net" / "tcp").write_text("sl local rem st\n", encoding="utf-8")
+            (pr / "sys" / "kernel" / "random").mkdir(parents=True)
+            (pr / "sys" / "kernel" / "random" / "boot_id").write_text("boot-linux-1\n", encoding="utf-8")
+            (pr / "stat").write_text("cpu 0 0 0 0\nbtime 1700000000\n", encoding="utf-8")
+            (pr / "4242").mkdir(parents=True)
+            (pr / "4242" / "stat").write_text(
+                "4242 (hermes) S " + " ".join(["0"] * 18) + " 12345 0 0\n",
+                encoding="utf-8",
+            )
+            (pr / "4242" / "cmdline").write_bytes(b"hermes\x00gateway\x00run\x00")
+            lin_insp = inspector_cls(proc_root=pr, platform_name="linux")
+            self.assertEqual(lin_insp.collect_listeners(), [])
+            with mock.patch("os.readlink", return_value="pid:[4026532534]"):
+                li = lin_insp.inspect_process(4242)
+                self.assertTrue(li.alive)
+                self.assertEqual((li.boot_id, li.start_ticks, li.pidns), ("boot-linux-1", 12345, "4026532534"))
+            # Dead/invalid PIDs
+            self.assertFalse(lin_insp.inspect_process(-1).alive)
+            self.assertFalse(lin_insp.inspect_process(99999).alive)
+
+        dar_insp = inspector_cls(platform_name="darwin")
+        with (
+            mock.patch.object(state_mod, "is_pid_alive", return_value=True),
+            mock.patch.object(state_mod, "_read_pid_cmdline", return_value=["hermes", "serve"]),
+            mock.patch.object(state_mod, "_run_darwin_ps", return_value="501"),
+            mock.patch.object(state_mod, "_read_darwin_process_create_time", return_value=1700000000.5),
+            mock.patch.object(state_mod, "_collect_macos_tcp_listeners", return_value=[]),
+        ):
+            self.assertEqual(dar_insp.collect_listeners(), [])
+            di = dar_insp.inspect_process(777)
+            self.assertTrue(di.alive)
+            self.assertEqual((di.uid, di.create_time), (501, 1700000000.5))
+        with mock.patch.object(state_mod, "is_pid_alive", return_value=False):
+            self.assertFalse(dar_insp.inspect_process(777).alive)
+
+        unk_insp = inspector_cls(platform_name="plan9")
+        self.assertIsNone(unk_insp.collect_listeners())
+        self.assertFalse(unk_insp.inspect_process(123).alive)
+
+        # 3. Cross-platform mocked WinDLL & CDLL tests (executes on Ubuntu Linux CI too!)
+        sid_buf = _ct.create_unicode_buffer("S-1-5-21-9999")
+        sid_addr = _ct.addressof(sid_buf)
+        token_sid_holder = _ct.c_void_p(sid_addr)
+        ace_buf = bytearray(16)
+        ace_buf[0] = 0  # ACCESS_ALLOWED_ACE_TYPE
+        struct.pack_into("<I", ace_buf, 4, 0x001F01FF)
+        ace_raw = (_ct.c_char * 16).from_buffer(ace_buf)
+        ace_addr = _ct.addressof(ace_raw)
+
+        class _FakeFn:
+            def __init__(self, fn: Callable[..., Any]) -> None:
+                self._fn = fn
+                self.argtypes: Any = None
+                self.restype: Any = None
+
+            def __call__(self, *args: Any) -> Any:
+                return self._fn(*args)
+
+        sec_mode = {"rc": 0, "null_dacl": False, "bad_acl_info": False, "bad_ace": False}
+        read_fail = {"v": False}
+        table_calls = {"n": 0}
+
+        def _mk_fake_windll(name: str, use_last_error: bool = False) -> Any:  # noqa: ARG001
+            ns = types.SimpleNamespace()
+            if name == "kernel32":
+                ns.CreateFileW = _FakeFn(lambda *_a: 42)
+                ns.GetFileInformationByHandle = _FakeFn(
+                    lambda _h, ref: (
+                        setattr(ref._obj, "dwFileAttributes", 0x10),
+                        setattr(ref._obj, "dwVolumeSerialNumber", 1),
+                        setattr(ref._obj, "nFileIndexHigh", 2),
+                        setattr(ref._obj, "nFileIndexLow", 3),
+                        setattr(ref._obj, "nFileSizeHigh", 0),
+                        setattr(ref._obj, "nFileSizeLow", 4),
+                        1,
+                    )[-1]
+                )
+                ns.ReadFile = _FakeFn(
+                    lambda _h, buf, _n, out_n, _ov: 0
+                    if read_fail["v"]
+                    else (_ct.memmove(buf, b"test", 4), setattr(out_n._obj, "value", 4), 1)[-1]
+                )
+                ns.CloseHandle = _FakeFn(lambda _h: 1)
+                ns.LocalFree = _FakeFn(lambda _p: 0)
+                ns.GetCurrentProcess = _FakeFn(lambda: 11)
+                ns.OpenProcess = _FakeFn(lambda _acc, _inh, pid: 0 if pid == 99999 else 22)
+                ns.GetProcessTimes = _FakeFn(
+                    lambda _h, ct, _et, _kt, _ut: (
+                        ct.__setitem__(0, 0xD53E8000),
+                        ct.__setitem__(1, 0x01D985C1),
+                        1,
+                    )[-1]
+                )
+            elif name == "advapi32":
+                ns.OpenProcessToken = _FakeFn(lambda _p, _acc, out: (setattr(out._obj, "value", 33), 1)[-1])
+
+                def _get_tok(_th: Any, _cls: int, buf: Any, _sz: int, needed: Any) -> int:
+                    if buf is None:
+                        needed._obj.value = _ct.sizeof(_ct.c_void_p) + 8
+                        return 0
+                    _ct.memmove(buf, _ct.byref(token_sid_holder), _ct.sizeof(_ct.c_void_p))
+                    return 1
+
+                ns.GetTokenInformation = _FakeFn(_get_tok)
+                ns.ConvertSidToStringSidW = _FakeFn(
+                    lambda s_ptr, out: (setattr(out._obj, "value", sid_addr if s_ptr else 0), 1 if s_ptr else 0)[-1]
+                )
+
+                def _get_sec(_h: Any, _t: int, _inf: int, own: Any, _g: Any, dacl: Any, _s: Any, sd: Any) -> int:
+                    if sec_mode["rc"] != 0:
+                        return sec_mode["rc"]
+                    own._obj.value = sid_addr
+                    dacl._obj.value = 0 if sec_mode["null_dacl"] else 777
+                    sd._obj.value = 888
+                    return 0
+
+                ns.GetSecurityInfo = _FakeFn(_get_sec)
+                ns.GetAclInformation = _FakeFn(
+                    lambda _d, info, _sz, _cls: 0 if sec_mode["bad_acl_info"] else (info._obj.__setitem__(0, 1), 1)[-1]
+                )
+                ns.GetAce = _FakeFn(
+                    lambda _d, _i, out: 0 if sec_mode["bad_ace"] else (setattr(out._obj, "value", ace_addr), 1)[-1]
+                )
+            elif name == "iphlpapi":
+                def _get_tbl(buf: Any, sz: Any, _ord: int, af: int, _cls: int, _res: int) -> int:
+                    table_calls["n"] += 1
+                    payload = buf4_mix if af == 2 else buf6_mix
+                    if buf is None or sz._obj.value < len(payload):
+                        sz._obj.value = len(payload)
+                        return 122
+                    _ct.memmove(buf, payload, len(payload))
+                    sz._obj.value = len(payload)
+                    return 0
+
+                ns.GetExtendedTcpTable = _FakeFn(_get_tbl)
+            return ns
+
+        with mock.patch.object(state_mod.ctypes, "WinDLL", _mk_fake_windll, create=True):
+            ops = make_win_ops()
+            self.assertEqual(ops["current_user_sid"](), "S-1-5-21-9999")
+            h_v, _ = ops["create_file"]("C:\\dummy", True, False)
+            self.assertEqual(h_v, 42)
+            self.assertEqual(ops["get_file_info"](h_v)["identity"], (1, 2, 3))
+            self.assertEqual(ops["read_handle"](h_v, 16), b"test")
+            read_fail["v"] = True
+            with self.assertRaises(OSError):
+                ops["read_handle"](h_v, 16)
+            read_fail["v"] = False
+            self.assertEqual(ops["get_security_info"](h_v)[0], 0)
+            sec_mode["null_dacl"] = True
+            self.assertIsNone(ops["get_security_info"](h_v)[2])
+            sec_mode["null_dacl"] = False
+            sec_mode["bad_acl_info"] = True
+            self.assertEqual(ops["get_security_info"](h_v)[0], 1)
+            sec_mode["bad_acl_info"] = False
+            sec_mode["bad_ace"] = True
+            self.assertEqual(ops["get_security_info"](h_v)[0], 1)
+            sec_mode["bad_ace"] = False
+            sec_mode["rc"] = 5
+            self.assertEqual(ops["get_security_info"](h_v)[0], 5)
+            sec_mode["rc"] = 0
+            self.assertTrue(ops["close_handle"](h_v))
+            ops["local_free"](888)
+            self.assertEqual(win_sid_fn(1234), "S-1-5-21-9999")
+            self.assertIsNone(win_sid_fn(99999))
+            self.assertIsNotNone(win_ct_fn(1234))
+            self.assertIsNone(win_ct_fn(99999))
+            self.assertEqual(len(collect_win() or []), 2)
+
+        # Unavailable WinDLL returns empty/None cleanly
+        with mock.patch.object(state_mod.ctypes, "WinDLL", None, create=True):
+            self.assertEqual(make_win_ops(), {})
+            self.assertIsNone(win_sid_fn(1234))
+            self.assertIsNone(win_ct_fn(1234))
+            self.assertIsNone(collect_win())
+
+        # Mocked Darwin CDLL sysctl path (executes on Windows & Linux CI!)
+        def _mk_fake_cdll(_path: str) -> Any:
+            def _sysctl(_mib: Any, _n: int, buf: Any, sz: Any, _np: Any, _nl: int) -> int:
+                raw = struct.pack("<qq", 1700000000, 500000)
+                _ct.memmove(buf, raw, 16)
+                sz._obj.value = 16
+                return 0
+
+            return types.SimpleNamespace(sysctl=_FakeFn(_sysctl))
+
+        with mock.patch.object(state_mod.ctypes, "CDLL", _mk_fake_cdll):
+            self.assertAlmostEqual(darwin_ct_fn(1234) or 0.0, 1700000000.5)
+        with mock.patch.object(state_mod.ctypes, "CDLL", side_effect=OSError("no dylib")):
+            self.assertIsNone(darwin_ct_fn(1234))
+
+    def test_py_1c_trusted_reader_revalidation_and_lifecycle_edge_branches(self) -> None:
+        """Exhaustive error-branch coverage for trusted readers, revalidation, CLI & lifecycle hooks."""
+        read_posix = _require_state_attr(self, "_read_trusted_local_bytes_posix")
+        read_win = _require_state_attr(self, "_read_trusted_local_bytes_windows")
+        decomp_fn = _require_state_attr(self, "decompose_hermes_home_layout")
+        reval_fn = _require_state_attr(self, "revalidate_discovered_gateway")
+        verify_birth = _require_state_attr(self, "verify_process_birth")
+        is_hermes = _require_state_attr(self, "_pid_is_hermes_process")
+        webapp_hint = _require_state_attr(self, "_extract_webapp_config_hint")
+        probe_typed = _require_state_attr(self, "probe_gateway_status_typed")
+        disc_cls = _require_state_attr(self, "GatewayDiscoveryResult")
+        snap_cls = _require_state_attr(self, "ListenerOwnerSnapshot")
+        ls_cls = _require_state_attr(self, "ListenerSocket")
+        lp_cls = _require_state_attr(self, "LiveProcessInfo")
+        fp_cls = _require_state_attr(self, "ProcessBirthFingerprint")
+
+        from hermes_flux_relay import cli as cli_mod
+
+        # 1. decompose_hermes_home_layout edge cases
+        self.assertEqual(decomp_fn("", platform_name="linux")[1], "empty_path")
+        self.assertEqual(decomp_fn("/a\x00b", platform_name="linux")[1], "null_byte_in_path")
+        self.assertEqual(decomp_fn("/../etc", platform_name="linux")[1], "ambiguous_pardir_traversal")
+        self.assertEqual(
+            decomp_fn("/a/b/../c", platform_name="linux", lstat_fn=lambda _p: (_ for _ in ()).throw(OSError("no")))[1],
+            "ambiguous_pardir_traversal",
+        )
+
+        # 2. POSIX trusted reader error branches
+        self.assertEqual(read_posix(Path("/r"), ("..",)).status, "unsafe")
+        p_miss, _ = _make_fake_posix_ops({})
+        self.assertEqual(read_posix(Path("/r"), ("a.json",), posix_ops=p_miss).status, "missing")
+        p_rerr, _ = _make_fake_posix_ops({(): {"mode": stat.S_IFDIR | 0o700, "raise_errno": errno.EACCES}})
+        self.assertEqual(read_posix(Path("/r"), ("a.json",), posix_ops=p_rerr).status, "unsafe")
+        p_notdir, _ = _make_fake_posix_ops({(): {"mode": stat.S_IFREG | 0o600}})
+        self.assertEqual(read_posix(Path("/r"), ("a.json",), posix_ops=p_notdir).status, "unsafe")
+        p_rmode, _ = _make_fake_posix_ops({(): {"mode": stat.S_IFDIR | 0o777}})
+        self.assertEqual(read_posix(Path("/r"), ("a.json",), posix_ops=p_rmode).status, "unsafe")
+        p_ruid, _ = _make_fake_posix_ops({(): {"mode": stat.S_IFDIR | 0o700, "uid": 2000}})
+        self.assertEqual(read_posix(Path("/r"), ("a.json",), posix_ops=p_ruid).status, "unsafe")
+        p_dmiss, _ = _make_fake_posix_ops({(): {"mode": stat.S_IFDIR | 0o700}})
+        self.assertEqual(read_posix(Path("/r"), ("sub", "a.json"), posix_ops=p_dmiss).status, "missing")
+        p_dnotdir, _ = _make_fake_posix_ops({(): {"mode": stat.S_IFDIR | 0o700}, ("sub",): {"mode": stat.S_IFREG | 0o600}})
+        self.assertEqual(read_posix(Path("/r"), ("sub", "a.json"), posix_ops=p_dnotdir).status, "unsafe")
+        p_dmode, _ = _make_fake_posix_ops({(): {"mode": stat.S_IFDIR | 0o700}, ("sub",): {"mode": stat.S_IFDIR | 0o775}})
+        self.assertEqual(read_posix(Path("/r"), ("sub", "a.json"), posix_ops=p_dmode).status, "unsafe")
+        p_duid, _ = _make_fake_posix_ops({(): {"mode": stat.S_IFDIR | 0o700}, ("sub",): {"mode": stat.S_IFDIR | 0o700, "uid": 2000}})
+        self.assertEqual(read_posix(Path("/r"), ("sub", "a.json"), posix_ops=p_duid).status, "unsafe")
+        p_lerr, _ = _make_fake_posix_ops(
+            {(): {"mode": stat.S_IFDIR | 0o700}, ("a.json",): {"mode": stat.S_IFREG | 0o600, "raise_errno": errno.EACCES}}
+        )
+        self.assertEqual(read_posix(Path("/r"), ("a.json",), posix_ops=p_lerr).status, "unsafe")
+        p_luid, _ = _make_fake_posix_ops(
+            {(): {"mode": stat.S_IFDIR | 0o700}, ("a.json",): {"mode": stat.S_IFREG | 0o600, "uid": 2000}}
+        )
+        self.assertEqual(read_posix(Path("/r"), ("a.json",), posix_ops=p_luid).status, "unsafe")
+
+        # 3. Windows trusted reader error branches
+        self.assertEqual(read_win(Path("C:\\r"), ("..",), win_ops={}).status, "unsafe")
+        self.assertEqual(read_win(Path("C:\\r"), ("a.json",), win_ops={}).status, "unsafe")
+        w_miss, _ = _make_fake_win_ops({})
+        self.assertEqual(read_win(Path("C:\\r"), ("a.json",), win_ops=w_miss).status, "missing")
+        w_rnotdir, _ = _make_fake_win_ops({"C:\\r": {"is_dir": False, "identity": (1, 0, 1)}})
+        self.assertEqual(read_win(Path("C:\\r"), ("a.json",), win_ops=w_rnotdir).status, "unsafe")
+        w_dmiss, _ = _make_fake_win_ops({"C:\\r": {"is_dir": True, "identity": (1, 0, 1)}})
+        self.assertEqual(read_win(Path("C:\\r"), ("sub", "a.json"), win_ops=w_dmiss).status, "missing")
+        w_dnotdir, _ = _make_fake_win_ops(
+            {"C:\\r": {"is_dir": True, "identity": (1, 0, 1)}, "C:\\r\\sub": {"is_dir": False, "identity": (1, 0, 2)}}
+        )
+        self.assertEqual(read_win(Path("C:\\r"), ("sub", "a.json"), win_ops=w_dnotdir).status, "unsafe")
+        w_lmiss, _ = _make_fake_win_ops({"C:\\r": {"is_dir": True, "identity": (1, 0, 1)}})
+        self.assertEqual(read_win(Path("C:\\r"), ("a.json",), win_ops=w_lmiss).status, "missing")
+        w_ldir, _ = _make_fake_win_ops(
+            {"C:\\r": {"is_dir": True, "identity": (1, 0, 1)}, "C:\\r\\a.json": {"is_dir": True, "identity": (1, 0, 2)}}
+        )
+        self.assertEqual(read_win(Path("C:\\r"), ("a.json",), win_ops=w_ldir).status, "unsafe")
+        w_null_dacl, _ = _make_fake_win_ops(
+            {"C:\\r": {"is_dir": True, "identity": (1, 0, 1), "dacl": None}}
+        )
+        self.assertEqual(read_win(Path("C:\\r"), ("a.json",), win_ops=w_null_dacl).status, "unsafe")
+        w_bad_own, _ = _make_fake_win_ops(
+            {"C:\\r": {"is_dir": True, "identity": (1, 0, 1), "owner_sid": "S-1-5-21-9999"}}
+        )
+        self.assertEqual(read_win(Path("C:\\r"), ("a.json",), win_ops=w_bad_own).status, "unsafe")
+        w_rfail, _ = _make_fake_win_ops(
+            {"C:\\r": {"is_dir": True, "identity": (1, 0, 1)}, "C:\\r\\a.json": {"is_dir": False, "identity": (1, 0, 2), "fail_read": True}}
+        )
+        self.assertEqual(read_win(Path("C:\\r"), ("a.json",), win_ops=w_rfail).status, "unsafe")
+
+        # 4. verify_process_birth, _pid_is_hermes_process, _extract_webapp_config_hint, collect_gateway_candidates
+        self.assertFalse(verify_birth(fp_cls("linux_ticks", 0), lp_cls(pid=1, alive=True, start_ticks=1)))
+        self.assertFalse(verify_birth(fp_cls("linux_ticks", 100), lp_cls(pid=1, alive=True, start_ticks=None)))
+        self.assertFalse(verify_birth(fp_cls("epoch_centiseconds", 100), lp_cls(pid=1, alive=True, create_time=None)))
+        self.assertFalse(verify_birth(fp_cls("ledger_boot_seconds", 1.0, boot_id="b1"), lp_cls(pid=1, alive=True, boot_id="b1", start_ticks=None)))
+        self.assertFalse(verify_birth(fp_cls("ledger_epoch_seconds", 1.0), lp_cls(pid=1, alive=True, create_time=None)))
+        self.assertFalse(verify_birth(fp_cls("unknown_kind", 1.0), lp_cls(pid=1, alive=True)))  # type: ignore[arg-type]
+
+        self.assertFalse(is_hermes([]))
+        self.assertFalse(is_hermes(["   "]))
+        self.assertFalse(is_hermes(["python", "-m", "http.server"]))
+        self.assertTrue(is_hermes(["python", "-m", "hermes_cli.main"]))
+
+        p_web_dis, _ = _make_fake_posix_ops(
+            {(): {"mode": stat.S_IFDIR | 0o700}, ("config.yaml",): {"mode": stat.S_IFREG | 0o600, "data": b"webapp:\n  enabled: false\n  port: 18712\n"}}
+        )
+        self.assertIsNone(webapp_hint(Path("/r"), platform_name="linux", posix_ops=p_web_dis))
+        p_web_pub, _ = _make_fake_posix_ops(
+            {(): {"mode": stat.S_IFDIR | 0o700}, ("config.yaml",): {"mode": stat.S_IFREG | 0o600, "data": b"webapp:\n  enabled: true\n  public_url: http://127.0.0.1:18799\n"}}
+        )
+        self.assertEqual(webapp_hint(Path("/r"), platform_name="linux", posix_ops=p_web_pub), "127.0.0.1:18799")
+
+        # collect_gateway_candidates Phase A + saved_cfg + env port + isolated exclusion
+        with tempfile.TemporaryDirectory() as td:
+            h = Path(td) / "hermes"
+            h.mkdir()
+            (h / "gateway.pid").write_text(json.dumps({"pid": 888, "start_time": 12345}), encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(h, 0o700)
+                os.chmod(h / "gateway.pid", 0o600)
+            cands_pa = collect_gateway_candidates(
+                hermes_home=h,
+                saved_cfg={"gateway_addr": "127.0.0.1:18740"},
+                env={"HERMES_DASHBOARD_PORT": "18741"},
+                proc_root=Path(td) / "noproc",
+                os_inspector=_MockOSInspector(
+                    listeners_seq=[[ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18739", 18739, 888, None)]]
+                ),
+            )
+            self.assertIn("127.0.0.1:18739", cands_pa)
+            self.assertIn("127.0.0.1:18740", cands_pa)
+            self.assertIn("127.0.0.1:18741", cands_pa)
+
+        # 5. revalidate_discovered_gateway Windows no-socket-id status continuity bracket
+        win_snap = snap_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, frozenset({600}), frozenset(), ((600, None, 1700000000.0),))
+        win_disc = disc_cls(
+            addr="127.0.0.1:18712",
+            method="gated_local_verified",
+            proof_source="gateway.pid",
+            install_id="expected_inst_id_1",
+            owner_snapshot=win_snap,
+            verified_pid=600,
+            verified_birth=fp_cls("epoch_centiseconds", 170000000000),
+        )
+        ok_insp = lambda: _MockOSInspector(
+            listeners_seq=[
+                [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 600, None)],
+                [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 600, None)],
+            ],
+            processes={600: lp_cls(pid=600, alive=True, create_time=1700000000.0)},
+        )
+        self.assertTrue(
+            reval_fn(win_disc, os_inspector=ok_insp(), probe_status_fn=lambda _a: {"auth_required": True, "gateway_running": True})
+        )
+        self.assertFalse(reval_fn(win_disc, os_inspector=ok_insp(), probe_status_fn=lambda _a: None))
+        self.assertFalse(
+            reval_fn(win_disc, os_inspector=ok_insp(), probe_status_fn=lambda _a: {"auth_required": False, "gateway_running": True})
+        )
+        self.assertFalse(
+            reval_fn(
+                win_disc,
+                os_inspector=ok_insp(),
+                probe_status_fn=lambda _a: {"auth_required": True, "install_id": "other_id_999999", "gateway_running": True},
+            )
+        )
+        drift_insp = _MockOSInspector(
+            listeners_seq=[
+                [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 600, None)],
+                [ls_cls("ipv4", "127.0.0.1", "127.0.0.1:18712", 18712, 601, None)],
+            ],
+            processes={600: lp_cls(pid=600, alive=True, create_time=1700000000.0), 601: lp_cls(pid=601, alive=True, create_time=1700000001.0)},
+        )
+        self.assertFalse(
+            reval_fn(win_disc, os_inspector=drift_insp, probe_status_fn=lambda _a: {"auth_required": True, "gateway_running": True})
+        )
+        self.assertEqual(probe_typed("127.0.0.1:18712", probe_status_fn=lambda _a: (_ for _ in ()).throw(OSError("boom"))).status, "unreachable")
+
+        # 6. _read_pid_from_file & lifecycle/CLI revalidation failure branches
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "bare.pid").write_text("4321\n", encoding="utf-8")
+            (root / "jint.pid").write_text("   ", encoding="utf-8")
+            (root / "bad.pid").write_text("{bad", encoding="utf-8")
+            self.assertEqual(_read_pid_from_file(root / "bare.pid"), 4321)
+            self.assertIsNone(_read_pid_from_file(root / "jint.pid"))
+            self.assertIsNone(_read_pid_from_file(root / "bad.pid"))
+
+            state_dir = root / "state"
+            fake_bin = root / "sidecar"
+            fake_bin.write_bytes(b"bin")
+            cfg_en = {
+                "instance_id": "inst_edge_1",
+                "control_plane_url": "https://broker.hermesflux.com",
+                "pop_manifest_b64": "AQID",
+                "root_pub_key_hex": "aa" * 32,
+                "ed25519_seed_hex": "11" * 32,
+                "x25519_seed_hex": "22" * 32,
+                "gateway_addr": "127.0.0.1:18707",
+            }
+            save_config(state_dir, cfg_en)
+            mgr = SidecarLifecycleManager(popen_fn=lambda *a, **kw: None, watch_interval_sec=0)
+            # Revalidation fail before config commit inside _start_sidecar_locked
+            with (
+                mock.patch.object(mgr, "_resolve_gateway_with_evidence", return_value=win_disc),
+                mock.patch.object(hermes_flux_relay, "revalidate_discovered_gateway", return_value=False),
+            ):
+                with self.assertRaises(GatewayDiscoveryError):
+                    mgr._start_sidecar_locked({"sidecar_bin": str(fake_bin)}, dict(cfg_en), state_dir)
+            # Revalidation fail before spawn inside _start_sidecar_locked (same gateway_addr)
+            with (
+                mock.patch.object(mgr, "_resolve_gateway_with_evidence", return_value=win_disc),
+                mock.patch.object(hermes_flux_relay, "revalidate_discovered_gateway", return_value=False),
+            ):
+                with self.assertRaises(GatewayDiscoveryError):
+                    mgr._start_sidecar_locked({"sidecar_bin": str(fake_bin)}, dict(cfg_en, gateway_addr="127.0.0.1:18712"), state_dir)
+            # reload_on_config_change precheck raises -> returns False cleanly
+            mgr._startup_ctx = {"state_dir": str(state_dir), "sidecar_bin": str(fake_bin)}
+            with mock.patch.object(mgr, "_resolve_gateway_with_evidence", side_effect=RuntimeError("transient")):
+                self.assertFalse(mgr.reload_on_config_change())
+            # up --start revalidation fail before launch
+            with (
+                mock.patch.object(cli_mod, "_cli_discover_gateway", return_value=win_disc),
+                mock.patch.object(cli_mod, "revalidate_discovered_gateway", side_effect=[True, False]),
+            ):
+                with self.assertRaises(GatewayDiscoveryError):
+                    run_cli(
+                        ["--state-dir", str(state_dir), "up", "--auth-key-stdin", "--no-install-plugin", "--start", "--sidecar-bin", str(fake_bin)],
+                        stdin=io.StringIO("hf_pre_up_start_fail\n"),
+                        stdout=io.StringIO(),
+                        http_json=lambda *a, **kw: {"ok": True, "instanceId": "inst_edge_1", "popManifestB64": "AQID", "rootPubKeyHex": "aa" * 32},
+                    )
+
+            # _try_upgrade_stale_sidecar revalidation failure returns False cleanly
+            mgr_upg = SidecarLifecycleManager(popen_fn=lambda *a, **kw: None, watch_interval_sec=0, stale_upgrade_interval_sec=0.0)
+            mgr_upg._running_stale_sidecar = True
+            mgr_upg._startup_ctx = {"state_dir": str(state_dir), "sidecar_bin": str(fake_bin)}
+            with (
+                mock.patch("hermes_flux_relay.bootstrap.download_sidecar_with_fallback", return_value=fake_bin),
+                mock.patch.object(mgr_upg, "_resolve_gateway_with_evidence", return_value=win_disc),
+                mock.patch.object(hermes_flux_relay, "revalidate_discovered_gateway", return_value=False),
+            ):
+                self.assertFalse(mgr_upg._try_upgrade_stale_sidecar())
+
+        # 7. Remaining env expansion, bound home, POSIX/Win32 trusted reader, scoped records & isolation stdlib branches
+        expand_fn = state_mod._expand_hermes_home_from_env
+        bound_fn = state_mod.resolve_bound_hermes_home
+        self.assertIsNone(expand_fn("   ", {}, platform_name="linux"))
+        self.assertIsNone(expand_fn("%NO_SUCH_VAR%\\h", {}, platform_name="win32"))
+        self.assertIsNone(expand_fn("~/work", {}, platform_name="linux"))
+        self.assertIsNone(bound_fn(explicit_home="   ", env={}, platform_name="linux"))
+        hc_ov_only = types.ModuleType("hermes_constants")
+        hc_ov_only.get_hermes_home_override = lambda: "/override-only"  # type: ignore[attr-defined]
+        hc_ov_only.get_hermes_home = lambda: None  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"hermes_constants": hc_ov_only}):
+            self.assertEqual(bound_fn(platform_name="linux"), Path("/override-only"))
+        with (
+            mock.patch.dict(sys.modules, {"hermes_constants": None}),  # type: ignore[dict-item]
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("HERMES_HOME", None)
+            self.assertIsNotNone(bound_fn(active_host_bound=True, platform_name="linux"))
+
+        with self.assertRaises(ValueError):
+            validate_loopback_gateway_addr("127.0.0.1:abc")
+
+        self.assertEqual(decomp_fn("/a/./b", platform_name="linux")[0].logical_target_dir, Path("/a/b"))  # type: ignore[union-attr]
+        self.assertEqual(decomp_fn("profiles/only", platform_name="linux")[1], "unsupported_profile_layout")
+
+        # POSIX: dir EACCES, logical_dir_unverifiable, streaming oversize
+        p_derr, _ = _make_fake_posix_ops(
+            {(): {"mode": stat.S_IFDIR | 0o700}, ("sub",): {"mode": stat.S_IFDIR | 0o700, "raise_errno": errno.EACCES}}
+        )
+        self.assertEqual(read_posix(Path("/r"), ("sub", "a.json"), posix_ops=p_derr).status, "unsafe")
+        p_lstat, _ = _make_fake_posix_ops({(): {"mode": stat.S_IFDIR | 0o700}, ("a.json",): {"mode": stat.S_IFREG | 0o600, "data": b"ok"}})
+        p_lstat["stat"] = lambda _p: (_ for _ in ()).throw(OSError("no stat"))
+        self.assertEqual(read_posix(Path("/r"), ("a.json",), expected_logical_dir=Path("/r"), posix_ops=p_lstat).status, "unsafe")
+        p_stream, _ = _make_fake_posix_ops({(): {"mode": stat.S_IFDIR | 0o700}, ("a.json",): {"mode": stat.S_IFREG | 0o600, "data": b"123456"}})
+        p_stream["fstat"] = lambda fd: types.SimpleNamespace(
+            st_mode=stat.S_IFDIR | 0o700 if fd == 101 else stat.S_IFREG | 0o600, st_uid=1000, st_dev=1, st_ino=1, st_size=2
+        )
+        self.assertEqual(read_posix(Path("/r"), ("a.json",), max_bytes=4, posix_ops=p_stream).reason, "oversized")
+
+        # Windows: owner_sid_indeterminate, non-ENOENT open fails, info fails, leaf untrusted write ACE
+        w_nosid, _ = _make_fake_win_ops({"C:\\r": {"is_dir": True, "identity": (1, 0, 1)}})
+        w_nosid["current_user_sid"] = lambda: None
+        self.assertEqual(read_win(Path("C:\\r"), ("a.json",), win_ops=w_nosid).reason, "owner_sid_indeterminate")
+        w_racc, _ = _make_fake_win_ops({"C:\\r": {"is_dir": True, "identity": (1, 0, 1), "fail_open_err": 5}})
+        self.assertEqual(read_win(Path("C:\\r"), ("a.json",), win_ops=w_racc).status, "unsafe")
+        w_dacc, _ = _make_fake_win_ops(
+            {"C:\\r": {"is_dir": True, "identity": (1, 0, 1)}, "C:\\r\\sub": {"is_dir": True, "identity": (1, 0, 2), "fail_open_err": 5}}
+        )
+        self.assertEqual(read_win(Path("C:\\r"), ("sub", "a.json"), win_ops=w_dacc).status, "unsafe")
+        w_dinf, _ = _make_fake_win_ops(
+            {"C:\\r": {"is_dir": True, "identity": (1, 0, 1)}, "C:\\r\\sub": {"is_dir": True, "identity": (1, 0, 2), "fail_info": True}}
+        )
+        self.assertEqual(read_win(Path("C:\\r"), ("sub", "a.json"), win_ops=w_dinf).status, "unsafe")
+        w_lacc, _ = _make_fake_win_ops(
+            {"C:\\r": {"is_dir": True, "identity": (1, 0, 1)}, "C:\\r\\a.json": {"is_dir": False, "identity": (1, 0, 2), "fail_open_err": 5}}
+        )
+        self.assertEqual(read_win(Path("C:\\r"), ("a.json",), win_ops=w_lacc).status, "unsafe")
+        w_linf, _ = _make_fake_win_ops(
+            {"C:\\r": {"is_dir": True, "identity": (1, 0, 1)}, "C:\\r\\a.json": {"is_dir": False, "identity": (1, 0, 2), "fail_info": True}}
+        )
+        self.assertEqual(read_win(Path("C:\\r"), ("a.json",), win_ops=w_linf).status, "unsafe")
+        w_lwace, _ = _make_fake_win_ops(
+            {
+                "C:\\r": {"is_dir": True, "identity": (1, 0, 1)},
+                "C:\\r\\a.json": {
+                    "is_dir": False,
+                    "identity": (1, 0, 2),
+                    "dacl": [(0, "S-1-5-32-545", 0x0002)],
+                    "data": b"x",
+                },
+            }
+        )
+        self.assertEqual(read_win(Path("C:\\r"), ("a.json",), win_ops=w_lwace).reason, "leaf_untrusted_write_ace")
+
+        # Scoped runtime records: invalid home, unsafe/malformed JSON, platforms hints & default->named multiplexer scan
+        recs_bad, _, _, reasons_bad = state_mod._collect_scoped_runtime_records(Path("/a\x00b"), platform_name="linux")
+        self.assertEqual(recs_bad, [])
+        self.assertTrue(reasons_bad)
+        with tempfile.TemporaryDirectory() as td:
+            root_h = Path(td) / "hermes"
+            p_sub = root_h / "profiles" / "mux"
+            p_sub.mkdir(parents=True)
+            (root_h / "gateway.pid").write_text("{corrupt", encoding="utf-8")
+            (p_sub / "gateway_state.json").write_text(
+                json.dumps(
+                    {
+                        "served_profiles": ["default"],
+                        "platforms": {"webapp": {"listener_base": "http://127.0.0.1:18755"}},
+                        "pid": 7777,
+                        "start_time": 12345,
+                        "updated_at": 1700000000.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            if os.name != "nt":
+                os.chmod(root_h, 0o700)
+                os.chmod(root_h / "profiles", 0o700)
+                os.chmod(p_sub, 0o700)
+                os.chmod(root_h / "gateway.pid", 0o600)
+                os.chmod(p_sub / "gateway_state.json", 0o600)
+            recs_m, hints_m, _, uns_m = state_mod._collect_scoped_runtime_records(root_h, now=1700000010.0)
+            self.assertTrue(any(addr == "127.0.0.1:18755" for addr, _ in hints_m))
+            self.assertTrue(any(r.pid == 7777 for r in recs_m))
+            self.assertTrue(any("malformed_json" in u for u in uns_m))
+
+        # Isolation stdlib edge lines (leading flow syntax, doc end before second doc, PyYAML import fallback)
+        from hermes_flux_relay import isolation as iso_mod
+
+        self.assertEqual(iso_mod._parse_plugins_isolation_stdlib("[1, 2]\n")[0], "indeterminate")
+        self.assertEqual(iso_mod._parse_plugins_isolation_stdlib("a: 1\n...\n---\nb: 2\n")[0], "indeterminate")
+        with mock.patch.dict(sys.modules, {"yaml": None}):  # type: ignore[dict-item]
+            with tempfile.TemporaryDirectory() as td:
+                h_iso = Path(td)
+                (h_iso / "config.yaml").write_text("plugins:\n  isolation: host\n", encoding="utf-8")
+                if os.name != "nt":
+                    os.chmod(h_iso, 0o700)
+                    os.chmod(h_iso / "config.yaml", 0o600)
+                res_fb = iso_mod.inspect_plugins_isolation(hermes_home=h_iso, env={}, force_stdlib=False)
+                self.assertEqual((res_fb["configuredMode"], res_fb["parserUsed"]), ("host", "stdlib"))
+
+        # 8. Extra stdlib-only branches for Linux stdlib CI margin (resolve_bound_hermes_home, ledger birth, home match, register)
+        hc_nocall = types.ModuleType("hermes_constants")
+        hc_nocall.get_hermes_home = None  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"hermes_constants": hc_nocall}), mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_HOME", None)
+            self.assertIsNone(bound_fn(active_host_bound=False, platform_name="linux"))
+        hc_blank = types.ModuleType("hermes_constants")
+        hc_blank.get_hermes_home = lambda: "   "  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"hermes_constants": hc_blank}), mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_HOME", None)
+            self.assertIsNone(bound_fn(active_host_bound=False, platform_name="linux"))
+        hc_env_eq = types.ModuleType("hermes_constants")
+        hc_env_eq.get_hermes_home = lambda: "/env/same"  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"hermes_constants": hc_env_eq}), mock.patch.dict(os.environ, {"HERMES_HOME": "/env/same"}, clear=False):
+            self.assertEqual(bound_fn(platform_name="linux"), Path("/env/same"))
+        with mock.patch.object(state_mod, "_safe_user_home", return_value=None):
+            self.assertEqual(state_mod._platform_default_hermes_home({}, platform_name="linux"), Path(".") / ".hermes")
+            self.assertEqual(state_mod._platform_default_hermes_home({}, platform_name="win32"), Path(".") / "hermes")
+
+        self.assertEqual(state_mod._parse_ledger_birth({"boot_start": 10.0, "boot_id": "   "}), (None, True))
+        self.assertEqual(state_mod._parse_ledger_birth({"boot_start": -1.0, "boot_id": "b1"}), (None, True))
+        self.assertEqual(state_mod._parse_ledger_birth({"create_time": None}), (None, False))
+        self.assertFalse(state_mod._home_matches_canonical(None, Path("/h")))
+        self.assertFalse(state_mod._home_matches_canonical("   ", Path("/h")))
+        self.assertIsNone(state_mod._normalize_loopback_candidate("127.0.0.1", True))
+        self.assertIsNone(state_mod._normalize_loopback_candidate("10.0.0.1", 9119))
+        self.assertEqual(state_mod._normalize_loopback_candidate("::", 9119), "[::1]:9119")
+
+        # Register on minimal registry lacking register_cli_command & on_unload
+        class _MinReg:
+            def register_platform(self, **_kw: Any) -> None:
+                return None
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(hermes_flux_relay, "_is_running_inside_live_gateway_process", return_value=False),
+        ):
+            os.environ.pop("HERMES_PLUGIN_HOST_PROCESS", None)
+            self.assertIsNotNone(hermes_flux_relay.register(_MinReg()))
+
+
+if __name__ == "__main__":
+    unittest.main()
