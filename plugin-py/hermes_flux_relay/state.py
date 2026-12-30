@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import (
+    AbstractSet,
     Any,
     Callable,
     Dict,
@@ -149,6 +150,7 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 MAX_CONTROL_PLANE_JSON_BYTES = 2 * 1024 * 1024
 MAX_GATEWAY_STATUS_JSON_BYTES = 256 * 1024
+MAX_PROC_ENVIRON_BYTES = 1024 * 1024  # 1 MiB bounded read cap for /proc/<pid> files (R5-05)
 
 
 def read_bounded(resp: Any, max_bytes: int) -> bytes:
@@ -251,6 +253,7 @@ class LiveProcessInfo:
     start_ticks: Optional[int] = None
     clk_tck: int = 100
     create_time: Optional[float] = None
+    inspection_error: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -421,9 +424,15 @@ def _platform_default_hermes_home(
         local_appdata = _lookup_env_case_insensitive(env_map, "LOCALAPPDATA")
         if local_appdata:
             return Path(local_appdata) / f"hermes{suffix}"
+        userprofile = _lookup_env_case_insensitive(env_map, "USERPROFILE")
+        if userprofile and _is_abs_for_platform(userprofile, plat):
+            return Path(userprofile) / "AppData" / "Local" / f"hermes{suffix}"
         uh = _safe_user_home(user_home)
         base = (uh / "AppData" / "Local") if uh is not None else Path(".")
         return base / f"hermes{suffix}"
+    env_home = str(env_map.get("HOME") or "").strip()
+    if env_home and _is_abs_for_platform(env_home, plat):
+        return Path(env_home) / f".hermes{suffix}"
     uh = _safe_user_home(user_home)
     return (uh if uh is not None else Path(".")) / f".hermes{suffix}"
 
@@ -461,9 +470,15 @@ def resolve_bound_hermes_home(
     if explicit_home is None:
         return None
     if explicit_home is not _UNSPECIFIED:
-        if isinstance(explicit_home, PurePath) and explicit_home.is_absolute():
-            return explicit_home  # type: ignore[return-value]
-        raw = str(explicit_home).strip()
+        if isinstance(explicit_home, PurePath):
+            if explicit_home.is_absolute():
+                return explicit_home  # type: ignore[return-value]
+            if plat != "win32" and isinstance(explicit_home, PureWindowsPath) and not explicit_home.drive:
+                raw = explicit_home.as_posix().strip()
+            else:
+                raw = str(explicit_home).strip()
+        else:
+            raw = str(explicit_home).strip()
         if not raw:
             return None
         if env is not None:
@@ -1804,43 +1819,57 @@ def _is_finite_positive_number(val: Any) -> bool:
     )
 
 
-def verify_process_birth(rec_birth: ProcessBirthFingerprint, live: LiveProcessInfo) -> bool:
-    """Verify typed process birth with foreign-boot precedence & exact unit semantics (R2-01, R3-06)."""
-    if not live.alive or live.state == "Z":
-        return False
+def _classify_birth_match(
+    rec_birth: ProcessBirthFingerprint,
+    live: LiveProcessInfo,
+) -> Literal["matched", "mismatched", "unavailable"]:
+    """Distinguish verified birth match, conclusive mismatch, and unavailable OS metadata (R5-01)."""
     if not _is_finite_positive_number(rec_birth.value):
-        return False
+        return "unavailable"
     # Reject known foreign boot BEFORE any epoch fallback (C hermes_cli/process_identity.py:161-172)
     if rec_birth.boot_id is not None:
-        if not live.boot_id or str(rec_birth.boot_id).strip() != str(live.boot_id).strip():
-            return False
+        if not live.boot_id:
+            return "unavailable"
+        if str(rec_birth.boot_id).strip() != str(live.boot_id).strip():
+            return "mismatched"
 
     if rec_birth.kind == "linux_ticks":
         if not isinstance(rec_birth.value, int) or isinstance(rec_birth.value, bool):
-            return False
-        return live.start_ticks is not None and int(live.start_ticks) == int(rec_birth.value)
+            return "unavailable"
+        if live.start_ticks is None:
+            return "unavailable"
+        return "matched" if int(live.start_ticks) == int(rec_birth.value) else "mismatched"
 
     if rec_birth.kind == "epoch_centiseconds":
         if not isinstance(rec_birth.value, int) or isinstance(rec_birth.value, bool):
-            return False
+            return "unavailable"
         if live.create_time is None or not _is_finite_positive_number(live.create_time):
-            return False
-        return round(float(live.create_time) * 100.0) == int(rec_birth.value)
+            return "unavailable"
+        return "matched" if round(float(live.create_time) * 100.0) == int(rec_birth.value) else "mismatched"
 
     if rec_birth.kind == "ledger_boot_seconds":
-        if not rec_birth.boot_id or not live.boot_id or rec_birth.boot_id != live.boot_id:
-            return False
+        if not rec_birth.boot_id or not live.boot_id:
+            return "unavailable"
+        if rec_birth.boot_id != live.boot_id:
+            return "mismatched"
         if live.start_ticks is None or live.clk_tck <= 0:
-            return False
+            return "unavailable"
         live_boot_secs = float(live.start_ticks) / float(live.clk_tck)
-        return live_boot_secs == float(rec_birth.value)
+        return "matched" if live_boot_secs == float(rec_birth.value) else "mismatched"
 
     if rec_birth.kind == "ledger_epoch_seconds":
         if live.create_time is None or not _is_finite_positive_number(live.create_time):
-            return False
-        return abs(float(live.create_time) - float(rec_birth.value)) < 2.0
+            return "unavailable"
+        return "matched" if abs(float(live.create_time) - float(rec_birth.value)) < 2.0 else "mismatched"
 
-    return False
+    return "unavailable"
+
+
+def verify_process_birth(rec_birth: ProcessBirthFingerprint, live: LiveProcessInfo) -> bool:
+    """Verify typed process birth with foreign-boot precedence & exact unit semantics (R2-01, R3-06)."""
+    if not live.alive or live.state == "Z" or live.inspection_error is not None:
+        return False
+    return _classify_birth_match(rec_birth, live) == "matched"
 
 
 class _DefaultOSInspector:
@@ -1876,42 +1905,66 @@ class _DefaultOSInspector:
             pdir = self.proc_root / str(valid_pid)
             try:
                 st_dir = os.stat(pdir)
+            except (FileNotFoundError, ProcessLookupError):
+                return LiveProcessInfo(pid=valid_pid, alive=False)
+            except OSError:
+                return LiveProcessInfo(pid=valid_pid, alive=False, inspection_error="proc_stat_failed")
+            try:
                 stat_txt = (pdir / "stat").read_text(encoding="utf-8", errors="ignore")
-                parsed = _parse_linux_proc_stat(stat_txt)
-                if parsed is None:
-                    return LiveProcessInfo(pid=valid_pid, alive=False)
-                state_ch, start_ticks = parsed
+            except (FileNotFoundError, ProcessLookupError):
+                return LiveProcessInfo(pid=valid_pid, alive=False)
+            except OSError:
+                return LiveProcessInfo(pid=valid_pid, alive=True, uid=int(st_dir.st_uid), inspection_error="proc_stat_unreadable")
+            parsed = _parse_linux_proc_stat(stat_txt)
+            if parsed is None:
+                return LiveProcessInfo(pid=valid_pid, alive=True, uid=int(st_dir.st_uid), inspection_error="proc_stat_unparseable")
+            state_ch, start_ticks = parsed
+            argv: Optional[Tuple[str, ...]]
+            try:
                 raw_cmd = (pdir / "cmdline").read_bytes()
                 argv = tuple(a.decode("utf-8", errors="ignore") for a in raw_cmd.split(b"\x00") if a)
-                pidns = _parse_linux_pidns_link(os.readlink(pdir / "ns" / "pid"))
-                self_pidns = _parse_linux_pidns_link(os.readlink(self.proc_root / "self" / "ns" / "pid"))
-                boot_id_path = self.proc_root / "sys" / "kernel" / "random" / "boot_id"
-                boot_id = boot_id_path.read_text(encoding="utf-8").strip() if boot_id_path.is_file() else None
-                clk_tck = int(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100
-                btime: Optional[float] = None
-                try:
-                    for line in (self.proc_root / "stat").read_text(encoding="utf-8", errors="ignore").splitlines():
-                        if line.startswith("btime "):
-                            btime = float(line.split()[1])
-                            break
-                except (OSError, ValueError):
-                    btime = None
-                create_time = (btime + (start_ticks / float(clk_tck))) if btime is not None else None
-                return LiveProcessInfo(
-                    pid=valid_pid,
-                    alive=(state_ch != "Z"),
-                    state=state_ch,
-                    argv=argv,
-                    uid=int(st_dir.st_uid),
-                    pidns=pidns,
-                    self_pidns=self_pidns,
-                    boot_id=boot_id,
-                    start_ticks=start_ticks,
-                    clk_tck=clk_tck,
-                    create_time=create_time,
-                )
-            except OSError:
+            except (FileNotFoundError, ProcessLookupError):
                 return LiveProcessInfo(pid=valid_pid, alive=False)
+            except OSError:
+                argv = None
+            try:
+                pidns = _parse_linux_pidns_link(os.readlink(pdir / "ns" / "pid"))
+            except OSError:
+                pidns = None
+            try:
+                self_pidns = _parse_linux_pidns_link(os.readlink(self.proc_root / "self" / "ns" / "pid"))
+            except OSError:
+                self_pidns = None
+            boot_id: Optional[str] = None
+            boot_id_path = self.proc_root / "sys" / "kernel" / "random" / "boot_id"
+            try:
+                if boot_id_path.is_file():
+                    boot_id = boot_id_path.read_text(encoding="utf-8").strip() or None
+            except OSError:
+                boot_id = None
+            clk_tck = int(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100
+            btime: Optional[float] = None
+            try:
+                for line in (self.proc_root / "stat").read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("btime "):
+                        btime = float(line.split()[1])
+                        break
+            except (OSError, ValueError):
+                btime = None
+            create_time = (btime + (start_ticks / float(clk_tck))) if btime is not None else None
+            return LiveProcessInfo(
+                pid=valid_pid,
+                alive=(state_ch != "Z"),
+                state=state_ch,
+                argv=argv,
+                uid=int(st_dir.st_uid),
+                pidns=pidns,
+                self_pidns=self_pidns,
+                boot_id=boot_id,
+                start_ticks=start_ticks,
+                clk_tck=clk_tck,
+                create_time=create_time,
+            )
 
         if self.platform_name == "win32":
             if not is_pid_alive(valid_pid):
@@ -1941,7 +1994,7 @@ class _DefaultOSInspector:
                 create_time=_read_darwin_process_create_time(valid_pid),
             )
 
-        return LiveProcessInfo(pid=valid_pid, alive=False)
+        return LiveProcessInfo(pid=valid_pid, alive=False, inspection_error="unsupported_platform")
 
 
 # ---------------------------------------------------------------------------
@@ -2097,47 +2150,193 @@ def _parse_url_loopback_candidate(raw_url: Any) -> Optional[str]:
         return None
 
 
-def _read_proc_effective_hermes_home(
+def _read_proc_file_bounded_nofollow(
     entry: Path,
+    filename: str,
     *,
-    platform_name: str = "linux",
-) -> Tuple[Optional[str], str]:
-    """Read /proc/<pid>/environ (pure stdlib) and derive the process's effective HERMES_HOME.
+    max_bytes: int = MAX_PROC_ENVIRON_BYTES,
+    proc_ops: Optional[Mapping[str, Any]] = None,
+) -> Tuple[Optional[bytes], str]:
+    """Read /proc/<pid>/<file> via handle-pinned O_NOFOLLOW + dir_fd (or lstat check) with strict cap+1 bound (R5-05)."""
+    use_dirfd = proc_ops is not None or (
+        os.name != "nt" and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+    )
+    if use_dirfd:
+        open_fn = proc_ops["open"] if proc_ops is not None else os.open
+        fstat_fn = proc_ops["fstat"] if proc_ops is not None else os.fstat
+        read_fn = proc_ops["read"] if proc_ops is not None else os.read
+        close_fn = proc_ops["close"] if proc_ops is not None else os.close
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        dir_fd: Optional[int] = None
+        file_fd: Optional[int] = None
+        try:
+            try:
+                dir_fd = open_fn(str(entry), dir_flags)
+            except FileNotFoundError:
+                return None, "missing"
+            except OSError:
+                return None, "unreadable"
 
-    Returns ``(effective_home_or_none, status)`` where status is one of:
-    - ``"ok"``: derived from explicit ``HERMES_HOME`` or ``<HOME>/.hermes``
-    - ``"missing"``: ``environ`` file does not exist (exited process or synthetic test without environ)
-    - ``"unreadable"``: ``PermissionError`` / other ``OSError`` reading ``environ``
-    - ``"unattributable"``: ``environ`` readable but contains neither usable ``HERMES_HOME`` nor ``HOME``
-    """
+            st_dir = fstat_fn(dir_fd)
+            if not stat.S_ISDIR(st_dir.st_mode):
+                return None, "unreadable"
+
+            try:
+                file_fd = open_fn(filename, file_flags, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return None, "missing"
+            except OSError:
+                return None, "unreadable"
+
+            st_file = fstat_fn(file_fd)
+            if not stat.S_ISREG(st_file.st_mode):
+                return None, "unreadable"
+
+            chunks: List[bytes] = []
+            total = 0
+            limit = max_bytes + 1
+            while total < limit:
+                want = min(65536, limit - total)
+                chunk = read_fn(file_fd, want)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > max_bytes:
+                return None, "unreadable"
+            return b"".join(chunks), "ok"
+        except OSError:
+            return None, "unreadable"
+        finally:
+            if file_fd is not None:
+                try:
+                    close_fn(file_fd)
+                except OSError:
+                    pass
+            if dir_fd is not None:
+                try:
+                    close_fn(dir_fd)
+                except OSError:
+                    pass
+
+    # Fallback path on platforms lacking O_NOFOLLOW/O_DIRECTORY (e.g. Windows synthetic proc_root)
     try:
-        raw_env = (entry / "environ").read_bytes()
+        st_dir = os.lstat(entry)
     except FileNotFoundError:
         return None, "missing"
     except OSError:
         return None, "unreadable"
-    env_vars: Dict[str, str] = {}
+    if (
+        stat.S_ISLNK(st_dir.st_mode)
+        or not stat.S_ISDIR(st_dir.st_mode)
+        or bool(getattr(st_dir, "st_file_attributes", 0) & _WIN_FILE_ATTRIBUTE_REPARSE_POINT)
+    ):
+        return None, "unreadable"
+
+    target_path = entry / filename
+    try:
+        st_file = os.lstat(target_path)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "unreadable"
+    if (
+        stat.S_ISLNK(st_file.st_mode)
+        or not stat.S_ISREG(st_file.st_mode)
+        or bool(getattr(st_file, "st_file_attributes", 0) & _WIN_FILE_ATTRIBUTE_REPARSE_POINT)
+    ):
+        return None, "unreadable"
+
+    try:
+        with open(target_path, "rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "unreadable"
+    if len(raw) > max_bytes:
+        return None, "unreadable"
+    return raw, "ok"
+
+
+def _decode_strict_utf8_env_value(raw_val: bytes) -> Optional[str]:
+    """Decode an environ value strictly as UTF-8 without dropping invalid bytes (R5-04)."""
+    try:
+        return raw_val.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+
+
+def _read_proc_effective_hermes_home(
+    entry: Path,
+    *,
+    platform_name: str = "linux",
+    max_bytes: int = MAX_PROC_ENVIRON_BYTES,
+    proc_ops: Optional[Mapping[str, Any]] = None,
+) -> Tuple[Optional[str], str]:
+    """Read /proc/<pid>/environ safely and derive the process's effective HERMES_HOME (R5-04, R5-05).
+
+    Returns ``(effective_home_or_none, status)`` where status is one of:
+    - ``"ok"``: derived from explicit ``HERMES_HOME`` or ``<HOME>/.hermes``
+    - ``"missing"``: ``environ`` file does not exist
+    - ``"unreadable"``: ``PermissionError``, symlink, overflow (> max_bytes), or other ``OSError``
+    - ``"unattributable"``: ``environ`` readable but attribution data is missing, relative, or non-UTF-8
+    """
+    raw_env, read_status = _read_proc_file_bounded_nofollow(
+        entry,
+        "environ",
+        max_bytes=max_bytes,
+        proc_ops=proc_ops,
+    )
+    if read_status != "ok" or raw_env is None:
+        return None, read_status
+
+    raw_vars: Dict[bytes, bytes] = {}
     for item in raw_env.split(b"\0"):
         if not item or b"=" not in item:
             continue
         k_b, v_b = item.split(b"=", 1)
-        k = k_b.decode("utf-8", errors="ignore").strip()
-        if k:
-            env_vars[k] = v_b.decode("utf-8", errors="ignore")
-    raw_hh = str(env_vars.get("HERMES_HOME") or "").strip()
-    if raw_hh:
-        expanded = _expand_hermes_home_from_env(raw_hh, env_vars, platform_name=platform_name)
-        if expanded is not None:
-            return (
-                expanded.as_posix()
-                if (platform_name != "win32" and isinstance(expanded, PureWindowsPath) and not expanded.drive)
-                else str(expanded)
-            ), "ok"
-        return None, "unattributable"
-    raw_home = str(env_vars.get("HOME") or "").strip()
-    if raw_home and _is_abs_for_platform(raw_home, platform_name):
-        suffix = str(env_vars.get("HERMES_DATA_DIR_SUFFIX") or "")
-        return posixpath.join(raw_home, f".hermes{suffix}"), "ok"
+        if k_b:
+            raw_vars[k_b] = v_b
+
+    raw_hh_b = raw_vars.get(b"HERMES_HOME")
+    if raw_hh_b is not None:
+        raw_hh_dec = _decode_strict_utf8_env_value(raw_hh_b)
+        if raw_hh_dec is None:
+            return None, "unattributable"
+        raw_hh = raw_hh_dec.strip()
+        if raw_hh:
+            strict_env: Dict[str, str] = {}
+            for k_b, v_b in raw_vars.items():
+                k_s = _decode_strict_utf8_env_value(k_b)
+                v_s = _decode_strict_utf8_env_value(v_b)
+                if k_s is not None and v_s is not None:
+                    strict_env[k_s] = v_s
+            expanded = _expand_hermes_home_from_env(raw_hh, strict_env, platform_name=platform_name)
+            if expanded is not None:
+                return (
+                    expanded.as_posix()
+                    if (platform_name != "win32" and isinstance(expanded, PureWindowsPath) and not expanded.drive)
+                    else str(expanded)
+                ), "ok"
+            return None, "unattributable"
+
+    raw_home_b = raw_vars.get(b"HOME")
+    if raw_home_b is not None:
+        raw_home_dec = _decode_strict_utf8_env_value(raw_home_b)
+        if raw_home_dec is None:
+            return None, "unattributable"
+        raw_home = raw_home_dec.strip()
+        if raw_home and _is_abs_for_platform(raw_home, platform_name):
+            raw_suffix_b = raw_vars.get(b"HERMES_DATA_DIR_SUFFIX")
+            suffix = ""
+            if raw_suffix_b is not None:
+                suffix_dec = _decode_strict_utf8_env_value(raw_suffix_b)
+                if suffix_dec is None:
+                    return None, "unattributable"
+                suffix = suffix_dec
+            return posixpath.join(raw_home, f".hermes{suffix}"), "ok"
     return None, "unattributable"
 
 
@@ -2145,16 +2344,15 @@ def _scan_proc_gateway_candidates_with_flags(
     proc_root: Optional[Path] = None,
     *,
     target_home: Optional[Path] = None,
-    is_scoped_non_default: bool = False,
-    has_scoped_os_joined: bool = False,
     platform_name: Optional[str] = None,
+    proc_ops: Optional[Mapping[str, Any]] = None,
+    max_environ_bytes: int = MAX_PROC_ENVIRON_BYTES,
 ) -> Tuple[List[str], Set[str]]:
-    """Scan /proc/<pid>/cmdline for serve/dashboard candidates filtered by /proc/<pid>/environ HERMES_HOME (VPS-F2)."""
+    """Scan /proc/<pid>/cmdline for serve/dashboard candidates filtered fail-closed by /proc/<pid>/environ (VPS-F2, R5-04, R5-05)."""
     root = proc_root if proc_root is not None else Path("/proc")
     if not root.is_dir():
         return [], set()
     plat = sys.platform if platform_name is None else platform_name
-    is_real_proc = proc_root is None or root == Path("/proc")
     canonical_target: Optional[PurePath] = None
     if target_home is not None:
         decomp_t, err_t = decompose_hermes_home_layout(target_home, platform_name=plat)
@@ -2172,11 +2370,13 @@ def _scan_proc_gateway_candidates_with_flags(
     for entry in entries:
         if not entry.name.isdigit():
             continue
-        try:
-            raw = (entry / "cmdline").read_bytes()
-        except OSError:
-            continue
-        if not raw:
+        raw, cmd_st = _read_proc_file_bounded_nofollow(
+            entry,
+            "cmdline",
+            max_bytes=max_environ_bytes,
+            proc_ops=proc_ops,
+        )
+        if cmd_st != "ok" or not raw:
             continue
         argv = [arg.decode("utf-8", errors="ignore") for arg in raw.split(b"\0") if arg]
         if not argv:
@@ -2187,16 +2387,16 @@ def _scan_proc_gateway_candidates_with_flags(
         if not any(sub in argv for sub in ("serve", "dashboard")):
             continue
         if canonical_target is not None:
-            proc_home, env_status = _read_proc_effective_hermes_home(entry, platform_name=plat)
-            if env_status == "ok" and proc_home is not None:
-                if not _home_matches_canonical(proc_home, canonical_target, platform_name=plat):
-                    continue
-            elif env_status in ("unreadable", "unattributable"):
-                if is_real_proc or is_scoped_non_default:
-                    continue
-            else:  # env_status == "missing"
-                if is_real_proc or has_scoped_os_joined:
-                    continue
+            proc_home, env_status = _read_proc_effective_hermes_home(
+                entry,
+                platform_name=plat,
+                max_bytes=max_environ_bytes,
+                proc_ops=proc_ops,
+            )
+            if env_status != "ok" or proc_home is None:
+                continue
+            if not _home_matches_canonical(proc_home, canonical_target, platform_name=plat):
+                continue
         host: Any = "127.0.0.1"
         port: Any = None
         is_isolated = "--isolated" in argv
@@ -2351,7 +2551,8 @@ def _home_matches_canonical(raw_home: Any, canonical_home: PurePath, *, platform
     if not native_match:
         if plat == "win32":
             return ntpath.normcase(ntpath.normpath(raw_s)) == ntpath.normcase(ntpath.normpath(str(canonical_home)))
-        return posixpath.normpath(raw_s) == posixpath.normpath(str(canonical_home))
+        c_s = canonical_home.as_posix() if (isinstance(canonical_home, PureWindowsPath) and not canonical_home.drive) else str(canonical_home)
+        return posixpath.normpath(raw_s) == posixpath.normpath(c_s)
     try:
         cand = Path(raw_s).expanduser().resolve(strict=False)
         return cand == canonical_home
@@ -2563,7 +2764,7 @@ def _collect_scoped_runtime_records(
 
     _ingest_gateway_files(target_home, expected_canonical=decomp.canonical_home)
 
-    # Source 4: .webapp-isolated-owner.json ({"pid", "ct"}, NO port)
+    # Source 4: .webapp-isolated-owner.json ({"pid", "ct"}, NO port; always isolated=True, R5-02)
     iso_raw, iso_st, _ = _read_json(target_home, (".webapp-isolated-owner.json",))
     if iso_st == "ok" and isinstance(iso_raw, dict):
         pid_val = _is_valid_pid_value(iso_raw.get("pid"))
@@ -2575,6 +2776,7 @@ def _collect_scoped_runtime_records(
                     pid=pid_val,
                     birth=ProcessBirthFingerprint(kind=start_kind, value=int(ct_val)),
                     purpose="gateway",
+                    isolated=True,
                 )
             )
 
@@ -2635,12 +2837,73 @@ def _collect_scoped_runtime_records(
     return records, hints, isolated_addrs, unsafe_reasons
 
 
-def _owner_matches_current(live: LiveProcessInfo, inspector: Any, platform_name: str) -> bool:
+def _classify_owner_match(
+    live: LiveProcessInfo,
+    inspector: Any,
+    platform_name: str,
+) -> Literal["matched", "mismatched", "unavailable"]:
     if platform_name == "win32":
         cur_sid = inspector.current_owner_sid()
-        return bool(cur_sid and live.owner_sid and cur_sid == live.owner_sid)
+        if not cur_sid or not live.owner_sid:
+            return "unavailable"
+        return "matched" if cur_sid == live.owner_sid else "mismatched"
     cur_uid = inspector.current_uid()
-    return cur_uid is not None and live.uid is not None and int(live.uid) == int(cur_uid)
+    if cur_uid is None or live.uid is None:
+        return "unavailable"
+    return "matched" if int(live.uid) == int(cur_uid) else "mismatched"
+
+
+def _classify_record_identity(
+    rec: _TrustedRuntimeRecord,
+    live: LiveProcessInfo,
+    inspector: Any,
+    platform_name: str,
+    *,
+    conflicting_pids: AbstractSet[int] = frozenset(),
+) -> Literal["verified_live", "conclusively_stale", "conflicting", "unavailable"]:
+    """4-state process identity classifier separating positive proof from negative evidence (R5-01)."""
+    if rec.pid in conflicting_pids:
+        return "conflicting"
+    if live.inspection_error is not None:
+        return "unavailable"
+    if not live.alive or live.state == "Z":
+        return "conclusively_stale"
+
+    if platform_name.startswith("linux"):
+        if not live.self_pidns or not live.pidns:
+            pidns_state: Literal["matched", "mismatched", "unavailable"] = "unavailable"
+        elif live.self_pidns != live.pidns or (rec.pidns is not None and rec.pidns != live.pidns):
+            pidns_state = "mismatched"
+        else:
+            pidns_state = "matched"
+    else:
+        pidns_state = "matched"
+
+    owner_state = _classify_owner_match(live, inspector, platform_name)
+    birth_state = _classify_birth_match(rec.birth, live)
+    if not live.argv:
+        argv_state: Literal["matched", "mismatched", "unavailable"] = "unavailable"
+    elif _pid_is_hermes_process(live.argv):
+        argv_state = "matched"
+    else:
+        argv_state = "mismatched"
+
+    if pidns_state == "matched" and owner_state == "matched" and birth_state == "matched" and argv_state == "matched":
+        return "verified_live"
+    if pidns_state == "mismatched" or owner_state == "mismatched":
+        return "conclusively_stale"
+    if birth_state == "mismatched":
+        foreign_boot = bool(
+            rec.birth.boot_id is not None
+            and live.boot_id
+            and str(rec.birth.boot_id).strip() != str(live.boot_id).strip()
+        )
+        if pidns_state == "unavailable" and not foreign_boot:
+            return "unavailable"
+        return "conclusively_stale"
+    if argv_state == "mismatched" and pidns_state == "matched" and owner_state == "matched":
+        return "conclusively_stale"
+    return "unavailable"
 
 
 def _record_matches_live_process(
@@ -2649,18 +2912,7 @@ def _record_matches_live_process(
     inspector: Any,
     platform_name: str,
 ) -> bool:
-    if not live.alive or live.state == "Z":
-        return False
-    if not _owner_matches_current(live, inspector, platform_name):
-        return False
-    if not _pid_is_hermes_process(live.argv):
-        return False
-    if platform_name.startswith("linux"):
-        if not live.self_pidns or not live.pidns or live.self_pidns != live.pidns:
-            return False
-        if rec.pidns is not None and rec.pidns != live.pidns:
-            return False
-    return verify_process_birth(rec.birth, live)
+    return _classify_record_identity(rec, live, inspector, platform_name) == "verified_live"
 
 
 def _detect_same_pid_birth_conflicts(records: Sequence[_TrustedRuntimeRecord]) -> Set[int]:
@@ -2851,8 +3103,8 @@ def _build_discovery_candidates(
     extra_hints: Optional[Sequence[str]] = None,
     include_default_hint: bool = True,
     collect_listeners_when_empty: bool = True,
-) -> Tuple[List[str], List[str], List[_TrustedRuntimeRecord], Optional[List[ListenerSocket]]]:
-    """Single shared candidate pipeline used by BOTH collect_gateway_candidates and discover_gateway_with_evidence (D05)."""
+) -> Tuple[List[str], List[str], List[_TrustedRuntimeRecord], Optional[List[ListenerSocket]], Set[int]]:
+    """Single shared candidate pipeline used by BOTH collect_gateway_candidates and discover_gateway_with_evidence (D05, R5-01..R5-03)."""
     records, scoped_hints, pidless_isolated_addrs, _unsafe_reasons = _collect_scoped_runtime_records(
         home,
         now=now,
@@ -2865,68 +3117,91 @@ def _build_discovery_candidates(
     valid_records = [r for r in records if r.pid not in conflicting_pids]
 
     listeners_s1: Optional[List[ListenerSocket]] = None
-    if collect_listeners_when_empty or valid_records:
+    if collect_listeners_when_empty or records:
         listeners_s1 = inspector.collect_listeners()
 
-    # Evaluate OS liveness & birth matching once per unique PID in valid_records (VPS-F1)
+    # Classify EVERY record (including conflicting ones) with the 4-state identity classifier (R5-01)
     live_by_pid: Dict[int, LiveProcessInfo] = {}
-    rec_pids: Dict[int, List[_TrustedRuntimeRecord]] = {}
-    for r in valid_records:
-        rec_pids.setdefault(r.pid, []).append(r)
+    valid_records_by_pid: Dict[int, List[_TrustedRuntimeRecord]] = {}
+    for r in records:
         if r.pid not in live_by_pid:
             live_by_pid[r.pid] = inspector.inspect_process(r.pid)
+        if r.pid not in conflicting_pids:
+            valid_records_by_pid.setdefault(r.pid, []).append(r)
 
-    live_verified_rec_ids: Set[int] = set()
-    for r in valid_records:
-        if _record_matches_live_process(r, live_by_pid[r.pid], inspector, plat):
-            live_verified_rec_ids.add(id(r))
+    rec_state: Dict[int, Literal["verified_live", "conclusively_stale", "conflicting", "unavailable"]] = {
+        id(r): _classify_record_identity(
+            r,
+            live_by_pid[r.pid],
+            inspector,
+            plat,
+            conflicting_pids=conflicting_pids,
+        )
+        for r in records
+    }
 
+    # Negative isolation evidence preserved separately from positive proof (R5-01, R5-02):
+    # Any PID with a verified_live, unavailable, or conflicting isolated record is blocked.
+    isolated_blocked_pids: Set[int] = {
+        r.pid
+        for r in records
+        if r.isolated and rec_state[id(r)] in ("verified_live", "unavailable", "conflicting")
+    }
+
+    # Positive OS socket join ONLY for verified_live incarnations (R5-01)
     os_joined_addrs: List[str] = []
-    live_non_isolated_addrs: Set[str] = set()
-    live_listener_addrs: Set[str] = {sock.canonical_addr for sock in (listeners_s1 or ())}
-    if listeners_s1 is not None and valid_records:
+    unique_live_non_isolated_addrs: Set[str] = set()
+    if listeners_s1 is not None:
+        pids_by_addr: Dict[str, Set[int]] = {}
         for sock in listeners_s1:
-            if sock.pid in rec_pids:
-                if any((not r.isolated) and (id(r) in live_verified_rec_ids) for r in rec_pids[sock.pid]):
-                    live_non_isolated_addrs.add(sock.canonical_addr)
+            pids_by_addr.setdefault(sock.canonical_addr, set()).add(sock.pid)
+            if any(rec_state[id(r)] == "verified_live" for r in valid_records_by_pid.get(sock.pid, ())):
                 if sock.canonical_addr not in os_joined_addrs:
                     os_joined_addrs.append(sock.canonical_addr)
+        # Release a historical isolated address ONLY when a SINGLE unique verified_live non-isolated
+        # owner for the selected home holds that listening socket (R5-01).
+        for addr, addr_pids in pids_by_addr.items():
+            if len(addr_pids) != 1:
+                continue
+            sole_pid = next(iter(addr_pids))
+            if sole_pid in isolated_blocked_pids:
+                continue
+            if any(
+                (not r.isolated) and rec_state[id(r)] == "verified_live"
+                for r in valid_records_by_pid.get(sole_pid, ())
+            ):
+                unique_live_non_isolated_addrs.add(addr)
 
     home_is_non_default = _is_non_default_scoped_home(home, env_map, plat)
-    explicit_env_home = bool(str(env_map.get("HERMES_HOME") or "").strip())
 
     proc_cands, proc_isolated = _scan_proc_gateway_candidates_with_flags(
         proc_root=proc_root,
         target_home=home,
-        is_scoped_non_default=home_is_non_default,
-        has_scoped_os_joined=bool(os_joined_addrs),
         platform_name=plat,
     )
 
-    # Assemble liveness-gated isolated_addrs (VPS-F1):
-    # - Live OS-verified isolated records ALWAYS exclude their hint_addr and OS-joined sockets.
-    # - Dead / birth-mismatched historical isolated ledger rows MUST NOT exclude an address held
-    #   by a live OS-verified non-isolated owner (or another active listener when the isolated PID is dead).
-    # - PID-less isolated hints fail closed unless overridden by a live OS-verified non-isolated owner.
+    # Assemble strict negative isolated_addrs (R5-01, R5-02):
+    # - verified_live / unavailable / conflicting isolated records ALWAYS exclude hint_addr AND all
+    #   listening sockets on that PID across every hint source (0 probes).
+    # - conclusively_stale isolated rows & PID-less isolated hints release an address ONLY when a
+    #   unique verified_live non-isolated owner for the selected home holds that listening socket.
     isolated_addrs: Set[str] = set(proc_isolated)
     for addr in pidless_isolated_addrs:
-        if addr not in live_non_isolated_addrs:
+        if addr not in unique_live_non_isolated_addrs:
             isolated_addrs.add(addr)
-    for r in valid_records:
+    for r in records:
         if not r.isolated:
             continue
-        if id(r) in live_verified_rec_ids:
+        st = rec_state[id(r)]
+        if st in ("verified_live", "unavailable", "conflicting"):
             if r.hint_addr:
                 isolated_addrs.add(r.hint_addr)
             if listeners_s1 is not None:
                 for sock in listeners_s1:
                     if sock.pid == r.pid:
                         isolated_addrs.add(sock.canonical_addr)
-        elif r.hint_addr:
-            if r.hint_addr not in live_non_isolated_addrs and (
-                listeners_s1 is None or r.hint_addr not in live_listener_addrs
-            ):
-                isolated_addrs.add(r.hint_addr)
+        elif r.hint_addr and r.hint_addr not in unique_live_non_isolated_addrs:
+            isolated_addrs.add(r.hint_addr)
 
     combined: List[str] = []
 
@@ -2956,18 +3231,15 @@ def _build_discovery_candidates(
             except ValueError:
                 pass
 
-    # VPS-F2: Do not append unscoped DEFAULT_GATEWAY_ADDR (127.0.0.1:9119) when:
-    # (a) scoped OS-joined live listeners already exist for this HERMES_HOME, OR
-    # (b) HERMES_HOME is explicitly scoped to a non-default home (via env or scoped hints).
-    suppress_default_9119 = bool(os_joined_addrs) or (
-        home_is_non_default and (explicit_env_home or bool(scoped_hints))
-    )
+    # VPS-F2 & R5-03: Suppress ONLY the synthetic DEFAULT_GATEWAY_ADDR (127.0.0.1:9119) fallback
+    # when the resolved home scope is non-default OR a verified OS join exists.
+    suppress_default_9119 = bool(os_joined_addrs) or home_is_non_default
     if include_default_hint and not suppress_default_9119:
         _add_cand(DEFAULT_GATEWAY_ADDR)
 
     excluded_in_combined = [c for c in combined if (not allow_isolated and c in isolated_addrs)]
     eligible = [c for c in combined if (allow_isolated or c not in isolated_addrs)]
-    return eligible, excluded_in_combined, valid_records, listeners_s1
+    return eligible, excluded_in_combined, valid_records, listeners_s1, isolated_blocked_pids
 
 
 def collect_gateway_candidates(
@@ -2988,7 +3260,7 @@ def collect_gateway_candidates(
     plat = sys.platform if platform_name is None else platform_name
     home = resolve_hermes_home_dir(hermes_home, env=env, platform_name=plat)
     inspector = os_inspector or _DefaultOSInspector(proc_root=proc_root, platform_name=plat)
-    eligible, _, _, _ = _build_discovery_candidates(
+    eligible, _, _, _, _ = _build_discovery_candidates(
         home=home,
         inspector=inspector,
         env_map=env_map,
@@ -3042,7 +3314,7 @@ def discover_gateway_with_evidence(
     home = resolve_hermes_home_dir(hermes_home, env=env, platform_name=plat)
     inspector = os_inspector or _DefaultOSInspector(proc_root=proc_root, platform_name=plat)
 
-    eligible, excluded_in_combined, valid_records, listeners_s1 = _build_discovery_candidates(
+    eligible, excluded_in_combined, valid_records, listeners_s1, isolated_blocked_pids = _build_discovery_candidates(
         home=home,
         inspector=inspector,
         env_map=env_map,
@@ -3135,6 +3407,8 @@ def discover_gateway_with_evidence(
         if len(s2.owner_pids) != 1:
             return None
         owner_pid = next(iter(s2.owner_pids))
+        if not allow_isolated and owner_pid in isolated_blocked_pids:
+            return None
         live = inspector.inspect_process(owner_pid)
         # Filter candidate records matching this PID (and standalone purpose when required)
         pid_recs = [
@@ -3283,7 +3557,7 @@ def discover_gateway_with_evidence(
             code="DISCOVERY_AMBIGUOUS_UNGATED",
         )
 
-    tried = ", ".join(eligible) if eligible else DEFAULT_GATEWAY_ADDR
+    tried = ", ".join(eligible) if eligible else "none"
     raise GatewayDiscoveryError(
         f"No verified local Hermes Gateway found (tried: {tried}). "
         "Ensure Hermes backend (`hermes serve` / `hermes dashboard`) is running or set HERMES_GATEWAY_ADDR=127.0.0.1:<port>."

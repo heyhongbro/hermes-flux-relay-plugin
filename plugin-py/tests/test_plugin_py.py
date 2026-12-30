@@ -927,11 +927,14 @@ class PluginPyTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Fake /proc entry for port 19999
+            # Fake /proc entry for port 19999 with matching HERMES_HOME environ evidence (R5-05)
             proc_root = root / "proc"
             (proc_root / "12345").mkdir(parents=True)
             (proc_root / "12345" / "cmdline").write_bytes(
                 b"python3\x00/root/.local/bin/hermes\x00dashboard\x00--port\x0019999\x00"
+            )
+            (proc_root / "12345" / "environ").write_bytes(
+                f"HERMES_HOME={hermes_home}\x00".encode("utf-8")
             )
 
             cands = collect_gateway_candidates(
