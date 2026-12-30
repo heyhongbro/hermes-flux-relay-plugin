@@ -627,7 +627,11 @@ def decompose_hermes_home_layout(
 ) -> Tuple[Optional[DecomposedHermesHome], Optional[str]]:
     """Inspect raw path components BEFORE lexical collapse using target-flavor PurePath (D02, R5-05)."""
     plat = sys.platform if platform_name is None else platform_name
-    raw_str = str(target_home)
+    raw_str = (
+        target_home.as_posix()
+        if (plat != "win32" and isinstance(target_home, PureWindowsPath) and not target_home.drive)
+        else str(target_home)
+    )
     if not raw_str.strip():
         return None, "empty_path"
     if "\x00" in raw_str:

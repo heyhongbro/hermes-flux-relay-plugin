@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -556,7 +557,19 @@ class Stage1CPluginIsolationTests(unittest.TestCase):
             )
             try:
                 assert gw_proc.stdout is not None
-                ready_line = gw_proc.stdout.readline()
+                # Bounded readiness-pipe read (5s deadline, matching PY-1C-19 / R2-04)
+                ready_box: List[str] = []
+                ready_ev = threading.Event()
+
+                def _read_ready() -> None:
+                    assert gw_proc.stdout is not None
+                    ready_box.append(gw_proc.stdout.readline())
+                    ready_ev.set()
+
+                rt = threading.Thread(target=_read_ready, daemon=True)
+                rt.start()
+                self.assertTrue(ready_ev.wait(timeout=5.0), "timed out waiting for PY-1C-29 subprocess readiness line")
+                ready_line = ready_box[0] if ready_box else ""
                 self.assertTrue(ready_line.strip())
                 ready = json.loads(ready_line)
                 child_pid = int(ready["pid"])

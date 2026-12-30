@@ -873,7 +873,8 @@ class Stage1CDashboardSecurityTests(unittest.TestCase):
         expected_code: str,
         expected_detail: str,
     ) -> None:
-        # Original-router regression control (works even on BASE without handle_plugin_enroll_request, D13)
+        # Direct validator regression control (works on BASE without handle_plugin_enroll_request;
+        # full mounted-router ASGI regression is covered separately by test_original_router_asgi_guard_regression_control)
         direct_rej = validate_enroll_security_headers(
             headers=dict(req.headers.items()),
             client_host=req.client.host,
@@ -1174,7 +1175,124 @@ class Stage1CDashboardSecurityTests(unittest.TestCase):
             self.assertEqual(b_500["code"], "ENROLL_INTERNAL_ERROR")
             self.assertNotIn("hf_pre_leak_secret_500", b_500["detail"])
 
-    # PY-1C-41: Mandatory Real FastAPI/Starlette/httpx ASGI Lane — BOTH Mounted Bridges + Upstream with_hosted_admission (D10, D13)
+    # Independent unchanged-original-router ASGI regression control (touches ZERO Stage 1C extracted names! R2-05)
+    def test_original_router_asgi_guard_regression_control(self) -> None:
+        from hermes_flux_relay import dashboard_api as dapi
+
+        require_host = os.environ.get("HERMES_REQUIRE_HOST_TESTS") == "1"
+        require_upstream_wrapper = os.environ.get("HERMES_REQUIRE_UPSTREAM_HOSTED_ADMISSION") == "1"
+        try:
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+        except ImportError:
+            if require_host:
+                self.fail("FastAPI/httpx TestClient is mandatory in host CI lanes (HERMES_REQUIRE_HOST_TESTS=1)")
+            # In stdlib-only minimal env, verify build_dashboard_router fails closed and direct validator covers all 17 rows
+            with self.assertRaises(RuntimeError):
+                dapi.build_dashboard_router()
+            for tag, auth_req, hdrs, client_ip, exp_code, exp_detail in self._SHARED_GUARD_MATRIX:
+                self.assertEqual(
+                    validate_enroll_security_headers(headers=hdrs, client_host=client_ip, auth_required=auth_req),
+                    (403, exp_code, exp_detail),
+                    tag,
+                )
+            return
+
+        try:
+            from hermes_cli.plugin_host_http_auth import with_hosted_admission  # type: ignore[import-not-found]
+        except ImportError:
+            if require_upstream_wrapper:
+                self.fail(
+                    "hermes_cli.plugin_host_http_auth.with_hosted_admission is mandatory in Hermes host CI lanes "
+                    "(HERMES_REQUIRE_UPSTREAM_HOSTED_ADMISSION=1)"
+                )
+
+            def with_hosted_admission(app, authenticated):  # type: ignore[misc]
+                async def scoped(scope, receive, send):
+                    state = dict(scope.get("state") or {})
+                    state["hosted_http_authenticated"] = authenticated is True
+                    await app({**scope, "state": state}, receive, send)
+
+                return scoped
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "orig-router-state"
+            save_config(state_dir, {"hostname": "orig-router-sentinel"})
+            before = self._snapshot_dir(state_dir)
+            exchanges_orig: list[object] = []
+
+            def _make_orig_asgi(*, hosted_flag: bool | None, auth_required: bool | None, session_obj: object | None = None):
+                app = FastAPI()
+                app.state.auth_required = auth_required
+                if session_obj is not None:
+                    @app.middleware("http")
+                    async def _set_session(request, call_next):
+                        request.state.session = session_obj
+                        return await call_next(request)
+
+                app.include_router(
+                    dapi.build_dashboard_router(
+                        state_dir=state_dir,
+                        http_json=lambda *a, **kw: (
+                            exchanges_orig.append((a, kw)),
+                            {
+                                "ok": True,
+                                "instanceId": "inst_orig_router_200",
+                                "popManifestB64": "bWFuaWZlc3Q=",
+                                "rootPubKeyHex": ROOT_VK_A,
+                            },
+                        )[1],
+                    ),
+                    prefix="/api/plugins/hermes-flux-relay",
+                )
+                wrapped = with_hosted_admission(app, hosted_flag) if hosted_flag is not None else app
+                receive_count = {"n": 0}
+
+                async def _counting_app(scope, receive, send):
+                    async def _counted_receive():
+                        receive_count["n"] += 1
+                        return await receive()
+
+                    await wrapped(scope, _counted_receive, send)
+
+                return _counting_app, receive_count
+
+            # Complete ALL 17 guard-matrix rows on the unchanged original build_dashboard_router()
+            for tag, auth_req, hdrs, client_ip, exp_code, exp_detail in self._SHARED_GUARD_MATRIX:
+                asgi_app, recv_cnt = _make_orig_asgi(hosted_flag=True, auth_required=auth_req)
+                tc = TestClient(asgi_app, client=(client_ip, 50000))
+                r = tc.post(
+                    "/api/plugins/hermes-flux-relay/enroll",
+                    headers=hdrs,
+                    json={"pre_auth_key": "hf_pre_orig_rejected"},
+                )
+                self.assertEqual(r.status_code, 403, f"{tag}: {r.text}")
+                self.assertEqual(r.json(), {"ok": False, "code": exp_code, "detail": exp_detail}, tag)
+                self.assertEqual(recv_cnt["n"], 0, f"ASGI receive must not be called on {tag}")
+                self.assertEqual(len(exchanges_orig), 0, tag)
+                self.assertEqual(self._snapshot_dir(state_dir), before, tag)
+
+            # Unauthenticated -> 401; valid authenticated loopback -> 200
+            for hosted_val in (None, False):
+                asgi_401, _ = _make_orig_asgi(hosted_flag=hosted_val, auth_required=True, session_obj=None)
+                tc_401 = TestClient(asgi_401, client=("127.0.0.1", 50000))
+                r_401 = tc_401.get("/api/plugins/hermes-flux-relay/status")
+                self.assertEqual(r_401.status_code, 401)
+                self.assertEqual(r_401.json(), {"detail": "Unauthorized"})
+
+            asgi_200, _ = _make_orig_asgi(hosted_flag=None, auth_required=True, session_obj=object())
+            tc_200 = TestClient(asgi_200, client=("127.0.0.1", 50000))
+            r_200 = tc_200.post(
+                "/api/plugins/hermes-flux-relay/enroll",
+                headers={"host": "127.0.0.1:9119", "x-hermes-flux-enroll": "1"},
+                json={"pre_auth_key": "hf_pre_orig_200"},
+            )
+            self.assertEqual(r_200.status_code, 200, r_200.text)
+            self.assertEqual(r_200.json()["instanceId"], "inst_orig_router_200")
+            self.assertEqual(len(exchanges_orig), 1)
+
+    # PY-1C-41: Mandatory Real FastAPI/Starlette/httpx ASGI Lane — BOTH Mounted Bridges + Upstream with_hosted_admission (D10, D13, R2-05)
     def test_py_1c_41_mandatory_host_fastapi_asgi_both_bridges(self) -> None:
         import importlib.util
         import types
@@ -1211,6 +1329,86 @@ class Stage1CDashboardSecurityTests(unittest.TestCase):
 
         from hermes_flux_relay import dashboard_api as dapi
 
+        # 1. Complete ALL unchanged-original-router ASGI assertions BEFORE testing any newly extracted Stage 1C APIs (R2-05)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "asgi-state"
+            save_config(state_dir, {"hostname": "asgi-sentinel"})
+            before = self._snapshot_dir(state_dir)
+            exchanges_asgi: list[object] = []
+
+            def _make_asgi_app(*, hosted_flag: bool | None, auth_required: bool | None, session_obj: object | None = None):
+                app = FastAPI()
+                app.state.auth_required = auth_required
+                if session_obj is not None:
+                    @app.middleware("http")
+                    async def _set_session(request, call_next):
+                        request.state.session = session_obj
+                        return await call_next(request)
+
+                app.include_router(
+                    dapi.build_dashboard_router(
+                        state_dir=state_dir,
+                        http_json=lambda *a, **kw: (
+                            exchanges_asgi.append((a, kw)),
+                            {
+                                "ok": True,
+                                "instanceId": "inst_asgi_200",
+                                "popManifestB64": "bWFuaWZlc3Q=",
+                                "rootPubKeyHex": ROOT_VK_A,
+                            },
+                        )[1],
+                    ),
+                    prefix="/api/plugins/hermes-flux-relay",
+                )
+                wrapped = with_hosted_admission(app, hosted_flag) if hosted_flag is not None else app
+                receive_count = {"n": 0}
+
+                async def _counting_app(scope, receive, send):
+                    async def _counted_receive():
+                        receive_count["n"] += 1
+                        return await receive()
+
+                    await wrapped(scope, _counted_receive, send)
+
+                return _counting_app, receive_count
+
+            # Replay ALL 17 rows of _SHARED_GUARD_MATRIX through with_hosted_admission(app, True)
+            for tag, auth_req, hdrs, client_ip, exp_code, exp_detail in self._SHARED_GUARD_MATRIX:
+                asgi_app, recv_cnt = _make_asgi_app(hosted_flag=True, auth_required=auth_req)
+                tc = TestClient(asgi_app, client=(client_ip, 50000))
+                r = tc.post(
+                    "/api/plugins/hermes-flux-relay/enroll",
+                    headers=hdrs,
+                    json={"pre_auth_key": "hf_pre_rejected"},
+                )
+                self.assertEqual(r.status_code, 403, f"{tag}: {r.text}")
+                self.assertEqual(r.json(), {"ok": False, "code": exp_code, "detail": exp_detail}, tag)
+                self.assertEqual(recv_cnt["n"], 0, f"ASGI receive must not be called on {tag}")
+                self.assertEqual(len(exchanges_asgi), 0, tag)
+                self.assertEqual(self._snapshot_dir(state_dir), before, tag)
+
+            # Replay PY-1C-40a: unauth (hosted absent/False via with_hosted_admission) -> serialized 401
+            for hosted_val in (None, False):
+                asgi_401, _ = _make_asgi_app(hosted_flag=hosted_val, auth_required=True, session_obj=None)
+                tc_401 = TestClient(asgi_401, client=("127.0.0.1", 50000))
+                r_401 = tc_401.get("/api/plugins/hermes-flux-relay/status")
+                self.assertEqual(r_401.status_code, 401)
+                self.assertEqual(r_401.json(), {"detail": "Unauthorized"})
+
+            # Replay PY-1C-40b: valid authenticated loopback -> serialized 200
+            asgi_200, _ = _make_asgi_app(hosted_flag=None, auth_required=True, session_obj=object())
+            tc_200 = TestClient(asgi_200, client=("127.0.0.1", 50000))
+            r_200 = tc_200.post(
+                "/api/plugins/hermes-flux-relay/enroll",
+                headers={"host": "127.0.0.1:9119", "x-hermes-flux-enroll": "1"},
+                json={"pre_auth_key": "hf_pre_asgi_200"},
+            )
+            self.assertEqual(r_200.status_code, 200, r_200.text)
+            self.assertEqual(r_200.json()["instanceId"], "inst_asgi_200")
+            self.assertEqual(len(exchanges_asgi), 1)
+
+        # 2. Verify Stage 1C extracted handler & BOTH actual mounted bridges with reported active home EQUAL to platform default (D10)
         if not hasattr(dapi, "handle_plugin_enroll_request"):
             self.fail("handle_plugin_enroll_request missing (Stage 1C required)")
 
@@ -1224,8 +1422,6 @@ class Stage1CDashboardSecurityTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parent.parent.parent
         checkout_bridge = repo_root / "dashboard" / "api.py"
 
-        # 1. Exercise BOTH actual mounted bridges with reported active home EQUAL to platform default (D10)
-        #    so active_host_bound=True is proven distinct from an unbound control (active_host_bound=False)!
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             fake_user_home = root / "user-home"
@@ -1330,85 +1526,6 @@ class Stage1CDashboardSecurityTests(unittest.TestCase):
                         self.assertEqual(r_post.status_code, 200, f"{label}: {r_post.text}")
                         self.assertEqual(len(exchanges), 1)
                         self.assertEqual(exchanges[0].get("install_id"), "host_default_bridge_112233")
-
-        # 2. Real ASGI hosted-admission FULL guard matrix through with_hosted_admission (D10)
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            state_dir = root / "asgi-state"
-            save_config(state_dir, {"hostname": "asgi-sentinel"})
-            before = self._snapshot_dir(state_dir)
-            exchanges_asgi: list[object] = []
-
-            def _make_asgi_app(*, hosted_flag: bool | None, auth_required: bool | None, session_obj: object | None = None):
-                app = FastAPI()
-                app.state.auth_required = auth_required
-                if session_obj is not None:
-                    @app.middleware("http")
-                    async def _set_session(request, call_next):
-                        request.state.session = session_obj
-                        return await call_next(request)
-
-                app.include_router(
-                    dapi.build_dashboard_router(
-                        state_dir=state_dir,
-                        http_json=lambda *a, **kw: (
-                            exchanges_asgi.append((a, kw)),
-                            {
-                                "ok": True,
-                                "instanceId": "inst_asgi_200",
-                                "popManifestB64": "bWFuaWZlc3Q=",
-                                "rootPubKeyHex": ROOT_VK_A,
-                            },
-                        )[1],
-                    ),
-                    prefix="/api/plugins/hermes-flux-relay",
-                )
-                wrapped = with_hosted_admission(app, hosted_flag) if hosted_flag is not None else app
-                receive_count = {"n": 0}
-
-                async def _counting_app(scope, receive, send):
-                    async def _counted_receive():
-                        receive_count["n"] += 1
-                        return await receive()
-
-                    await wrapped(scope, _counted_receive, send)
-
-                return _counting_app, receive_count
-
-            # Replay ALL 17 rows of _SHARED_GUARD_MATRIX through with_hosted_admission(app, True)
-            for tag, auth_req, hdrs, client_ip, exp_code, exp_detail in self._SHARED_GUARD_MATRIX:
-                asgi_app, recv_cnt = _make_asgi_app(hosted_flag=True, auth_required=auth_req)
-                tc = TestClient(asgi_app, client=(client_ip, 50000))
-                r = tc.post(
-                    "/api/plugins/hermes-flux-relay/enroll",
-                    headers=hdrs,
-                    json={"pre_auth_key": "hf_pre_rejected"},
-                )
-                self.assertEqual(r.status_code, 403, f"{tag}: {r.text}")
-                self.assertEqual(r.json(), {"ok": False, "code": exp_code, "detail": exp_detail}, tag)
-                self.assertEqual(recv_cnt["n"], 0, f"ASGI receive must not be called on {tag}")
-                self.assertEqual(len(exchanges_asgi), 0, tag)
-                self.assertEqual(self._snapshot_dir(state_dir), before, tag)
-
-            # Replay PY-1C-40a: unauth (hosted absent/False via with_hosted_admission) -> serialized 401
-            for hosted_val in (None, False):
-                asgi_401, _ = _make_asgi_app(hosted_flag=hosted_val, auth_required=True, session_obj=None)
-                tc_401 = TestClient(asgi_401, client=("127.0.0.1", 50000))
-                r_401 = tc_401.get("/api/plugins/hermes-flux-relay/status")
-                self.assertEqual(r_401.status_code, 401)
-                self.assertEqual(r_401.json(), {"detail": "Unauthorized"})
-
-            # Replay PY-1C-40b: valid authenticated loopback -> serialized 200
-            asgi_200, _ = _make_asgi_app(hosted_flag=None, auth_required=True, session_obj=object())
-            tc_200 = TestClient(asgi_200, client=("127.0.0.1", 50000))
-            r_200 = tc_200.post(
-                "/api/plugins/hermes-flux-relay/enroll",
-                headers={"host": "127.0.0.1:9119", "x-hermes-flux-enroll": "1"},
-                json={"pre_auth_key": "hf_pre_asgi_200"},
-            )
-            self.assertEqual(r_200.status_code, 200, r_200.text)
-            self.assertEqual(r_200.json()["instanceId"], "inst_asgi_200")
-            self.assertEqual(len(exchanges_asgi), 1)
 
 
 if __name__ == "__main__":
